@@ -30,22 +30,24 @@ def build_world_view(envelope: dict[str, Any]) -> dict[str, Any]:
     entities = world.get("entities", [])
     calibrations = world.get("calibrations", [])
 
-    # Event windows partition the timeline into observation segments.
+    # Event windows partition the timeline into observation segments. Walk the
+    # sorted observations once so observations inside earlier event windows are
+    # never emitted again for a later event.
     segments: list[dict[str, Any]] = []
     cursor = 0
     for event in events:
         start = event.get("start_time_s")
         end = event.get("end_time_s")
-        if start is None or end is None:
+        if start is None or end is None or end < start:
             continue
-        before = [
-            item for item in by_time[cursor:]
-            if item.get("timestamp_s", 0.0) < start
-        ]
-        inside = [
-            item for item in by_time
-            if start <= item.get("timestamp_s", 0.0) <= end
-        ]
+        before: list[dict[str, Any]] = []
+        while cursor < len(by_time) and by_time[cursor].get("timestamp_s", 0.0) < start:
+            before.append(by_time[cursor])
+            cursor += 1
+        inside: list[dict[str, Any]] = []
+        while cursor < len(by_time) and by_time[cursor].get("timestamp_s", 0.0) <= end:
+            inside.append(by_time[cursor])
+            cursor += 1
         if before:
             segments.append({
                 "kind": "observation_segment",
@@ -54,7 +56,6 @@ def build_world_view(envelope: dict[str, Any]) -> dict[str, Any]:
                 "observation_ids": [item.get("id") for item in before],
                 "event_ids": [event.get("id")],
             })
-            cursor += len(before)
         segments.append({
             "kind": "event_window",
             "event_id": event.get("id"),

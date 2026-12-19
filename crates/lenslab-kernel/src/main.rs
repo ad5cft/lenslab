@@ -7,9 +7,8 @@
 
 use lenslab_kernel::{
     detect_bounce, fit_calibrated_planar_trajectory_with_options,
-    fit_linear_trajectory_with_options, fit_quadratic_trajectory_with_options, Entity,
-    FitOptions, Observation, PerceptionScore, PlanarScaleCalibration, ResultEnvelope,
-    ResultStatus, WorldModel,
+    fit_linear_trajectory_with_options, fit_quadratic_trajectory_with_options, Entity, FitOptions,
+    Observation, PerceptionScore, PlanarScaleCalibration, ResultEnvelope, ResultStatus, WorldModel,
 };
 use std::env;
 use std::error::Error;
@@ -44,7 +43,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     let mut options = Options::default();
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
-        let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
             "--input" => options.input = Some(value),
             "--analysis-id" => options.analysis_id = Some(value),
@@ -149,7 +150,10 @@ fn parse_csv_row(line: &str) -> Result<Vec<String>, String> {
 }
 
 fn parse_observations(csv: &str) -> Result<Vec<Observation>, String> {
-    let mut lines = csv.lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
+    let mut lines = csv
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty());
     let (header_line, header) = lines.next().ok_or("CSV input is empty")?;
     let columns =
         parse_csv_row(header).map_err(|error| format!("line {}: {error}", header_line + 1))?;
@@ -206,7 +210,10 @@ fn parse_observations(csv: &str) -> Result<Vec<Observation>, String> {
                 None
             } else {
                 if fields[5..8].iter().any(|field| field.trim().is_empty()) {
-                    return Err(format!("line {}: perception score, metric, and provider must be supplied together", line_number + 1));
+                    return Err(format!(
+                        "line {}: perception score, metric, and provider must be supplied together",
+                        line_number + 1
+                    ));
                 }
                 Some(PerceptionScore {
                     value: parse_field(5, "perception_score")?,
@@ -235,7 +242,8 @@ fn transform_observations(
 ) -> Result<Vec<Observation>, Box<dyn Error>> {
     let mut transformed = Vec::with_capacity(observations.len());
     for observation in observations {
-        let position = calibration.transform_point([observation.coordinates[0], observation.coordinates[1]])?;
+        let position = calibration
+            .transform_point([observation.coordinates[0], observation.coordinates[1]])?;
         transformed.push(Observation {
             id: observation.id.clone(),
             source_id: observation.source_id.clone(),
@@ -282,16 +290,16 @@ fn run(options: Options) -> Result<String, Box<dyn Error>> {
         options.origin_x,
         options.origin_y,
     ) {
-        (Some(reference_px), Some(reference_m), Some(origin_x), Some(origin_y)) => Some(
-            PlanarScaleCalibration::from_reference_length(
+        (Some(reference_px), Some(reference_m), Some(origin_x), Some(origin_y)) => {
+            Some(PlanarScaleCalibration::from_reference_length(
                 "user-scale-reference",
                 "image_px",
                 "calibrated_plane_m",
                 [origin_x, origin_y],
                 reference_px,
                 reference_m,
-            )?,
-        ),
+            )?)
+        }
         _ => None,
     };
 
@@ -307,7 +315,8 @@ fn run(options: Options) -> Result<String, Box<dyn Error>> {
         None => observations.clone(),
     };
     if analysis_observations.len() >= 3 {
-        let quadratic = fit_quadratic_trajectory_with_options(&analysis_observations, &fit_options)?;
+        let quadratic =
+            fit_quadratic_trajectory_with_options(&analysis_observations, &fit_options)?;
         let mut velocity = quadratic.velocity_at_reference;
         let mut acceleration = quadratic.acceleration;
         if let Some(calibration) = &calibration {
@@ -362,13 +371,11 @@ fn run(options: Options) -> Result<String, Box<dyn Error>> {
     if let Some(calibration) = calibration {
         model.calibrations.push(calibration);
     }
-    Ok(
-        ResultEnvelope::new(
-            options.analysis_id.expect("required by argument parser"),
-            model,
-        )
-        .to_json()?,
+    Ok(ResultEnvelope::new(
+        options.analysis_id.expect("required by argument parser"),
+        model,
     )
+    .to_json()?)
 }
 
 fn is_help_request(arguments: &[String]) -> bool {
@@ -381,7 +388,8 @@ fn main() {
         println!("{}", usage());
         return;
     }
-    let result = parse_args(arguments).and_then(|options| run(options).map_err(|error| error.to_string()));
+    let result =
+        parse_args(arguments).and_then(|options| run(options).map_err(|error| error.to_string()));
     match result {
         Ok(json) => println!("{json}"),
         Err(error) => {
@@ -460,12 +468,16 @@ mod tests {
     #[test]
     fn rejects_incomplete_perception_score_metadata() {
         let csv = "id,source_id,timestamp_s,x_px,y_px,perception_score,perception_score_metric,perception_provider\na,clip,0,1,2,0.9,,\nb,clip,1,3,4,0.8,metric,provider\n";
-        assert!(parse_observations(csv).unwrap_err().contains("supplied together"));
+        assert!(parse_observations(csv)
+            .unwrap_err()
+            .contains("supplied together"));
     }
 
     #[test]
     fn rejects_bad_csv_shape() {
-        assert!(parse_observations("id,time\na,0\n").unwrap_err().contains("expected header"));
+        assert!(parse_observations("id,time\na,0\n")
+            .unwrap_err()
+            .contains("expected header"));
     }
 
     fn run_with_csv(csv: &str, extra: &[&str]) -> String {
@@ -541,7 +553,10 @@ f11,clip,0.55,32,170.5\n";
         let json = run_with_csv(csv, &[]);
         assert!(json.contains("\"quantity\":\"coordinate_acceleration\""));
         assert!(json.contains("\"event_type\":\"bounce\""));
-        assert!(json.contains("\"event_status\":\"confirmed\"") || json.contains("\"event_status\":\"provisional\""));
+        assert!(
+            json.contains("\"event_status\":\"confirmed\"")
+                || json.contains("\"event_status\":\"provisional\"")
+        );
         assert!(json.contains("\"uncertainty_status\":{\"status\":\"quantified\""));
     }
 }

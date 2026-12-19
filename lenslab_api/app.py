@@ -2,18 +2,34 @@
 
 Endpoints (all JSON unless noted):
 
-* ``GET  /health`` - liveness and kernel availability.
-* ``GET  /openapi.json`` - machine-readable API description (FastAPI default).
+* ``GET  /health`` - liveness and kernel availability summary.
+* ``GET  /livez`` - process liveness probe.
+* ``GET  /readyz`` - readiness probe (writable storage, kernel backend).
+* ``GET  /metrics`` - lightweight Prometheus text metrics.
 * ``POST /v1/analyses`` - run an analysis synchronously from CSV, inline
   observations, or an uploaded video reference (``type: video``).
-* ``POST /v1/pipeline`` - run the opinionated end-to-end pipeline (auto provider
-  selection, arc analysis, derived physics estimates, JSON + report + overlay).
+* ``POST /v1/pipeline`` - run the end-to-end pipeline synchronously, writing
+  ``result.json``, ``summary.txt``, ``track.csv`` and optionally ``overlay.mp4``.
+* ``GET  /v1/pipeline/{analysis_id}`` - retrieve a stored pipeline result JSON.
+* ``GET  /v1/pipeline/{analysis_id}/artifacts/{artifact}`` - download a pipeline
+  artifact (``result.json``, ``summary.txt``, ``overlay.mp4``, ``track.csv``,
+  ``track-<n>.csv``).
+* ``POST /v1/pipeline-jobs`` - queue the pipeline asynchronously.
+* ``GET  /v1/pipeline-jobs`` / ``GET /v1/pipeline-jobs/{job_id}`` - job status.
+* ``GET  /v1/pipeline-jobs/{job_id}/result`` - full pipeline result JSON.
+* ``GET  /v1/pipeline-jobs/{job_id}/artifacts/{artifact}`` - pipeline artifact.
 * ``POST /v1/analysis-jobs`` - queue an analysis asynchronously.
-* ``GET  /v1/analysis-jobs`` - list recent jobs.
+* ``GET  /v1/analysis-jobs`` - list recent analysis jobs.
 * ``GET  /v1/analysis-jobs/{job_id}`` - job status and result.
 * ``GET  /v1/analysis-jobs/{job_id}/result`` - full result envelope only.
 * ``POST /v1/videos`` - upload a video; returns metadata and stored path.
+* ``GET  /v1/videos`` - list uploaded videos.
 * ``GET  /v1/videos/{video_id}`` - video metadata.
+* ``GET  /v1/videos/{video_id}/file`` - stream the stored video file.
+* ``DELETE /v1/videos/{video_id}`` - delete a stored video and metadata.
+* ``POST /v1/world-view`` / ``GET /v1/analysis-jobs/{job_id}/world-view`` -
+  inspectable world-state projection.
+* ``GET  /v1/analysis-jobs/{job_id}/evidence/{evidence_id}`` - evidence lookup.
 
 Errors use a consistent envelope:
 ``{"error": {"code": "...", "message": "...", "details": {...}}}``.
@@ -21,33 +37,97 @@ Errors use a consistent envelope:
 
 from __future__ import annotations
 
+import hmac
 import json
+import logging
+import math
 import os
+import re
+import shutil
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from . import __version__
-from .jobs import JobError, JobStore, analyze_request, start_job_thread
+from .config import (
+    api_key as configured_api_key,
+    atomic_write_text,
+    cors_origins,
+    data_directory as configured_data_directory,
+    is_safe_identifier,
+    max_request_bytes,
+    max_upload_bytes,
+    parse_bool,
+    pipeline_directory,
+    pipeline_root,
+    require_safe_identifier,
+    resolve_confined_path,
+    safe_video_storage_suffix,
+)
+from .jobs import JobError, JobRecord, JobStore, analyze_request, start_job_thread
 from .kernel import KernelError, find_kernel_binary
 from .routes import VideoLookupError, load_video_record as load_video_record_from_disk, resolve_video_path
-from .service import execute_analysis, summarize_result
+from .service import _validate_calibration, execute_analysis, summarize_result
 from .world import build_world_view, evidence_lookup
 from .video_probe import VideoProbeError, probe_video
 
-MAX_VIDEO_BYTES = int(os.environ.get("LENSLAB_MAX_VIDEO_BYTES", str(512 * 1024 * 1024)))
+logger = logging.getLogger("lenslab.api")
+
 RESULT_SCHEMA_VERSION = 3
+MAX_VIDEO_BYTES = max_upload_bytes()
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+PIPELINE_ARTIFACT_KEYS = {
+    "result": "result.json",
+    "result.json": "result.json",
+    "summary": "summary.txt",
+    "summary.txt": "summary.txt",
+    "overlay": "overlay.mp4",
+    "overlay.mp4": "overlay.mp4",
+    "track": "track.csv",
+    "track.csv": "track.csv",
+}
+PIPELINE_TRACK_ARTIFACT = re.compile(r"^track-(\d+)(?:\.csv)?$")
 
 
 def data_directory() -> Path:
-    override = os.environ.get("LENSLAB_DATA_DIR")
-    if override:
-        return Path(override)
-    return Path(__file__).resolve().parent.parent / "var"
+    return configured_data_directory()
+
+
+def _request_id(request: Request) -> str:
+    for header in ("x-request-id", "x-correlation-id"):
+        supplied = (request.headers.get(header) or "").strip()
+        if supplied and REQUEST_ID_PATTERN.match(supplied):
+            return supplied
+    return uuid.uuid4().hex
+
+
+def _security_headers(response: Any, request_id: str) -> None:
+    response.headers.setdefault("X-Request-ID", request_id)
+    response.headers.setdefault("X-Correlation-ID", request_id)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+
+
+def _context_request_id(request: Request) -> str:
+    existing = getattr(request.state, "request_id", None)
+    return existing if isinstance(existing, str) and existing else _request_id(request)
+
+
+def _error_response(status_code: int, code: str, message: str, request_id: str, *, details: Any = None) -> JSONResponse:
+    payload: dict[str, Any] = {"error": {"code": code, "message": message}}
+    if details is not None:
+        payload["error"]["details"] = details
+    response = JSONResponse(status_code=status_code, content=payload)
+    _security_headers(response, request_id)
+    return response
 
 
 def create_app(*, store: JobStore | None = None) -> FastAPI:
@@ -60,45 +140,97 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
         ),
     )
     app.state.store = store or JobStore()
+    app.state.metrics = {
+        "requests_total": 0,
+        "requests_by_status": {},
+        "analyses_total": 0,
+        "pipeline_total": 0,
+        "pipeline_jobs_total": 0,
+    }
+    metrics_lock = threading.Lock()
+
+    def increment_metric(name: str, amount: int = 1) -> None:
+        with metrics_lock:
+            app.state.metrics[name] = int(app.state.metrics.get(name, 0)) + amount
+
+    def record_status(status_code: int) -> None:
+        with metrics_lock:
+            app.state.metrics["requests_total"] = int(app.state.metrics["requests_total"]) + 1
+            statuses = app.state.metrics["requests_by_status"]
+            key = str(status_code)
+            statuses[key] = int(statuses.get(key, 0)) + 1
 
     def upload_root() -> Path:
         root = data_directory() / "videos"
         root.mkdir(parents=True, exist_ok=True)
         return root
 
+    def receive_body_limit(request: Request) -> JSONResponse | None:
+        if request.url.path == "/v1/videos":
+            return None
+        length = request.headers.get("content-length")
+        if not length:
+            return None
+        try:
+            size = int(length)
+        except ValueError:
+            return None
+        if size > max_request_bytes():
+            return _error_response(
+                413,
+                "request_too_large",
+                f"request body exceeds {max_request_bytes()} bytes",
+                _context_request_id(request),
+            )
+        return None
+
     @app.middleware("http")
-    async def api_key_middleware(request: Request, call_next):
-        required = os.environ.get("LENSLAB_API_KEY", "").strip()
-        if required and request.url.path.startswith("/v1/"):
-            supplied = request.headers.get("x-api-key", "").strip()
-            if supplied != required:
-                return JSONResponse(
-                    status_code=401,
-                    content={
-                        "error": {
-                            "code": "unauthorized",
-                            "message": "missing or invalid X-API-Key header",
-                        }
-                    },
+    async def request_context_middleware(request: Request, call_next):
+        request_id = _request_id(request)
+        request.state.request_id = request_id
+        if (request.url.path.startswith("/v1/") and configured_api_key()):
+            required = configured_api_key()
+            supplied = (request.headers.get("x-api-key") or "").strip()
+            if not supplied:
+                authorization = (request.headers.get("authorization") or "").strip()
+                if authorization.lower().startswith("bearer "):
+                    supplied = authorization[7:].strip()
+            if not supplied or not hmac.compare_digest(supplied, required):
+                record_status(401)
+                return _error_response(
+                    401,
+                    "unauthorized",
+                    "missing or invalid X-API-Key header",
+                    request_id,
                 )
-        return await call_next(request)
+        limited = receive_body_limit(request)
+        if limited is not None:
+            record_status(limited.status_code)
+            return limited
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:  # noqa: BLE001 - uniform 500 envelope
+            logger.exception("unhandled error request_id=%s path=%s", request_id, request.url.path)
+            record_status(500)
+            return _error_response(
+                500, "internal_error", "internal server error", request_id
+            )
+        _security_headers(response, request_id)
+        response.headers.setdefault("X-Response-Time-Ms", f"{(time.perf_counter() - started) * 1000.0:.2f}")
+        record_status(response.status_code)
+        return response
 
     @app.exception_handler(KernelError)
-    async def kernel_error_handler(_request: Request, error: KernelError) -> JSONResponse:
-        return JSONResponse(
-            status_code=422,
-            content={"error": {"code": "analysis_error", "message": str(error)}},
-        )
+    async def kernel_error_handler(request: Request, error: KernelError) -> JSONResponse:
+        return _error_response(422, "analysis_error", str(error), _context_request_id(request))
 
     @app.exception_handler(JobError)
-    async def job_error_handler(_request: Request, error: JobError) -> JSONResponse:
-        return JSONResponse(
-            status_code=404,
-            content={"error": {"code": "job_error", "message": str(error)}},
-        )
+    async def job_error_handler(request: Request, error: JobError) -> JSONResponse:
+        return _error_response(404, "job_error", str(error), _context_request_id(request))
 
     @app.exception_handler(HTTPException)
-    async def http_error_handler(_request: Request, error: HTTPException) -> JSONResponse:
+    async def http_error_handler(request: Request, error: HTTPException) -> JSONResponse:
         detail = error.detail
         if isinstance(detail, dict) and "error" in detail:
             content = detail
@@ -106,19 +238,18 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             content = {"error": detail}
         else:
             content = {"error": {"code": "http_error", "message": str(detail)}}
-        return JSONResponse(status_code=error.status_code, content=content)
+        response = JSONResponse(status_code=error.status_code, content=content)
+        _security_headers(response, _context_request_id(request))
+        return response
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(_request: Request, error: RequestValidationError) -> JSONResponse:
-        return JSONResponse(
-            status_code=422,
-            content={
-                "error": {
-                    "code": "invalid_request",
-                    "message": "request validation failed",
-                    "details": json.loads(json.dumps(error.errors(), default=str)),
-                }
-            },
+    async def validation_error_handler(request: Request, error: RequestValidationError) -> JSONResponse:
+        return _error_response(
+            422,
+            "invalid_request",
+            "request validation failed",
+            _context_request_id(request),
+            details=json.loads(json.dumps(error.errors(), default=str)),
         )
 
     @app.get("/health")
@@ -132,6 +263,67 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             "kernel_backend": "rust" if binary else "python_fallback",
             "data_directory": str(data_directory()),
         }
+
+    @app.get("/livez")
+    def livez() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @app.get("/readyz")
+    def readyz() -> JSONResponse:
+        checks: dict[str, Any] = {}
+        ready = True
+        try:
+            data_dir = data_directory()
+            data_dir.mkdir(parents=True, exist_ok=True)
+            checks["data_directory"] = {"path": str(data_dir), "writable": os.access(data_dir, os.W_OK)}
+            ready = ready and bool(checks["data_directory"]["writable"])
+        except OSError as error:
+            checks["data_directory"] = {"ok": False, "error": str(error)}
+            ready = False
+        try:
+            jobs_dir = app.state.store.directory
+            jobs_dir.mkdir(parents=True, exist_ok=True)
+            checks["jobs_directory"] = {"path": str(jobs_dir), "writable": os.access(jobs_dir, os.W_OK)}
+            ready = ready and bool(checks["jobs_directory"]["writable"])
+        except OSError as error:
+            checks["jobs_directory"] = {"ok": False, "error": str(error)}
+            ready = False
+        binary = find_kernel_binary()
+        checks["kernel_backend"] = "rust" if binary else "python_fallback"
+        payload = {"status": "ready" if ready else "not_ready", "checks": checks}
+        return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+    @app.get("/metrics")
+    def metrics() -> PlainTextResponse:
+        with metrics_lock:
+            snapshot = dict(app.state.metrics)
+            statuses = dict(snapshot.get("requests_by_status", {}))
+        lines = [
+            "# HELP lenslab_requests_total Total HTTP requests handled.",
+            "# TYPE lenslab_requests_total counter",
+            f"lenslab_requests_total {snapshot.get('requests_total', 0)}",
+            "# HELP lenslab_analyses_total Synchronous analysis requests.",
+            "# TYPE lenslab_analyses_total counter",
+            f"lenslab_analyses_total {snapshot.get('analyses_total', 0)}",
+            "# HELP lenslab_pipeline_total Synchronous pipeline requests.",
+            "# TYPE lenslab_pipeline_total counter",
+            f"lenslab_pipeline_total {snapshot.get('pipeline_total', 0)}",
+            "# HELP lenslab_pipeline_jobs_total Pipeline jobs created.",
+            "# TYPE lenslab_pipeline_jobs_total counter",
+            f"lenslab_pipeline_jobs_total {snapshot.get('pipeline_jobs_total', 0)}",
+        ]
+        for status, count in sorted(statuses.items()):
+            lines.append(f'lenslab_http_responses_total{{status="{status}"}} {count}')
+        try:
+            counts = app.state.store.counts()
+            for status in ("queued", "running", "succeeded", "failed"):
+                lines.append(f'lenslab_analysis_jobs{{status="{status}"}} {counts.get(status, 0)}')
+            pipeline_counts = app.state.store.counts(kind="pipeline")
+            for status in ("queued", "running", "succeeded", "failed"):
+                lines.append(f'lenslab_pipeline_jobs{{status="{status}"}} {pipeline_counts.get(status, 0)}')
+        except Exception:  # noqa: BLE001 - metrics must never fail the endpoint
+            pass
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     def align_attached_channel(payload: dict[str, Any], envelope: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         channel = payload.get("align_channel")
@@ -162,35 +354,35 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
         updated["channel_alignment"] = aligned.to_dict()
         return updated, list(aligned.warnings)
 
-    def run_now(payload: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=422, detail="request body must be a JSON object")
-        upload_dir = data_directory() / "scratch" / uuid.uuid4().hex
-        upload_dir.mkdir(parents=True, exist_ok=True)
+    def validated_analysis_id(payload: dict[str, Any], *, default: str | None = None) -> str:
+        raw = payload.get("analysis_id")
+        if raw is None or raw == "":
+            return default if default is not None else uuid.uuid4().hex
         try:
-            analysis_id = str(payload.get("analysis_id") or uuid.uuid4().hex)
-            request = {**payload, "analysis_id": analysis_id}
-            if isinstance(request.get("input"), dict) and request["input"].get("type") == "video":
-                video_path = resolve_video_path_for_request(request["input"])
-                request["input"] = {**request["input"], "path": str(video_path)}
-            outcome = execute_analysis(request, upload_dir, lambda stage: None)
-            result, channel_warnings = align_attached_channel(payload, outcome["result"])
-            warnings = outcome["warnings"] + channel_warnings
-            return {
-                "analysis_id": analysis_id,
-                "schema_version": result.get("schema_version", RESULT_SCHEMA_VERSION),
-                "warnings": warnings,
-                "summary": summarize_result(result),
-                "result": result,
-                "progress": outcome.get("progress", {}),
-            }
-        finally:
-            cleanup_directory(upload_dir)
+            return require_safe_identifier(raw, "analysis_id")
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+
+    def load_video_record(video_id: str) -> dict[str, Any] | None:
+        if not is_safe_identifier(video_id):
+            return None
+        return load_video_record_from_disk(video_id, data_directory())
+
+    def video_metadata_path(video_id: str) -> Path:
+        return upload_root() / f"{require_safe_identifier(video_id, 'video_id')}.json"
 
     def resolve_video_path_for_request(input_spec: dict[str, Any]) -> Path:
         video_id = input_spec.get("video_id")
         if video_id:
-            record = load_video_record_from_disk(str(video_id), data_directory())
+            if not is_safe_identifier(str(video_id)):
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": "video_not_found", "message": f"unknown video_id {video_id}"}},
+                )
+            record = load_video_record(str(video_id))
             if record is None:
                 raise HTTPException(
                     status_code=404,
@@ -209,33 +401,92 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": "video input requires video_id or path"}},
             )
-        candidate = Path(str(path))
-        if not candidate.is_file():
+        try:
+            return resolve_confined_path(str(path))
+        except PermissionError as error:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"code": "path_not_allowed", "message": str(error)}},
+            ) from error
+        except FileNotFoundError as error:
             raise HTTPException(
                 status_code=404,
-                detail={"error": {"code": "video_not_found", "message": f"video path not found: {candidate}"}},
+                detail={"error": {"code": "video_not_found", "message": str(error)}},
+            ) from error
+
+    def prepare_analysis_request(
+        payload: Any,
+        *,
+        default_analysis_id: str | None = None,
+        input_error_code: str = "analysis_error",
+    ) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": input_error_code, "message": "request body must be a JSON object"}},
             )
-        return candidate
+        analysis_id = validated_analysis_id(payload, default=default_analysis_id)
+        input_spec = payload.get("input")
+        if not isinstance(input_spec, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": input_error_code, "message": "request requires an 'input' object"}},
+            )
+        request = {**payload, "analysis_id": analysis_id}
+        input_type = input_spec.get("type", "csv")
+        if input_type == "video":
+            video_path = resolve_video_path_for_request(input_spec)
+            request["input"] = {**input_spec, "path": str(video_path)}
+        elif input_type == "csv" and input_spec.get("csv_text") is None and input_spec.get("path"):
+            try:
+                csv_path = resolve_confined_path(str(input_spec["path"]))
+            except PermissionError as error:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": "path_not_allowed", "message": str(error)}},
+                ) from error
+            except FileNotFoundError as error:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": "file_not_found", "message": str(error)}},
+                ) from error
+            request["input"] = {**input_spec, "path": str(csv_path)}
+        return request
 
-    def video_metadata_path(video_id: str) -> Path:
-        return upload_root() / f"{video_id}.json"
-
-    def load_video_record(video_id: str) -> dict[str, Any] | None:
-        return load_video_record_from_disk(video_id, data_directory())
+    def run_now(payload: dict[str, Any]) -> dict[str, Any]:
+        request = prepare_analysis_request(payload)
+        analysis_id = request["analysis_id"]
+        upload_dir = data_directory() / "scratch" / uuid.uuid4().hex
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            outcome = execute_analysis(request, upload_dir, lambda stage: None)
+            result, channel_warnings = align_attached_channel(payload, outcome["result"])
+            warnings = outcome["warnings"] + channel_warnings
+            increment_metric("analyses_total")
+            return {
+                "analysis_id": analysis_id,
+                "schema_version": result.get("schema_version", RESULT_SCHEMA_VERSION),
+                "warnings": warnings,
+                "summary": summarize_result(result, warnings=warnings),
+                "result": result,
+                "progress": outcome.get("progress", {}),
+            }
+        finally:
+            cleanup_directory(upload_dir)
 
     @app.post("/v1/analyses")
     def create_analysis(payload: dict[str, Any]) -> dict[str, Any]:
         return run_now(payload)
 
-    @app.post("/v1/pipeline")
-    def run_pipeline_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
-        from lenslab_pipeline import run_pipeline
+    def parse_pipeline_request(payload: Any, *, default_analysis_id: str | None = None) -> dict[str, Any]:
+        from lenslab_pipeline.pipeline import OPENCV_TRACKER_METHODS, SUPPORTED_METHODS
 
         if not isinstance(payload, dict) or not isinstance(payload.get("input"), dict):
             raise HTTPException(
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": "request requires an 'input' object"}},
             )
+        analysis_id = validated_analysis_id(payload, default=default_analysis_id)
         video_spec = dict(payload["input"])
         if video_spec.get("type") not in (None, "video"):
             raise HTTPException(
@@ -243,9 +494,18 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
                 detail={"error": {"code": "invalid_request", "message": "pipeline input must be a video"}},
             )
         video_path = resolve_video_path_for_request(video_spec)
-        analysis_id = str(payload.get("analysis_id") or uuid.uuid4().hex)
-        method = str(video_spec.get("method") or "auto")
-        region_raw = video_spec.get("region")
+        method = str(video_spec.get("method") or payload.get("method") or "auto")
+        if method not in SUPPORTED_METHODS:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "code": "invalid_request",
+                        "message": f"unknown tracking method {method!r}; choose one of {', '.join(SUPPORTED_METHODS)}",
+                    }
+                },
+            )
+        region_raw = video_spec.get("region", payload.get("region"))
         region = None
         if region_raw is not None:
             if not isinstance(region_raw, (list, tuple)) or len(region_raw) != 4:
@@ -253,46 +513,343 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
                     status_code=422,
                     detail={"error": {"code": "invalid_request", "message": "region must be four fractions"}},
                 )
-            region = tuple(float(value) for value in region_raw)
-        tracking_options = video_spec.get("tracking") or None
-        calibration = payload.get("calibration")
-        if calibration is not None and not isinstance(calibration, dict):
+            try:
+                region = tuple(float(value) for value in region_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "region must be four fractions"}},
+                ) from error
+            if any(not math.isfinite(value) for value in region):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "region fractions must be finite"}},
+                )
+        bbox_raw = video_spec.get("bbox", payload.get("bbox"))
+        bbox = None
+        if bbox_raw is not None:
+            if not isinstance(bbox_raw, (list, tuple)) or len(bbox_raw) != 4:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox must be [x, y, width, height]"}},
+                )
+            try:
+                bbox = tuple(int(round(float(value))) for value in bbox_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox must be [x, y, width, height]"}},
+                ) from error
+        tracking_options = video_spec.get("tracking", payload.get("tracking")) or None
+        if tracking_options is not None and not isinstance(tracking_options, dict):
             raise HTTPException(
                 status_code=422,
-                detail={"error": {"code": "invalid_request", "message": "calibration must be an object"}},
+                detail={"error": {"code": "invalid_request", "message": "tracking options must be an object"}},
             )
-        max_objects = video_spec.get("max_objects", 1)
+        calibration = payload.get("calibration")
+        if calibration is not None:
+            if not isinstance(calibration, dict):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "calibration must be an object"}},
+                )
+            try:
+                calibration = _validate_calibration(calibration)
+            except KernelError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": str(error)}},
+                ) from error
+        max_objects = video_spec.get("max_objects", payload.get("max_objects", 1))
         if isinstance(max_objects, bool) or not isinstance(max_objects, int) or max_objects < 1:
             raise HTTPException(
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": "max_objects must be a positive integer"}},
             )
-        output_dir = data_directory() / "pipeline" / analysis_id
+        if max_objects > 1 and method in OPENCV_TRACKER_METHODS:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "code": "invalid_request",
+                        "message": f"method {method!r} is single-object only; use max_objects=1",
+                    }
+                },
+            )
+        try:
+            segment_arcs = parse_bool(payload.get("segment_arcs", video_spec.get("segment_arcs")), True)
+            render = parse_bool(payload.get("render", video_spec.get("render")), True)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+        return {
+            "analysis_id": analysis_id,
+            "video_path": video_path,
+            "method": method,
+            "region": region,
+            "bbox": bbox,
+            "tracking_options": tracking_options,
+            "calibration": calibration,
+            "max_objects": max_objects,
+            "segment_arcs": segment_arcs,
+            "render": render,
+        }
+
+    def pipeline_artifact_urls(prefix: str, paths: dict[str, Any] | None) -> dict[str, str]:
+        if not paths:
+            return {}
+        return {
+            str(key): f"{prefix}/artifacts/{key}"
+            for key in sorted(paths.keys())
+        }
+
+    @app.post("/v1/pipeline")
+    def run_pipeline_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_pipeline import run_pipeline
+
+        parsed = parse_pipeline_request(payload)
+        analysis_id = parsed["analysis_id"]
+        output_dir = pipeline_directory(analysis_id)
         try:
             output = run_pipeline(
-                video_path,
-                method=method,
-                region=region,
-                tracking_options=tracking_options,
-                calibration=calibration,
-                segment_arcs=True,
-                max_objects=max_objects,
+                parsed["video_path"],
+                method=parsed["method"],
+                region=parsed["region"],
+                bbox=parsed["bbox"],
+                tracking_options=parsed["tracking_options"],
+                calibration=parsed["calibration"],
+                segment_arcs=parsed["segment_arcs"],
+                max_objects=parsed["max_objects"],
                 output_dir=output_dir,
-                render=True,
+                render=parsed["render"],
+                analysis_id=analysis_id,
             )
         except Exception as error:  # noqa: BLE001 - uniform error envelope
             raise HTTPException(
                 status_code=422,
                 detail={"error": {"code": "pipeline_error", "message": str(error)}},
             ) from error
+        increment_metric("pipeline_total")
+        artifact_urls = pipeline_artifact_urls(f"/v1/pipeline/{analysis_id}", output.paths)
         return {
             "analysis_id": analysis_id,
             "schema_version": 1,
             "report": output.summary,
             "derived": output.derived,
             "paths": output.paths,
+            "artifact_urls": artifact_urls,
             "limitations": list(output.result.get("limitations", [])),
         }
+
+    def pipeline_artifact_file(identifier: str, artifact: str) -> Path:
+        try:
+            require_safe_identifier(identifier, "analysis_id")
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", artifact or ""):
+            raise HTTPException(
+                status_code=400,
+                detail={"error": {"code": "invalid_artifact", "message": "invalid artifact name"}},
+            )
+        filename = PIPELINE_ARTIFACT_KEYS.get(artifact)
+        if filename is None:
+            match = PIPELINE_TRACK_ARTIFACT.match(artifact)
+            if match:
+                filename = f"track-{int(match.group(1))}.csv"
+        if filename is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "artifact_not_found", "message": f"unknown artifact {artifact!r}"}},
+            )
+        directory = pipeline_directory(identifier).resolve()
+        root = pipeline_root().resolve()
+        if directory != root and root not in directory.parents:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"code": "path_not_allowed", "message": "invalid pipeline directory"}},
+            )
+        candidate = (directory / filename).resolve()
+        if directory not in candidate.parents:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"code": "path_not_allowed", "message": "artifact path escaped output directory"}},
+            )
+        if not candidate.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "artifact_not_found", "message": f"artifact {artifact!r} is not available"}},
+            )
+        return candidate
+
+    def artifact_response(identifier: str, artifact: str) -> FileResponse:
+        path = pipeline_artifact_file(identifier, artifact)
+        media_type = {
+            ".json": "application/json",
+            ".txt": "text/plain; charset=utf-8",
+            ".csv": "text/csv; charset=utf-8",
+            ".mp4": "video/mp4",
+        }.get(path.suffix.lower(), "application/octet-stream")
+        return FileResponse(path, media_type=media_type, filename=path.name, content_disposition_type="inline")
+
+    @app.get("/v1/pipeline/{analysis_id}")
+    def get_pipeline_result(analysis_id: str):
+        try:
+            require_safe_identifier(analysis_id, "analysis_id")
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+        path = pipeline_directory(analysis_id) / "result.json"
+        if not path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "pipeline_not_found", "message": f"unknown analysis_id {analysis_id}"}},
+            )
+        return FileResponse(path, media_type="application/json", filename="result.json", content_disposition_type="inline")
+
+    @app.get("/v1/pipeline/{analysis_id}/artifacts/{artifact}")
+    def get_pipeline_artifact(analysis_id: str, artifact: str) -> FileResponse:
+        return artifact_response(analysis_id, artifact)
+
+    @app.delete("/v1/pipeline/{analysis_id}")
+    def delete_pipeline_output(analysis_id: str) -> dict[str, Any]:
+        try:
+            directory = pipeline_directory(analysis_id)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+        if not directory.is_dir():
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "pipeline_not_found", "message": f"unknown analysis_id {analysis_id}"}},
+            )
+        shutil.rmtree(directory, ignore_errors=True)
+        return {"deleted": True, "analysis_id": analysis_id}
+
+    @app.post("/v1/pipeline-jobs", status_code=202)
+    def create_pipeline_job(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_pipeline import run_pipeline
+
+        parsed = parse_pipeline_request(payload)
+        input_spec = payload["input"]
+        has_explicit_id = bool(payload.get("analysis_id"))
+        request = {
+            **payload,
+            "analysis_id": parsed["analysis_id"] if has_explicit_id else None,
+            "input": {**input_spec, "path": str(parsed["video_path"])},
+        }
+        record = app.state.store.create(request, kind="pipeline")
+        analysis_id = parsed["analysis_id"] if has_explicit_id else record.id
+        if not has_explicit_id:
+            def set_pipeline_analysis_id(item: JobRecord) -> None:
+                item.request["analysis_id"] = analysis_id
+            app.state.store.update(record.id, mutate=set_pipeline_analysis_id)
+        record_id = record.id
+
+        def analyzer(_request: dict[str, Any], _upload_dir: Path, progress: Any) -> dict[str, Any]:
+            output = run_pipeline(
+                parsed["video_path"],
+                method=parsed["method"],
+                region=parsed["region"],
+                bbox=parsed["bbox"],
+                tracking_options=parsed["tracking_options"],
+                calibration=parsed["calibration"],
+                segment_arcs=parsed["segment_arcs"],
+                max_objects=parsed["max_objects"],
+                output_dir=pipeline_directory(record_id),
+                render=parsed["render"],
+                analysis_id=analysis_id,
+                progress=progress,
+            )
+            return {
+                "result": output.result,
+                "warnings": [],
+                "progress": {
+                    "stage": "complete",
+                    "analysis_id": analysis_id,
+                    "artifact_keys": sorted(output.paths),
+                },
+            }
+
+        increment_metric("pipeline_jobs_total")
+        start_job_thread(app.state.store, record_id, analyzer)
+        return job_payload(app.state.store.get(record_id))
+
+    @app.get("/v1/pipeline-jobs")
+    def list_pipeline_jobs(limit: int = 50, offset: int = 0, status: str | None = None) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        records = app.state.store.list(limit, offset=max(offset, 0), status=status, kind="pipeline")
+        return {"jobs": [job_payload(record) for record in records]}
+
+    @app.get("/v1/pipeline-jobs/{job_id}")
+    def get_pipeline_job(job_id: str) -> dict[str, Any]:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "pipeline":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown pipeline job {job_id}"}},
+            )
+        return job_payload(record)
+
+    @app.get("/v1/pipeline-jobs/{job_id}/result")
+    def get_pipeline_job_result(job_id: str) -> JSONResponse:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "pipeline":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown pipeline job {job_id}"}},
+            )
+        if record.status != "succeeded" or record.result is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": {
+                        "code": "result_not_ready",
+                        "message": f"job {job_id} is {record.status}",
+                    }
+                },
+            )
+        return JSONResponse(content=record.result)
+
+    @app.get("/v1/pipeline-jobs/{job_id}/artifacts/{artifact}")
+    def get_pipeline_job_artifact(job_id: str, artifact: str) -> FileResponse:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "pipeline":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown pipeline job {job_id}"}},
+            )
+        if record.status != "succeeded" or record.result is None:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "result_not_ready", "message": f"job {job_id} is {record.status}"}},
+            )
+        return artifact_response(job_id, artifact)
+
+    @app.delete("/v1/pipeline-jobs/{job_id}")
+    def delete_pipeline_job(job_id: str) -> dict[str, Any]:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "pipeline":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown pipeline job {job_id}"}},
+            )
+        if record.status in ("queued", "running"):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "job_running", "message": f"job {job_id} is {record.status}"}},
+            )
+        app.state.store.delete(job_id)
+        shutil.rmtree(pipeline_directory(job_id), ignore_errors=True)
+        return {"deleted": True, "job_id": job_id}
 
     @app.post("/v1/world-view")
     def world_view(payload: dict[str, Any]) -> dict[str, Any]:
@@ -309,7 +866,7 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
     @app.get("/v1/analysis-jobs/{job_id}/world-view")
     def job_world_view(job_id: str) -> dict[str, Any]:
         record = app.state.store.get(job_id)
-        if record is None:
+        if record is None or record.kind != "analysis":
             raise HTTPException(
                 status_code=404,
                 detail={"error": {"code": "job_not_found", "message": f"unknown job {job_id}"}},
@@ -324,7 +881,7 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
     @app.get("/v1/analysis-jobs/{job_id}/evidence/{evidence_id}")
     def job_evidence(job_id: str, evidence_id: str) -> dict[str, Any]:
         record = app.state.store.get(job_id)
-        if record is None:
+        if record is None or record.kind != "analysis":
             raise HTTPException(
                 status_code=404,
                 detail={"error": {"code": "job_not_found", "message": f"unknown job {job_id}"}},
@@ -346,42 +903,56 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": "request requires an 'input' object"}},
             )
-        request = dict(payload)
-        if input_spec.get("type") == "video":
-            video_path = resolve_video_path_for_request(input_spec)
-            request["input"] = {**input_spec, "path": str(video_path)}
+        request = prepare_analysis_request(payload, input_error_code="invalid_request")
+        if not payload.get("analysis_id"):
+            # Defer the default id until the job record exists so it matches the job id.
+            request["analysis_id"] = None
         record = app.state.store.create(request)
-        analysis_id = str(request.get("analysis_id") or "")
+        analysis_id = request.get("analysis_id")
         if not analysis_id:
             analysis_id = record.id
-            app.state.store.update(
-                record.id,
-                mutate=lambda item: item.request.__setitem__("analysis_id", analysis_id),
-            )
-            request = {**request, "analysis_id": analysis_id}
-            stored = app.state.store.get(record.id)
-            if stored is not None:
-                stored.request = request
+            def set_analysis_id(item: JobRecord) -> None:
+                item.request["analysis_id"] = analysis_id
+            app.state.store.update(record.id, mutate=set_analysis_id)
         start_job_thread(app.state.store, record.id, analyze_request)
-        stored = app.state.store.get(record.id)
-        return job_payload(stored)
+        return job_payload(app.state.store.get(record.id))
 
     def job_payload(record: Any) -> dict[str, Any] | None:
         if record is None:
             return None
         payload = record.to_dict()
-        payload["result_url"] = f"/v1/analysis-jobs/{record.id}/result"
+        if record.kind == "pipeline":
+            payload["result_url"] = f"/v1/pipeline-jobs/{record.id}/result"
+            result = record.result if isinstance(record.result, dict) else {}
+            payload["artifact_urls"] = {
+                str(key): f"/v1/pipeline-jobs/{record.id}/artifacts/{key}"
+                for key in sorted((result.get("paths") or {}).keys())
+            } if record.status == "succeeded" else {}
+        else:
+            payload["result_url"] = f"/v1/analysis-jobs/{record.id}/result"
         return payload
 
     @app.get("/v1/analysis-jobs")
-    def list_jobs(limit: int = 50) -> dict[str, Any]:
+    def list_jobs(
+        limit: int = 50,
+        offset: int = 0,
+        status: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any]:
         limit = max(1, min(limit, 200))
-        return {"jobs": [job_payload(record) for record in app.state.store.list(limit)]}
+        selected_kind = "analysis" if kind is None else kind
+        if selected_kind not in ("analysis", "pipeline"):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "kind must be analysis or pipeline"}},
+            )
+        records = app.state.store.list(limit, offset=max(offset, 0), status=status, kind=selected_kind)
+        return {"jobs": [job_payload(record) for record in records]}
 
     @app.get("/v1/analysis-jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
         record = app.state.store.get(job_id)
-        if record is None:
+        if record is None or record.kind != "analysis":
             raise HTTPException(
                 status_code=404,
                 detail={"error": {"code": "job_not_found", "message": f"unknown job {job_id}"}},
@@ -391,7 +962,7 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
     @app.get("/v1/analysis-jobs/{job_id}/result")
     def get_job_result(job_id: str) -> JSONResponse:
         record = app.state.store.get(job_id)
-        if record is None:
+        if record is None or record.kind != "analysis":
             raise HTTPException(
                 status_code=404,
                 detail={"error": {"code": "job_not_found", "message": f"unknown job {job_id}"}},
@@ -408,34 +979,53 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             )
         return JSONResponse(content=record.result)
 
+    @app.delete("/v1/analysis-jobs/{job_id}")
+    def delete_analysis_job(job_id: str) -> dict[str, Any]:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "analysis":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown job {job_id}"}},
+            )
+        if record.status in ("queued", "running"):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "job_running", "message": f"job {job_id} is {record.status}"}},
+            )
+        app.state.store.delete(job_id)
+        return {"deleted": True, "job_id": job_id}
+
     @app.post("/v1/videos", status_code=201)
     async def upload_video(file: UploadFile = File(...)) -> dict[str, Any]:
         root = upload_root()
         video_id = uuid.uuid4().hex
         filename = Path(file.filename or "video").name or "video"
-        suffix = Path(filename).suffix[:16] or ".bin"
+        suffix = safe_video_storage_suffix(filename)
         destination = root / f"{video_id}{suffix}"
+        limit = max_upload_bytes()
         size = 0
-        with destination.open("wb") as output:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > MAX_VIDEO_BYTES:
-                    output.close()
-                    destination.unlink(missing_ok=True)
-                    raise HTTPException(
-                        status_code=413,
-                        detail={
-                            "error": {
-                                "code": "video_too_large",
-                                "message": f"upload exceeds {MAX_VIDEO_BYTES} bytes",
-                            }
-                        },
-                    )
-                output.write(chunk)
-        await file.close()
+        try:
+            with destination.open("wb") as output:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        output.close()
+                        destination.unlink(missing_ok=True)
+                        raise HTTPException(
+                            status_code=413,
+                            detail={
+                                "error": {
+                                    "code": "video_too_large",
+                                    "message": f"upload exceeds {limit} bytes",
+                                }
+                            },
+                        )
+                    output.write(chunk)
+        finally:
+            await file.close()
         if size == 0:
             destination.unlink(missing_ok=True)
             raise HTTPException(
@@ -455,11 +1045,32 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             "original_filename": filename,
             "stored_filename": destination.name,
             "stored_path": str(destination),
+            "uploaded_at": time.time(),
             "size_bytes": size,
             **{key: value for key, value in metadata.items() if key not in ("path", "filename", "size_bytes")},
         }
-        video_metadata_path(video_id).write_text(json.dumps(record, indent=2))
+        atomic_write_text(video_metadata_path(video_id), json.dumps(record, indent=2))
         return record
+
+    @app.get("/v1/videos")
+    def list_videos(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        offset = max(offset, 0)
+        records: list[dict[str, Any]] = []
+        root = upload_root()
+        for path in root.glob("*.json"):
+            record = load_video_record(path.stem)
+            if record is not None:
+                records.append(record)
+        records.sort(
+            key=lambda item: float(item.get("uploaded_at") or 0.0),
+            reverse=True,
+        )
+        return {
+            "schema_version": 1,
+            "count": len(records),
+            "videos": records[offset: offset + limit],
+        }
 
     @app.get("/v1/videos/{video_id}")
     def get_video(video_id: str) -> dict[str, Any]:
@@ -471,12 +1082,70 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             )
         return record
 
+    @app.get("/v1/videos/{video_id}/file")
+    def get_video_file(video_id: str) -> FileResponse:
+        record = load_video_record(video_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "video_not_found", "message": f"unknown video_id {video_id}"}},
+            )
+        try:
+            path = resolve_video_path(record, data_directory())
+        except VideoLookupError as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "video_not_found", "message": str(error)}},
+            ) from error
+        media_type = {
+            ".mp4": "video/mp4",
+            ".m4v": "video/mp4",
+            ".mov": "video/quicktime",
+            ".avi": "video/x-msvideo",
+            ".mkv": "video/x-matroska",
+            ".webm": "video/webm",
+        }.get(path.suffix.lower(), "application/octet-stream")
+        return FileResponse(
+            path,
+            media_type=media_type,
+            filename=record.get("original_filename") or path.name,
+            content_disposition_type="inline",
+        )
+
+    @app.delete("/v1/videos/{video_id}")
+    def delete_video(video_id: str) -> dict[str, Any]:
+        record = load_video_record(video_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "video_not_found", "message": f"unknown video_id {video_id}"}},
+            )
+        try:
+            path = resolve_video_path(record, data_directory())
+            path.unlink(missing_ok=True)
+        except VideoLookupError:
+            pass
+        try:
+            video_metadata_path(video_id).unlink(missing_ok=True)
+        except ValueError:
+            pass
+        return {"deleted": True, "video_id": video_id}
+
+    origins = cors_origins()
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["X-Request-ID", "X-Correlation-ID", "X-Response-Time-Ms"],
+        )
+
     return app
 
 
 def cleanup_directory(directory: Path) -> None:
-    import shutil
-
     shutil.rmtree(directory, ignore_errors=True)
 
 

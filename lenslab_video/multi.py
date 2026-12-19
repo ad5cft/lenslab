@@ -1,14 +1,19 @@
-"""Multi-object tracking by detection with nearest-neighbour identity association.
+"""Multi-object tracking by detection with Kalman motion + optimal assignment.
 
 A detector (bright blob or motion) reports every plausible blob in a frame.
-This module associates those detections across frames with a constant-velocity
-prediction and a greedy nearest-neighbour assignment, then emits one
-``TrackingResult`` per object. The measurement kernel is run per track by the
-caller, because the kernel contract is single-track.
+This module associates those detections across frames using a constant-velocity
+Kalman filter per track, an optimal Hungarian assignment with a hard distance
+gate, and an optional local appearance descriptor (colour histogram) to help
+disambiguate crossing objects. Detections are finally associated in one global
+step rather than greedily, following the SORT/ByteTrack/OC-SORT family of
+tracking-by-detection algorithms while keeping LensLab dependency-light (NumPy
+and OpenCV only).
 
-Identity association is intentionally simple: it handles independent objects
-and brief occlusions, but it can swap identities when two objects cross. It is
-a provider diagnostic, not a proof of identity.
+Identity association remains a heuristic: it handles independent objects and
+brief occlusions better than nearest-neighbour-only association, but it can
+still swap identities when two objects have the same appearance and cross. It
+is a provider diagnostic, not a proof of identity. The measurement kernel is
+run per track by the caller, because the kernel contract is single-track.
 """
 
 from __future__ import annotations
@@ -24,6 +29,9 @@ import numpy as np
 from .tracking import ON_MISSING_POLICIES, TrackedPoint, TrackingError, TrackingResult, _finalize
 
 Detector = Callable[[np.ndarray], list[tuple[float, float, float]]]
+_INFEASIBLE = 1.0e12
+_PROCESS_NOISE = 1.0
+_MEASUREMENT_NOISE = 2.0
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,50 @@ class MultiTrackResult:
         self.tracks[track_index].write_csv(destination)
 
 
+class _KalmanTrack:
+    """Constant-velocity 2D Kalman filter on ``[x, y, vx, vy]``."""
+
+    def __init__(self, x: float, y: float):
+        self.mean = np.asarray([x, y, 0.0, 0.0], dtype=np.float64)
+        self.covariance = np.diag([4.0, 4.0, 100.0, 100.0]).astype(np.float64)
+
+    def predict(self, *, dt: float = 1.0) -> tuple[float, float]:
+        transition = np.asarray(
+            [
+                [1.0, 0.0, dt, 0.0],
+                [0.0, 1.0, 0.0, dt],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        q = _PROCESS_NOISE
+        process = q * np.asarray(
+            [
+                [dt ** 4 / 4.0, 0.0, dt ** 3 / 2.0, 0.0],
+                [0.0, dt ** 4 / 4.0, 0.0, dt ** 3 / 2.0],
+                [dt ** 3 / 2.0, 0.0, dt ** 2, 0.0],
+                [0.0, dt ** 3 / 2.0, 0.0, dt ** 2],
+            ],
+            dtype=np.float64,
+        )
+        self.mean = transition @ self.mean
+        self.covariance = transition @ self.covariance @ transition.T + process
+        return float(self.mean[0]), float(self.mean[1])
+
+    def update(self, x: float, y: float) -> None:
+        observation = np.asarray([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+        measurement_covariance = np.eye(2) * _MEASUREMENT_NOISE
+        innovation = np.asarray([x, y], dtype=np.float64) - observation @ self.mean
+        innovation_covariance = observation @ self.covariance @ observation.T + measurement_covariance
+        gain = self.covariance @ observation.T @ np.linalg.inv(innovation_covariance)
+        self.mean = self.mean + gain @ innovation
+        self.covariance = (np.eye(4) - gain @ observation) @ self.covariance
+
+    def position(self) -> tuple[float, float]:
+        return float(self.mean[0]), float(self.mean[1])
+
+
 @dataclass
 class _TrackState:
     track_id: str
@@ -54,6 +106,8 @@ class _TrackState:
     prediction: tuple[float, float] | None = None
     missing: int = 0
     active: bool = True
+    filter: _KalmanTrack | None = None
+    descriptor: np.ndarray | None = None
 
 
 def _validate(
@@ -63,6 +117,8 @@ def _validate(
     max_objects: int,
     min_points: int,
     on_missing: str,
+    use_appearance: bool,
+    appearance_weight: float,
 ) -> None:
     if max_distance_px is not None and (not math.isfinite(max_distance_px) or max_distance_px <= 0):
         raise TrackingError("max_distance_px must be positive and finite")
@@ -74,18 +130,100 @@ def _validate(
         raise TrackingError("min_points must be at least 2")
     if on_missing not in ON_MISSING_POLICIES:
         raise TrackingError(f"on_missing must be one of {', '.join(ON_MISSING_POLICIES)}")
+    if not isinstance(use_appearance, bool):
+        raise TrackingError("use_appearance must be a boolean")
+    if not math.isfinite(appearance_weight) or appearance_weight < 0.0:
+        raise TrackingError("appearance_weight must be non-negative and finite")
 
 
-def _predict(state: _TrackState) -> tuple[float, float]:
-    points = state.points
-    if len(points) >= 2:
-        return (
-            2.0 * points[-1].x_px - points[-2].x_px,
-            2.0 * points[-1].y_px - points[-2].y_px,
-        )
-    if len(points) == 1:
-        return points[-1].x_px, points[-1].y_px
-    return 0.0, 0.0
+def _appearance_descriptor(frame: np.ndarray, x: float, y: float, radius: int = 8) -> np.ndarray:
+    """Normalized 4x4x4 BGR patch histogram used as a cheap appearance cue."""
+    height, width = frame.shape[:2]
+    center_x = max(0, min(int(round(x)), width - 1))
+    center_y = max(0, min(int(round(y)), height - 1))
+    left = max(0, center_x - radius)
+    right = min(width, center_x + radius + 1)
+    top = max(0, center_y - radius)
+    bottom = min(height, center_y + radius + 1)
+    patch = frame[top:bottom, left:right]
+    if patch.size == 0:
+        return np.zeros(64, dtype=np.float64)
+    quantized = (patch.astype(np.int32) // 64).clip(0, 3)
+    indices = quantized[:, :, 0] * 16 + quantized[:, :, 1] * 4 + quantized[:, :, 2]
+    histogram = np.bincount(indices.reshape(-1), minlength=64).astype(np.float64)
+    total = float(histogram.sum())
+    return histogram / total if total > 0.0 else histogram
+
+
+def _appearance_similarity(first: np.ndarray | None, second: np.ndarray | None) -> float:
+    if first is None or second is None:
+        return 0.0
+    return float(np.clip(np.dot(first, second), 0.0, 1.0))
+
+
+def _assign(cost: list[list[float]]) -> list[tuple[int, int]]:
+    """Solve a rectangular minimum-cost assignment (Hungarian algorithm).
+
+    Returns ``(row, column)`` pairs for a matrix with ``rows <= columns``.
+    Infeasible pairs use a large finite cost and are filtered by the caller.
+    """
+    if not cost or not cost[0]:
+        return []
+    rows = len(cost)
+    columns = len(cost[0])
+    transposed = rows > columns
+    if transposed:
+        cost = [list(row) for row in zip(*cost)]
+        rows, columns = columns, rows
+    u = [0.0] * (rows + 1)
+    v = [0.0] * (columns + 1)
+    p = [0] * (columns + 1)
+    way = [0] * (columns + 1)
+    for row in range(1, rows + 1):
+        p[0] = row
+        column0 = 0
+        minv = [_INFEASIBLE] * (columns + 1)
+        used = [False] * (columns + 1)
+        while True:
+            used[column0] = True
+            row0 = p[column0]
+            delta = _INFEASIBLE
+            column1 = 0
+            for column in range(1, columns + 1):
+                if used[column]:
+                    continue
+                current = cost[row0 - 1][column - 1] - u[row0] - v[column]
+                if current < minv[column]:
+                    minv[column] = current
+                    way[column] = column0
+                if minv[column] < delta:
+                    delta = minv[column]
+                    column1 = column
+            for column in range(columns + 1):
+                if used[column]:
+                    u[p[column]] += delta
+                    v[column] -= delta
+                else:
+                    minv[column] -= delta
+            column0 = column1
+            if p[column0] == 0:
+                break
+        while True:
+            column1 = way[column0]
+            p[column0] = p[column1]
+            column0 = column1
+            if column0 == 0:
+                break
+    assignment = [-1] * rows
+    for column in range(1, columns + 1):
+        if p[column] != 0:
+            assignment[p[column] - 1] = column - 1
+    pairs: list[tuple[int, int]] = []
+    for row, column in enumerate(assignment):
+        if column < 0:
+            continue
+        pairs.append((column, row) if transposed else (row, column))
+    return pairs
 
 
 def track_blobs(
@@ -99,15 +237,20 @@ def track_blobs(
     max_objects: int = 8,
     min_points: int = 8,
     on_missing: str = "omit",
+    use_appearance: bool = True,
+    appearance_weight: float = 0.25,
 ) -> MultiTrackResult:
     """Associate per-frame blob detections into object tracks.
 
     ``make_detector`` returns a callable that maps a frame to a list of
-    ``(x, y, score)`` detections. Detections are assigned greedily to the
-    nearest predicted track position within ``max_distance_px`` (default: 15%
-    of the frame diagonal). Unassigned detections start new tracks until
-    ``max_objects``; tracks missing for more than ``max_missing`` frames are
-    closed. Tracks with fewer than ``min_points`` points are dropped.
+    ``(x, y, score)`` detections. Each active track predicts its next position
+    with a constant-velocity Kalman filter; detections are assigned with the
+    Hungarian algorithm under a hard Euclidean gate (default: 15% of the frame
+    diagonal). An optional normalized colour-histogram term adds an appearance
+    penalty to the assignment cost. Unassigned detections start new tracks while
+    fewer than ``max_objects`` tracks are active; tracks missing for more than
+    ``max_missing`` frames are closed. Tracks with fewer than ``min_points``
+    points are dropped.
     """
     _validate(
         max_distance_px=max_distance_px,
@@ -115,6 +258,8 @@ def track_blobs(
         max_objects=max_objects,
         min_points=min_points,
         on_missing=on_missing,
+        use_appearance=use_appearance,
+        appearance_weight=appearance_weight,
     )
 
     capture = cv2.VideoCapture(str(video_path))
@@ -147,38 +292,69 @@ def track_blobs(
             last_decoder_time = timestamp_s
 
         detections = detector(frame)
-        for state in states:
-            if state.active:
-                state.prediction = _predict(state)
+        descriptors = [
+            _appearance_descriptor(frame, x, y) if use_appearance else None
+            for x, y, _score in detections
+        ]
+        active_states = [state for state in states if state.active]
+        for state in active_states:
+            if state.filter is not None:
+                state.prediction = state.filter.predict()
+            elif state.points:
+                state.prediction = (state.points[-1].x_px, state.points[-1].y_px)
 
-        pairs: list[tuple[float, int, int]] = []
-        for track_index, state in enumerate(states):
-            if not state.active or state.prediction is None:
-                continue
-            for detection_index, (x, y, _score) in enumerate(detections):
-                distance = math.hypot(x - state.prediction[0], y - state.prediction[1])
-                if distance <= max_distance_px:
-                    pairs.append((distance, track_index, detection_index))
-        pairs.sort()
+        assignment: list[tuple[int, int]] = []
+        if active_states and detections:
+            cost_matrix: list[list[float]] = []
+            for state in active_states:
+                predicted = state.prediction or (0.0, 0.0)
+                row: list[float] = []
+                for detection_index, (x, y, _score) in enumerate(detections):
+                    distance = math.hypot(x - predicted[0], y - predicted[1])
+                    if distance > max_distance_px:
+                        row.append(_INFEASIBLE)
+                        continue
+                    penalty = 0.0
+                    if use_appearance and state.descriptor is not None and appearance_weight > 0.0:
+                        similarity = _appearance_similarity(
+                            state.descriptor, descriptors[detection_index]
+                        )
+                        penalty = appearance_weight * max_distance_px * (1.0 - similarity)
+                    row.append(distance + penalty)
+                cost_matrix.append(row)
+            for row_index, column_index in _assign(cost_matrix):
+                if cost_matrix[row_index][column_index] < _INFEASIBLE:
+                    assignment.append((row_index, column_index))
 
         assigned_tracks: set[int] = set()
         assigned_detections: set[int] = set()
-        for _distance, track_index, detection_index in pairs:
-            if track_index in assigned_tracks or detection_index in assigned_detections:
-                continue
-            assigned_tracks.add(track_index)
-            assigned_detections.add(detection_index)
-            state = states[track_index]
+        for track_offset, detection_index in assignment:
+            state = active_states[track_offset]
             x, y, score = detections[detection_index]
             state.points.append(
                 TrackedPoint(frame_count, timestamp_s, x, y, score, metric, provider)
             )
+            if state.filter is None:
+                state.filter = _KalmanTrack(x, y)
+            else:
+                state.filter.update(x, y)
+            state.prediction = state.filter.position()
+            descriptor = descriptors[detection_index]
+            if state.descriptor is None:
+                state.descriptor = descriptor
+            elif descriptor is not None:
+                blended = 0.7 * state.descriptor + 0.3 * descriptor
+                total = float(blended.sum())
+                state.descriptor = blended / total if total > 0.0 else blended
             state.missing = 0
+            assigned_tracks.add(id(state))
+            assigned_detections.add(detection_index)
 
+        active_count = sum(1 for state in states if state.active)
         for detection_index, (x, y, score) in enumerate(detections):
             if detection_index in assigned_detections:
                 continue
-            if len(states) >= max_objects:
+            if active_count >= max_objects:
                 dropped_detections += 1
                 continue
             state = _TrackState(track_id=f"track-{next_track}")
@@ -186,11 +362,14 @@ def track_blobs(
             state.points.append(
                 TrackedPoint(frame_count, timestamp_s, x, y, score, metric, provider)
             )
+            state.filter = _KalmanTrack(x, y)
             state.prediction = (x, y)
+            state.descriptor = descriptors[detection_index]
             states.append(state)
+            active_count += 1
 
-        for track_index, state in enumerate(states):
-            if not state.active or track_index in assigned_tracks:
+        for state in states:
+            if not state.active or id(state) in assigned_tracks:
                 continue
             state.missing += 1
             if state.missing > max_missing:
@@ -294,6 +473,8 @@ def track_bright_blobs_multi(
     max_objects: int = 8,
     min_points: int = 8,
     on_missing: str = "omit",
+    use_appearance: bool = True,
+    appearance_weight: float = 0.25,
 ) -> MultiTrackResult:
     """Associate bright blobs into object tracks (see :func:`track_blobs`)."""
     return track_blobs(
@@ -315,6 +496,8 @@ def track_bright_blobs_multi(
         max_objects=max_objects,
         min_points=min_points,
         on_missing=on_missing,
+        use_appearance=use_appearance,
+        appearance_weight=appearance_weight,
     )
 
 
@@ -337,6 +520,8 @@ def track_motion_blobs_multi(
     max_objects: int = 8,
     min_points: int = 8,
     on_missing: str = "omit",
+    use_appearance: bool = True,
+    appearance_weight: float = 0.25,
 ) -> MultiTrackResult:
     """Associate MOG2 motion blobs into object tracks (see :func:`track_blobs`)."""
     return track_blobs(
@@ -361,6 +546,8 @@ def track_motion_blobs_multi(
         max_objects=max_objects,
         min_points=min_points,
         on_missing=on_missing,
+        use_appearance=use_appearance,
+        appearance_weight=appearance_weight,
     )
 
 

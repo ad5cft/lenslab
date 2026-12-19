@@ -79,7 +79,11 @@ class ApiTests(unittest.TestCase):
         self.assertIn("quadratic-acceleration", measurements)
         self.assertIn("bounce-velocity-change", measurements)
         self.assertEqual(measurements["bounce-velocity-change"]["event_status"], "confirmed")
-        self.assertTrue(any("measurement kernel ran on the" in warning for warning in body["warnings"]))
+        backend = body["progress"]["kernel_backend"]
+        if backend == "python_fallback":
+            self.assertTrue(any("measurement kernel ran on the" in warning for warning in body["warnings"]))
+        else:
+            self.assertEqual(backend, "rust")
         events = body["result"]["world_model"]["event_hypotheses"]
         self.assertEqual(events[0]["event_type"], "bounce")
         self.assertEqual(events[0]["event_status"], "confirmed")

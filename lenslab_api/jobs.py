@@ -10,7 +10,7 @@ a durable queue later only requires preserving the job record contract.
 from __future__ import annotations
 
 import json
-import os
+import logging
 import shutil
 import threading
 import time
@@ -19,10 +19,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .config import jobs_directory as configured_jobs_directory
 from .kernel import KernelError, run_kernel
+
+logger = logging.getLogger("lenslab.jobs")
 
 JOB_SCHEMA_VERSION = 1
 JOB_STATUSES = ("queued", "running", "succeeded", "failed")
+JOB_KINDS = ("analysis", "pipeline")
 
 
 class JobError(RuntimeError):
@@ -30,10 +34,7 @@ class JobError(RuntimeError):
 
 
 def jobs_directory() -> Path:
-    override = os.environ.get("LENSLAB_JOBS_DIR")
-    if override:
-        return Path(override)
-    return Path(__file__).resolve().parent.parent / "var" / "jobs"
+    return configured_jobs_directory()
 
 
 @dataclass
@@ -47,12 +48,14 @@ class JobRecord:
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     warnings: list[str] = field(default_factory=list)
+    kind: str = "analysis"
     schema_version: int = JOB_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "id": self.id,
+            "kind": self.kind,
             "status": self.status,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -80,18 +83,23 @@ class JobStore:
                 data = json.loads(path.read_text())
             except (OSError, json.JSONDecodeError):
                 continue
-            if not isinstance(data, dict) or "id" not in data:
+            if not isinstance(data, dict) or not isinstance(data.get("id"), str):
                 continue
+            request = data.get("request")
+            progress = data.get("progress")
+            warnings = data.get("warnings")
+            kind = data.get("kind")
             record = JobRecord(
                 id=str(data["id"]),
                 status=str(data.get("status", "failed")),
-                created_at=float(data.get("created_at", 0.0)),
-                updated_at=float(data.get("updated_at", 0.0)),
-                request=dict(data.get("request", {})),
-                progress=dict(data.get("progress", {})),
-                result=data.get("result"),
-                error=data.get("error"),
-                warnings=list(data.get("warnings", [])),
+                created_at=float(data.get("created_at", 0.0) or 0.0),
+                updated_at=float(data.get("updated_at", 0.0) or 0.0),
+                request=dict(request) if isinstance(request, dict) else {},
+                progress=dict(progress) if isinstance(progress, dict) else {},
+                result=data.get("result") if isinstance(data.get("result"), dict) else None,
+                error=data.get("error") if isinstance(data.get("error"), dict) else None,
+                warnings=list(warnings) if isinstance(warnings, list) else [],
+                kind=str(kind) if kind in JOB_KINDS else "analysis",
             )
             # A job persisted as running/queued was interrupted by a restart.
             if record.status in ("queued", "running"):
@@ -111,7 +119,15 @@ class JobStore:
         temporary.write_text(json.dumps(record.to_dict(), indent=2))
         temporary.replace(self._path(record.id))
 
-    def create(self, request: dict[str, Any], *, has_video: bool = False) -> JobRecord:
+    def create(
+        self,
+        request: dict[str, Any],
+        *,
+        has_video: bool = False,
+        kind: str = "analysis",
+    ) -> JobRecord:
+        if kind not in JOB_KINDS:
+            raise JobError(f"unsupported job kind: {kind}")
         now = time.time()
         job_id = uuid.uuid4().hex
         record = JobRecord(
@@ -120,6 +136,7 @@ class JobStore:
             created_at=now,
             updated_at=now,
             request=request,
+            kind=kind,
         )
         with self._lock:
             self._records[job_id] = record
@@ -148,10 +165,41 @@ class JobStore:
         with self._lock:
             return self._records.get(job_id)
 
-    def list(self, limit: int = 50) -> list[JobRecord]:
+    def list(
+        self,
+        limit: int = 50,
+        *,
+        offset: int = 0,
+        status: str | None = None,
+        kind: str | None = None,
+    ) -> list[JobRecord]:
         with self._lock:
-            records = sorted(self._records.values(), key=lambda item: item.created_at, reverse=True)
-        return records[:limit]
+            records = list(self._records.values())
+        if status is not None:
+            records = [item for item in records if item.status == status]
+        if kind is not None:
+            records = [item for item in records if item.kind == kind]
+        records.sort(key=lambda item: item.created_at, reverse=True)
+        return records[max(offset, 0): max(offset, 0) + limit]
+
+    def counts(self, *, kind: str | None = None) -> dict[str, int]:
+        with self._lock:
+            records = [item for item in self._records.values() if kind is None or item.kind == kind]
+        result = {status: 0 for status in JOB_STATUSES}
+        for record in records:
+            if record.status in result:
+                result[record.status] += 1
+        result["total"] = len(records)
+        return result
+
+    def delete(self, job_id: str) -> JobRecord | None:
+        with self._lock:
+            record = self._records.pop(job_id, None)
+            if record is None:
+                return None
+            self._path(job_id).unlink(missing_ok=True)
+        self.cleanup_uploads(job_id)
+        return record
 
     def cleanup_uploads(self, job_id: str) -> None:
         directory = self.directory / f"{job_id}.upload"
@@ -192,7 +240,8 @@ def run_job(
             record.progress = payload.get("progress", {"stage": "complete"})
             record.error = None
         store.update(job_id, mutate=mark_success)
-    except (JobError, KernelError, OSError, ValueError) as error:
+    except Exception as error:  # noqa: BLE001 - any worker failure must be recorded
+        logger.error("job %s failed: %s", job_id, error)
         def mark_failed(record: JobRecord) -> None:
             record.status = "failed"
             record.error = {"code": type(error).__name__, "message": str(error)}
@@ -259,12 +308,14 @@ def analyze_request(
 
 
 __all__ = [
+    "JOB_KINDS",
     "JOB_STATUSES",
     "JOB_SCHEMA_VERSION",
     "JobError",
     "JobRecord",
     "JobStore",
     "analyze_request",
+    "jobs_directory",
     "run_job",
     "start_job_thread",
     "run_kernel",

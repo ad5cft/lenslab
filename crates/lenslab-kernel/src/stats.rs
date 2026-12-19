@@ -89,9 +89,7 @@ pub fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
     if x >= 1.0 {
         return 1.0;
     }
-    let ln_front = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b)
-        + a * x.ln()
-        + b * (1.0 - x).ln();
+    let ln_front = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln();
     let front = ln_front.exp();
     if x < (a + 1.0) / (a + b + 2.0) {
         front * betacf(a, b, x) / a
@@ -118,9 +116,7 @@ pub fn student_t_cdf(t: f64, degrees_of_freedom: f64) -> f64 {
 /// given degrees of freedom (i.e. the one-sided critical value; double it for a
 /// symmetric two-sided interval).
 pub fn student_t_critical(alpha: f64, degrees_of_freedom: f64) -> Option<f64> {
-    if !(alpha > 0.0 && alpha < 1.0)
-        || degrees_of_freedom <= 0.0
-        || !degrees_of_freedom.is_finite()
+    if !(alpha > 0.0 && alpha < 1.0) || degrees_of_freedom <= 0.0 || !degrees_of_freedom.is_finite()
     {
         return None;
     }
@@ -405,8 +401,7 @@ pub fn ols_quadratic(x: &[f64], y: &[f64]) -> Result<QuadraticFit, EstimateError
         .iter()
         .zip(y)
         .map(|(row, value)| {
-            let predicted =
-                coefficients[0] + coefficients[1] * row[1] + coefficients[2] * row[2];
+            let predicted = coefficients[0] + coefficients[1] * row[1] + coefficients[2] * row[2];
             (value - predicted).powi(2)
         })
         .sum::<f64>();
@@ -460,11 +455,17 @@ mod tests {
         let y = [1.0, 3.1, 4.9, 7.2, 8.8];
         let fit = ols_linear(&x, &y).unwrap();
         assert!((fit.slope - 1.97).abs() < 0.005, "slope {}", fit.slope);
-        assert!((fit.predict(0.0) - 1.06).abs() < 0.01, "intercept {}", fit.predict(0.0));
+        assert!(
+            (fit.predict(0.0) - 1.06).abs() < 0.01,
+            "intercept {}",
+            fit.predict(0.0)
+        );
         let slope_se = fit.slope_standard_error().unwrap();
         assert!(slope_se > 0.045 && slope_se < 0.065, "slope se {slope_se}");
         assert_eq!(fit.degrees_of_freedom(), 3.0);
-        assert!(fit.predict_standard_error(2.0).unwrap() < fit.predict_standard_error(10.0).unwrap());
+        assert!(
+            fit.predict_standard_error(2.0).unwrap() < fit.predict_standard_error(10.0).unwrap()
+        );
     }
 
     #[test]
@@ -477,7 +478,10 @@ mod tests {
     #[test]
     fn quadratic_fit_matches_known_curve_and_reports_uncertainty() {
         let x = [0.0, 1.0, 2.0, 3.0, 4.0];
-        let y = x.iter().map(|t| 1.0 + 2.0 * t - 4.9 * t * t).collect::<Vec<_>>();
+        let y = x
+            .iter()
+            .map(|t| 1.0 + 2.0 * t - 4.9 * t * t)
+            .collect::<Vec<_>>();
         let fit = ols_quadratic(&x, &y).unwrap();
         assert!((fit.position_at(2.0) - (1.0 + 4.0 - 19.6)).abs() < 1.0e-9);
         assert!((fit.velocity_at(2.0) - (2.0 - 19.6)).abs() < 1.0e-9);

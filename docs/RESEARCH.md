@@ -51,15 +51,29 @@ Takeaways:
 
 ## Current implementation choice
 
-Offer four isolated modes behind the same `TrackingResult`/CSV boundary:
+Offer these isolated modes behind the same `TrackingResult`/CSV boundary:
 
 - **OpenCV template mode:** small CPU-friendly dependency footprint, quick startup, transparent behavior, limited resilience.
 - **OpenCV Lucas-Kanade optical-flow mode:** sparse corners with forward-backward consistency and median-centroid aggregation; handles small appearance changes and faster motion, still CPU-only and dependency-light. Enabled via `--method optical_flow` or the API's `"method": "optical_flow"`.
+- **OpenCV built-in tracker mode (`mil`, capability-gated `kcf`/`csrt`):** first-frame box initialization with appearance-model tracking. MIL ships in the base `opencv-python-headless` 4.14 build; KCF/CSRT require an OpenCV contrib build and are exposed only when `cv2` reports them. Enabled via `--method mil` or the API's `"method": "mil"` with `bbox`; a successful update is a provider diagnostic, not a probability.
 - **Bright-blob mode:** HSV threshold plus connected components inside a fractional search region; a fast, transparent path for high-contrast roughly circular targets. Enabled via `--method bright_blob` or `"method": "bright_blob"` with `region`. Not a general object tracker.
 - **Motion mode:** promptless MOG2 background subtraction reporting the largest moving blob; needs a static camera and no prompt. Enabled via `--method motion` or `"method": "motion"`. Not a detector and carries no object identity.
 - **SAM 2 mode:** promptable mask propagation with stronger appearance/occlusion handling potential, but larger model/runtime cost and external checkpoint management.
 
 All providers emit identical CSV columns (provider-specific score metric and provider name are recorded), so downstream measurement and the result contract are provider-independent. Neither mode is ground truth. Both produce observations that must be calibrated, checked, and validated against known footage before physical measurements are trusted. CI tests the adapter boundary and mask-to-point conversion without downloading SAM 2, PyTorch, or model weights; actual SAM 2 inference remains an environment-specific integration test.
+
+## Multi-object association update (2026-12-20)
+
+A follow-up literature check confirmed the standard lightweight
+tracking-by-detection design: SORT/ByteTrack/OC-SORT-style Kalman prediction +
+optimal assignment, with an appearance cue for crossings. Rather than adding a
+heavy dependency, `lenslab_video/multi.py` implements the algorithm clean-room
+with NumPy/OpenCV: a constant-velocity 2D Kalman filter per track, rectangular
+Hungarian minimum-cost assignment under a hard distance gate, and an optional
+normalized 4x4x4 BGR histogram appearance term. See the 2026-12-20 survey in
+`docs/RESEARCH.md` for the BSD-3/Apache-2.0 projects that informed this choice.
+The documented crossing limitation remains: identical-looking objects can still
+swap identities.
 
 ## Real-footage findings (SAM 2 gallery clips)
 
@@ -95,3 +109,13 @@ on the same clip (`--region 0.35,0.15,1.0,1.0 --tracking-options '{"max_area":
 arcs, 2 confirmed bounces, inconsistent velocity-change signs) because it
 follows the largest moving region, which includes the juggler's body. It is a
 capability add, not a replacement for the bright-blob path on this scene.
+
+## Production API pattern check (2026-12-20)
+
+The backend hardening follows common open-source FastAPI production templates
+(readiness/liveness probes, request IDs, configurable CORS, bounded uploads,
+safe artifact downloads, non-root containers). LensLab keeps a single-process,
+file-backed job store instead of adding Redis/Celery/PostgreSQL so the
+deployment remains dependency-light; the job record and HTTP contracts are
+stable enough to swap in a durable queue later. See
+[PRODUCTION.md](PRODUCTION.md).

@@ -8,6 +8,12 @@ from .multi import (
     track_bright_blobs_multi,
     track_motion_blobs_multi,
 )
+from .opencv_tracker import (
+    OPENCV_TRACKER_METHODS,
+    opencv_tracker_available,
+    track_mil,
+    track_opencv_tracker,
+)
 from .sam2_adapter import mask_logits_to_point, track_sam2
 from .timing import TimingReport, analyze_timestamps, timestamp_basis_is_valid
 from .tracking import (
@@ -20,18 +26,22 @@ from .tracking import (
 
 __all__ = [
     "ON_MISSING_POLICIES",
+    "OPENCV_TRACKER_METHODS",
     "TimingReport",
     "TrackingError",
     "TrackingResult",
     "analyze_timestamps",
     "mask_logits_to_point",
+    "opencv_tracker_available",
     "timestamp_basis_is_valid",
     "MultiTrackResult",
     "track_bright_blob",
     "track_bright_blobs_multi",
     "track_blobs",
+    "track_mil",
     "track_motion_blobs",
     "track_motion_blobs_multi",
+    "track_opencv_tracker",
     "track_optical_flow",
     "track_sam2",
     "track_template",

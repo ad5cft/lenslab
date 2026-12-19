@@ -66,7 +66,7 @@ Every result should link to its supporting observations, method, assumptions, ca
 
 ### 7. API boundary
 
-The frontend is developed by a separate team. Backend responsibilities include accepting analysis requests, reporting job state, and returning stable structured results and evidence references. The current **v3** result envelope and JSON Schema are documented in [RESULT_CONTRACT.md](RESULT_CONTRACT.md); the Rust kernel validates the envelope/model and provides both encode (`to_json`) and decode (`from_json`) with re-validation. The FastAPI service in `lenslab_api` implements the HTTP boundary (`/v1/analyses`, `/v1/analysis-jobs`, `/v1/videos`); see [API.md](API.md).
+The frontend is developed by a separate team. Backend responsibilities include accepting analysis requests, reporting job state, and returning stable structured results and evidence references. The current **v3** result envelope and JSON Schema are documented in [RESULT_CONTRACT.md](RESULT_CONTRACT.md); the Rust kernel validates the envelope/model and provides both encode (`to_json`) and decode (`from_json`) with re-validation. The FastAPI service in `lenslab_api` implements the HTTP boundary (`/v1/analyses`, `/v1/analysis-jobs`, `/v1/pipeline`, `/v1/pipeline-jobs`, `/v1/videos`, artifacts, world-view/evidence, health/readiness/metrics); see [API.md](API.md) and [PRODUCTION.md](PRODUCTION.md). Inputs are validated and local paths are confined to configured roots; job records and pipeline artifacts are stored under `LENSLAB_DATA_DIR`.
 
 A result should be able to express:
 

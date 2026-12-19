@@ -13,7 +13,9 @@ python -m lenslab_eval --force-fallback
 ```
 
 The command exits non-zero if any check fails. CI runs the report and asserts
-overall pass plus interval coverage.
+overall pass plus interval coverage. The API bridge and `lenslab-bench` also
+accept `use_rust=False`; `--force-fallback` forces the Python mirror even when a
+compiled Rust kernel is present, and production uses the Rust kernel by default.
 
 ## Scenarios
 

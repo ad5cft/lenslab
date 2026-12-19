@@ -23,8 +23,12 @@ Environment variables:
 | `LENSLAB_DATA_DIR` | `<repo>/var` | Root for uploaded videos, scratch directories, and jobs. |
 | `LENSLAB_JOBS_DIR` | `<data dir>/jobs` | Job records. |
 | `LENSLAB_KERNEL_BIN` | auto-detected | Path to the compiled Rust `lenslab-kernel` binary. |
-| `LENSLAB_API_KEY` | unset | When set, all `/v1/*` requests must send matching `X-API-Key`. |
+| `LENSLAB_API_KEY` | unset | When set, all `/v1/*` requests must send matching `X-API-Key` (or `Authorization: Bearer`) header. |
 | `LENSLAB_MAX_VIDEO_BYTES` | `536870912` | Upload size limit (512 MiB). |
+| `LENSLAB_MAX_REQUEST_BYTES` | `16777216` | JSON request-body limit for non-upload endpoints (16 MiB). |
+| `LENSLAB_CORS_ORIGINS` | `*` | Comma-separated browser origins; set to `""` to disable CORS. |
+| `LENSLAB_ALLOWED_INPUT_ROOTS` | repo + data dir | Extra `os.pathsep`-separated filesystem roots from which `input.path` may be read. |
+| `LENSLAB_KERNEL_TIMEOUT_S` | `120` | Subprocess timeout for the Rust measurement kernel. |
 
 The API prefers the compiled Rust binary for measurement. If the binary is not
 available it falls back to a pure-Python mirror of the same estimators and
@@ -44,10 +48,29 @@ Non-2xx responses always have the shape:
 ```
 
 `details` appears for request-validation failures. Codes currently emitted:
-`invalid_request` (422), `analysis_error` (422), `job_error` (404),
-`job_not_found` (404), `video_not_found` (404), `video_too_large` (413),
-`empty_upload` (422), `undecodable_video` (422), `result_not_ready` (409),
-`unauthorized` (401), `http_error` (other).
+`invalid_request` (422), `analysis_error` (422), `pipeline_error` (422),
+`job_error` (404), `job_not_found` (404), `job_running` (409),
+`video_not_found` (404), `video_too_large` (413), `empty_upload` (422),
+`undecodable_video` (422), `result_not_ready` (409), `pipeline_not_found` (404),
+`artifact_not_found` (404), `invalid_artifact` (400), `path_not_allowed` (403),
+`file_not_found` (404), `request_too_large` (413), `unauthorized` (401),
+`internal_error` (500), `http_error` (other).
+
+Unexpected failures return the same JSON envelope (`internal_error`) rather than
+plain text. Every response carries `X-Request-ID`, `X-Correlation-ID` (echoing a
+valid incoming `X-Request-ID`/`X-Correlation-ID` or generating one), and basic
+security headers. `/v1/*` is protected by `X-API-Key` or `Authorization: Bearer`
+when `LENSLAB_API_KEY` is configured.
+
+## Path confinement
+
+HTTP callers may not read arbitrary host files through `input.path`. Relative
+paths resolve against the repository root and must resolve (after symlinks)
+inside the repository, `LENSLAB_DATA_DIR`, or an explicit root listed in
+`LENSLAB_ALLOWED_INPUT_ROOTS`. Outside paths return `403 path_not_allowed`.
+Uploaded videos are referenced by `video_id`. `analysis_id` and `video_id`
+values are restricted to `[A-Za-z0-9][A-Za-z0-9._-]*` without `..` so they
+cannot escape storage directories.
 
 ## Endpoints
 
@@ -56,13 +79,21 @@ Non-2xx responses always have the shape:
 ```json
 {
   "status": "ok",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "schema_version": 3,
   "kernel_binary": "target/debug/lenslab-kernel",
   "kernel_backend": "rust",
   "data_directory": "/repo/var"
 }
 ```
+
+### `GET /livez`, `GET /readyz`, `GET /metrics`
+
+`/livez` returns `{"status": "alive"}` without touching dependencies.
+`/readyz` verifies that the data and job directories are writable and reports
+the active kernel backend (`200` ready, `503` not ready). `/metrics` exposes
+lightweight Prometheus text counters for HTTP responses, analyses, synchronous
+pipeline runs, and job states without requiring an external metrics library.
 
 ### `POST /v1/videos`
 
@@ -93,6 +124,13 @@ Response (`201`):
 ```
 
 `GET /v1/videos/{video_id}` returns the same record or `404`.
+`GET /v1/videos` lists stored videos (`limit`/`offset`, newest first) as
+`{"schema_version": 1, "count": N, "videos": [...]}`.
+`GET /v1/videos/{video_id}/file` streams the stored video (with range support
+from Starlette/FileResponse) for the frontend player.
+`DELETE /v1/videos/{video_id}` removes the stored file and metadata record.
+Uploads with unknown extensions are stored under a neutral `.bin` suffix so a
+video named `clip.json` can never overwrite its own metadata record.
 
 ### `POST /v1/analyses`
 
@@ -141,8 +179,10 @@ Video tracking methods: `template` (OpenCV normalized cross-correlation),
 `optical_flow` (sparse Lucas-Kanade with forward-backward consistency),
 `bright_blob` (bright low-saturation blob in a fractional `region`; no `bbox`
 needed), `motion` (promptless MOG2 background subtraction for a static camera;
-no `bbox` needed), and `sam2` (optional external SAM 2 installation: also
-supply `sam2: {checkpoint, model_config, device}`). Tracking options include
+no `bbox` needed), `mil` (OpenCV MIL built-in tracker; requires `bbox`),
+`kcf`/`csrt` (capability-gated OpenCV contrib trackers; require `bbox` and an
+OpenCV build that exposes them), and `sam2` (optional external SAM 2
+installation: also supply `sam2: {checkpoint, model_config, device}`). Tracking options include
 `search_radius`, `maximum_search_radius`, `minimum_match_score`, and
 `on_missing` (`omit` / `interpolate` / `fail`). The bright-blob provider also
 accepts `min_area`, `max_area`, `value_min`, `saturation_max`, `min_aspect`,
@@ -189,8 +229,44 @@ Runs the opinionated end-to-end pipeline (auto provider selection, whole-track a
 kernel once per associated track; the response then carries `objects[]` with a
 per-object envelope, arcs, and derived estimates, and `derived` becomes an
 aggregate (`object_count`, summed bounce counts, `tracked_points_total`).
-Identity association is a nearest-neighbour heuristic and can swap identities
-when objects cross.
+Multi-object association uses a constant-velocity Kalman filter per track,
+Hungarian optimal assignment under a distance gate, and an optional local
+colour-histogram appearance cue. Identity association remains a heuristic and
+can swap identities when objects cross.
+
+Input options also include `bbox` (for `method: mil|kcf|csrt`),
+`segment_arcs` (default `true`), and `render` (default `true`). `analysis_id`
+is validated and propagated into the stored envelope and result JSON. The
+response includes `artifact_urls` mapping keys such as `result`, `summary`,
+`track`, `overlay`, and `track-<n>` to downloadable API URLs; `paths` remains
+available for server-side/CLI usage. Files are stored under
+`<data dir>/pipeline/<analysis_id>/`.
+
+```text
+GET  /v1/pipeline/{analysis_id}                         full result.json
+GET  /v1/pipeline/{analysis_id}/artifacts/{artifact}    artifact download
+DELETE /v1/pipeline/{analysis_id}                       remove stored output
+```
+
+### Asynchronous pipeline jobs
+
+`POST /v1/pipeline-jobs` accepts the same body as `/v1/pipeline` and returns
+`202` with a job record (`kind: "pipeline"`, `status: "queued"`,
+`result_url`, `artifact_urls`). Progress updates move through
+`probing → probed → tracking → tracked → measuring → measured → rendering →
+complete`, and are visible via:
+
+```text
+GET /v1/pipeline-jobs
+GET /v1/pipeline-jobs/{job_id}
+GET /v1/pipeline-jobs/{job_id}/result
+GET /v1/pipeline-jobs/{job_id}/artifacts/{artifact}
+DELETE /v1/pipeline-jobs/{job_id}
+```
+
+Artifacts for a job are stored under `<data dir>/pipeline/<job_id>/`. Jobs are
+persisted as JSON; any job that was `queued`/`running` when the process
+restarted is marked `failed` with code `interrupted`.
 
 Response (`200`):
 
@@ -198,9 +274,10 @@ Response (`200`):
 {
   "analysis_id": "demo",
   "schema_version": 1,
-  "report": {"source": {}, "method": "bright_blob", "provider": "opencv_bright_blob", "derived": {}},
+  "report": {"analysis_id": "demo", "source": {}, "method": "bright_blob", "provider": "opencv_bright_blob", "derived": {}},
   "derived": {"confirmed_bounce_count": 11, "gravity_px_s2_median": 3702.2},
-  "paths": {"result": "var/pipeline/demo/result.json", "summary": "...", "overlay": "..."},
+  "paths": {"result": "var/pipeline/demo/result.json", "summary": "...", "track": "...", "overlay": "..."},
+  "artifact_urls": {"result": "/v1/pipeline/demo/artifacts/result", "summary": "...", "track": "...", "overlay": "..."},
   "limitations": ["..."]
 }
 ```
@@ -215,7 +292,9 @@ background thread and records progress, warnings, result, or error.
 
 ### `GET /v1/analysis-jobs` and `GET /v1/analysis-jobs/{job_id}`
 
-List recent jobs (default limit 50, max 200) or fetch one job record:
+List recent jobs (default limit 50, max 200, optional `offset`, `status`, and
+`kind` query parameters) or fetch one job record. `DELETE /v1/analysis-jobs/{job_id}`
+removes a terminal job; `409 job_running` is returned while queued/running.
 
 ```json
 {

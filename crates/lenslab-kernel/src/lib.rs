@@ -11,9 +11,7 @@ pub mod result;
 pub mod stats;
 pub mod world;
 pub use result::{ResultEnvelope, ResultValidationError, RESULT_SCHEMA_VERSION};
-pub use world::{
-    Entity, EventHypothesis, Relationship, WorldModel, WorldModelError,
-};
+pub use world::{Entity, EventHypothesis, Relationship, WorldModel, WorldModelError};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PerceptionScore {
@@ -110,25 +108,12 @@ impl UncertaintyStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EstimateError {
     TooFewObservations,
-    EmptyCoordinates {
-        observation_id: String,
-    },
-    DimensionMismatch {
-        observation_id: String,
-    },
-    FrameMismatch {
-        observation_id: String,
-    },
-    InvalidTimestamp {
-        observation_id: String,
-    },
-    NonIncreasingTimestamps {
-        first_id: String,
-        second_id: String,
-    },
-    NonFiniteCoordinate {
-        observation_id: String,
-    },
+    EmptyCoordinates { observation_id: String },
+    DimensionMismatch { observation_id: String },
+    FrameMismatch { observation_id: String },
+    InvalidTimestamp { observation_id: String },
+    NonIncreasingTimestamps { first_id: String, second_id: String },
+    NonFiniteCoordinate { observation_id: String },
     InvalidCalibration,
     ExpectedPlanarCoordinates,
     CalibrationFrameMismatch,
@@ -398,9 +383,7 @@ pub struct TrajectoryFit {
     pub sample_count: usize,
 }
 
-pub fn fit_linear_trajectory(
-    observations: &[Observation],
-) -> Result<TrajectoryFit, EstimateError> {
+pub fn fit_linear_trajectory(observations: &[Observation]) -> Result<TrajectoryFit, EstimateError> {
     fit_linear_trajectory_with_options(observations, &FitOptions::default())
 }
 
@@ -467,9 +450,8 @@ pub fn fit_linear_trajectory_with_options(
         "RMS residual is descriptive, not a per-point bound".into(),
     ];
     if uncertainty.is_some() {
-        limitations.push(
-            "confidence interval is model-based and assumes independent residuals".into(),
-        );
+        limitations
+            .push("confidence interval is model-based and assumes independent residuals".into());
     }
     Ok(TrajectoryFit {
         velocity: Measurement {
@@ -604,8 +586,11 @@ pub fn fit_quadratic_trajectory_with_options(
         accelerations.push(fit.acceleration());
         squared_error += fit.residual_rms * fit.residual_rms * times.len() as f64;
         let critical = if fit.sample_count > 3 {
-            stats::student_t_critical_two_sided(1.0 - options.confidence_level, fit.degrees_of_freedom())
-                .ok_or(EstimateError::InvalidConfidenceLevel)?
+            stats::student_t_critical_two_sided(
+                1.0 - options.confidence_level,
+                fit.degrees_of_freedom(),
+            )
+            .ok_or(EstimateError::InvalidConfidenceLevel)?
         } else {
             0.0
         };
@@ -715,9 +700,10 @@ pub fn fit_quadratic_trajectory_with_options(
         sample_count: ordered.len(),
     };
     let classification = fit.motion_classification();
-    fit.acceleration
-        .limitations
-        .push(format!("motion classification: {}", classification.as_str()));
+    fit.acceleration.limitations.push(format!(
+        "motion classification: {}",
+        classification.as_str()
+    ));
     Ok(fit)
 }
 
@@ -733,11 +719,7 @@ pub fn fit_calibrated_planar_trajectory(
     observations: &[Observation],
     calibration: &PlanarScaleCalibration,
 ) -> Result<TrajectoryFit, EstimateError> {
-    fit_calibrated_planar_trajectory_with_options(
-        observations,
-        calibration,
-        &FitOptions::default(),
-    )
+    fit_calibrated_planar_trajectory_with_options(observations, calibration, &FitOptions::default())
 }
 
 pub fn fit_calibrated_planar_trajectory_with_options(
@@ -756,10 +738,8 @@ pub fn fit_calibrated_planar_trajectory_with_options(
         if observation.coordinates.len() != 2 {
             return Err(EstimateError::ExpectedPlanarCoordinates);
         }
-        let position = calibration.transform_point([
-            observation.coordinates[0],
-            observation.coordinates[1],
-        ])?;
+        let position = calibration
+            .transform_point([observation.coordinates[0], observation.coordinates[1]])?;
         transformed.push(Observation {
             id: observation.id.clone(),
             source_id: observation.source_id.clone(),
@@ -1009,7 +989,8 @@ fn analyze_bounce(
             }
             _ => false,
         };
-        let parameters = (pre.parameters_per_axis() + post.parameters_per_axis()) * dimensions as f64;
+        let parameters =
+            (pre.parameters_per_axis() + post.parameters_per_axis()) * dimensions as f64;
         let dof = (count * dimensions) as f64 - parameters;
         let score = (pre.sse + post.sse) / dof.max(1.0);
         candidates.push(BounceCandidate {
@@ -1062,9 +1043,8 @@ fn analyze_bounce(
             distance(ca)
                 .total_cmp(&distance(cb))
                 .then_with(|| {
-                    let balance = |candidate: &BounceCandidate| {
-                        candidate.pre.count.min(candidate.post.count)
-                    };
+                    let balance =
+                        |candidate: &BounceCandidate| candidate.pre.count.min(candidate.post.count);
                     balance(cb).cmp(&balance(ca))
                 })
                 .then_with(|| ca.boundary.cmp(&cb.boundary))
@@ -1189,11 +1169,9 @@ pub fn detect_bounce(
                     .pre
                     .degrees_of_freedom()
                     .min(candidate.post.degrees_of_freedom());
-                let critical = stats::student_t_critical_two_sided(
-                    1.0 - options.confidence_level,
-                    df,
-                )
-                .ok_or(EstimateError::InvalidConfidenceLevel)?;
+                let critical =
+                    stats::student_t_critical_two_sided(1.0 - options.confidence_level, df)
+                        .ok_or(EstimateError::InvalidConfidenceLevel)?;
                 let combined = (se_pre * se_pre + se_post * se_post).sqrt();
                 half_widths.push(critical * combined);
             }
@@ -1458,18 +1436,18 @@ pub fn reflect_linear_candidates(
             });
         }
     }
-    let Some(best) = candidates
-        .into_iter()
-        .min_by(|a, b| a.score.total_cmp(&b.score).then(a.boundary.cmp(&b.boundary)))
-    else {
+    let Some(best) = candidates.into_iter().min_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then(a.boundary.cmp(&b.boundary))
+    }) else {
         return Err(EstimateError::EventNotLocatable);
     };
 
     let mut pre_model = fit_linear_trajectory_with_options(&ordered[..best.boundary], options)?;
     let mut post_model = fit_linear_trajectory_with_options(&ordered[best.boundary..], options)?;
     let single_line = fit_linear_trajectory_with_options(&ordered, options)?;
-    let t_b = 0.5
-        * (ordered[best.boundary - 1].timestamp_s + ordered[best.boundary].timestamp_s);
+    let t_b = 0.5 * (ordered[best.boundary - 1].timestamp_s + ordered[best.boundary].timestamp_s);
     let pre_velocity: Vec<f64> = (0..dimensions)
         .map(|axis| {
             pre_model
@@ -1545,9 +1523,14 @@ pub fn reflect_linear_candidates(
         let pre_fit = stats::ols_linear(&times[..best.boundary], &pre_values)?;
         let post_fit = stats::ols_linear(&times[best.boundary..], &post_values)?;
         delta.push(post_fit.slope - pre_fit.slope);
-        let df = pre_fit.degrees_of_freedom().min(post_fit.degrees_of_freedom());
+        let df = pre_fit
+            .degrees_of_freedom()
+            .min(post_fit.degrees_of_freedom());
         min_df = min_df.min(df);
-        match (pre_fit.slope_standard_error(), post_fit.slope_standard_error()) {
+        match (
+            pre_fit.slope_standard_error(),
+            post_fit.slope_standard_error(),
+        ) {
             (Some(se_pre), Some(se_post)) => {
                 let combined = (se_pre * se_pre + se_post * se_post).sqrt();
                 widths.push(combined);
@@ -1556,9 +1539,8 @@ pub fn reflect_linear_candidates(
         }
     }
     let (uncertainty, uncertainty_status) = if uncertainty_available {
-        let critical =
-            stats::student_t_critical_two_sided(1.0 - options.confidence_level, min_df)
-                .ok_or(EstimateError::InvalidConfidenceLevel)?;
+        let critical = stats::student_t_critical_two_sided(1.0 - options.confidence_level, min_df)
+            .ok_or(EstimateError::InvalidConfidenceLevel)?;
         let scaled = widths.into_iter().map(|width| width * critical).collect();
         (
             Some(scaled),
@@ -1598,7 +1580,8 @@ pub fn reflect_linear_candidates(
                 "dominant axis index {}; linear segments ignore curvature",
                 best.motion_axis
             ),
-            "model comparison, not a confirmed event: use detect_bounce for hypothesis status".into(),
+            "model comparison, not a confirmed event: use detect_bounce for hypothesis status"
+                .into(),
         ],
         uncertainty_status,
     };
@@ -1644,15 +1627,17 @@ mod tests {
             // Frames 0..=7 are pre-impact (frame 7 is exactly 0.35 s); frames
             // 8.. are post-impact. Using the index avoids float boundary drift.
             let (x, y) = if index <= 7 {
-                (
-                    10.0 + 40.0 * t,
-                    100.0 + 300.0 * t + 0.5 * 200.0 * t * t,
-                )
+                (10.0 + 40.0 * t, 100.0 + 300.0 * t + 0.5 * 200.0 * t * t)
             } else {
                 let s = t - bounce_time;
                 (10.0 + 40.0 * t, impact - 240.0 * s + 0.5 * 200.0 * s * s)
             };
-            observations.push(observation(&format!("frame-{index}"), t, vec![x, y], "image_px"));
+            observations.push(observation(
+                &format!("frame-{index}"),
+                t,
+                vec![x, y],
+                "image_px",
+            ));
         }
         observations
     }
@@ -1747,7 +1732,12 @@ mod tests {
     fn calibration_rejects_zero_or_invalid_scale() {
         assert_eq!(
             PlanarScaleCalibration::from_reference_length(
-                "bad", "image_px", "world_m", [0.0, 0.0], 0.0, 1.0,
+                "bad",
+                "image_px",
+                "world_m",
+                [0.0, 0.0],
+                0.0,
+                1.0,
             ),
             Err(EstimateError::InvalidCalibration)
         );
@@ -1770,13 +1760,14 @@ mod tests {
 
     #[test]
     fn linear_fit_reports_quantified_velocity_uncertainty() {
-        let track: Vec<Observation> = [(0.0, 0.0), (1.0, 1.05), (2.0, 1.95), (3.0, 3.1), (4.0, 4.0)]
-            .iter()
-            .enumerate()
-            .map(|(index, (t, y))| {
-                observation(&format!("f{index}"), *t, vec![*y, 0.0], "image_px")
-            })
-            .collect();
+        let track: Vec<Observation> =
+            [(0.0, 0.0), (1.0, 1.05), (2.0, 1.95), (3.0, 3.1), (4.0, 4.0)]
+                .iter()
+                .enumerate()
+                .map(|(index, (t, y))| {
+                    observation(&format!("f{index}"), *t, vec![*y, 0.0], "image_px")
+                })
+                .collect();
         let fit = fit_linear_trajectory(&track).unwrap();
         let velocity = fit.velocity.value.as_ref().unwrap();
         let uncertainty = fit.velocity.uncertainty.as_ref().unwrap();
@@ -1846,9 +1837,7 @@ mod tests {
         ])
         .unwrap();
         assert!((result.acceleration.value.as_ref().unwrap()[0] - 6.0).abs() < 1e-8);
-        assert!(
-            (result.velocity_at_reference.value.as_ref().unwrap()[0] - 2.009).abs() < 1e-8
-        );
+        assert!((result.velocity_at_reference.value.as_ref().unwrap()[0] - 2.009).abs() < 1e-8);
         assert!(result.residual_rms < 1e-12);
         assert_eq!(result.acceleration_resolved, Some(true));
         assert_eq!(
@@ -1877,7 +1866,10 @@ mod tests {
                 observation(
                     &format!("f{index}"),
                     t,
-                    vec![5.0 + noise * 0.3, 40.0 + 50.0 * t + 0.5 * 98.0 * t * t + noise],
+                    vec![
+                        5.0 + noise * 0.3,
+                        40.0 + 50.0 * t + 0.5 * 98.0 * t * t + noise,
+                    ],
                     "image_px",
                 )
             })

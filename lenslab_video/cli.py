@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .bright_blob import track_bright_blob
 from .motion import track_motion_blobs
+from .opencv_tracker import OPENCV_TRACKER_METHODS, track_opencv_tracker
 from .sam2_adapter import track_sam2
 from .tracking import ON_MISSING_POLICIES, TrackingError, track_optical_flow, track_template
 
@@ -48,7 +49,11 @@ def main() -> None:
         help="what to do when a frame cannot be tracked confidently (default: omit)",
     )
     parser.add_argument("--metadata", help="optional path to write a JSON metadata sidecar (warnings, timing, failure status)")
-    parser.add_argument("--method", choices=("template", "optical_flow", "bright_blob", "motion", "sam2"), default="template")
+    parser.add_argument(
+        "--method",
+        choices=("template", "optical_flow", "bright_blob", "motion", "sam2") + OPENCV_TRACKER_METHODS,
+        default="template",
+    )
     parser.add_argument("--region", type=_region, metavar="X0,Y0,X1,Y1", help="fractional search region for --method bright_blob or motion (default: full frame)")
     parser.add_argument("--min-area", type=int, default=None, help="minimum blob area in pixels (default: 50 for bright_blob, 100 for motion)")
     parser.add_argument("--max-area", type=int, default=None, help="maximum blob area in pixels (default: 50000 for bright_blob, 200000 for motion)")
@@ -66,8 +71,8 @@ def main() -> None:
     arguments = parser.parse_args()
 
     try:
-        if arguments.method in ("template", "optical_flow", "sam2") and arguments.bbox is None:
-            parser.error("--bbox is required for --method template, optical_flow, and sam2")
+        if arguments.method in ("template", "optical_flow", "sam2", *OPENCV_TRACKER_METHODS) and arguments.bbox is None:
+            parser.error("--bbox is required for --method template, optical_flow, sam2, mil, kcf, and csrt")
         if arguments.method == "sam2":
             if not arguments.sam2_config or not arguments.sam2_checkpoint:
                 parser.error("--method sam2 requires --sam2-config and --sam2-checkpoint")
@@ -77,6 +82,13 @@ def main() -> None:
                 model_config=arguments.sam2_config,
                 checkpoint=arguments.sam2_checkpoint,
                 device=arguments.device,
+            )
+        elif arguments.method in OPENCV_TRACKER_METHODS:
+            result = track_opencv_tracker(
+                arguments.video,
+                arguments.bbox,
+                method=arguments.method,
+                on_missing=arguments.on_missing,
             )
         elif arguments.method == "optical_flow":
             result = track_optical_flow(

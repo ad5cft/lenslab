@@ -20,6 +20,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import kernel_timeout_s
+
 
 class KernelError(RuntimeError):
     """The measurement kernel could not analyze the observations."""
@@ -67,14 +69,29 @@ def parse_csv(csv_text: str) -> list[dict]:
             "(optionally followed by perception_score,perception_score_metric,perception_provider)"
         )
     observations: list[dict] = []
+    seen_ids: set[str] = set()
     for line_number, row in enumerate(rows[1:], start=2):
         if len(row) != len(header):
             raise KernelError(f"line {line_number}: expected {len(header)} columns, got {len(row)}")
+        observation_id = row[0].strip()
+        source_id = row[1].strip()
+        if not observation_id or not source_id:
+            raise KernelError(f"line {line_number}: id and source_id cannot be empty")
+        if observation_id in seen_ids:
+            raise KernelError(f"line {line_number}: duplicate observation id {observation_id!r}")
+        seen_ids.add(observation_id)
+        try:
+            timestamp = float(row[2])
+            coordinates = [float(row[3]), float(row[4])]
+        except ValueError as error:
+            raise KernelError(f"line {line_number}: invalid numeric value: {error}") from error
+        if not all(math.isfinite(value) for value in [timestamp, *coordinates]):
+            raise KernelError(f"line {line_number}: timestamps and coordinates must be finite")
         observation: dict = {
-            "id": row[0],
-            "source_id": row[1],
-            "timestamp_s": float(row[2]),
-            "coordinates": [float(row[3]), float(row[4])],
+            "id": observation_id,
+            "source_id": source_id,
+            "timestamp_s": timestamp,
+            "coordinates": coordinates,
             "coordinate_frame": "image_px",
             "perception_score": None,
         }
@@ -83,10 +100,16 @@ def parse_csv(csv_text: str) -> list[dict]:
                 raise KernelError(
                     f"line {line_number}: perception score, metric, and provider must be supplied together"
                 )
+            try:
+                score_value = float(row[5])
+            except ValueError as error:
+                raise KernelError(f"line {line_number}: invalid perception score: {error}") from error
+            if not math.isfinite(score_value):
+                raise KernelError(f"line {line_number}: perception score must be finite")
             observation["perception_score"] = {
-                "value": float(row[5]),
-                "metric": row[6],
-                "provider": row[7],
+                "value": score_value,
+                "metric": row[6].strip(),
+                "provider": row[7].strip(),
             }
         observations.append(observation)
     if len(observations) < 2:
@@ -101,9 +124,10 @@ def run_kernel(
     calibration: dict | None = None,
     confidence_level: float = 0.95,
     acceleration_significance: float = 0.05,
+    use_rust: bool = True,
 ) -> KernelInvocation:
-    """Run the Rust kernel if available, otherwise the Python fallback."""
-    binary = find_kernel_binary()
+    """Run the Rust kernel if available and allowed, otherwise the Python fallback."""
+    binary = find_kernel_binary() if use_rust else None
     if binary is not None:
         command = [binary, "--input", "-", "--analysis-id", analysis_id]
         if calibration is not None:
@@ -117,14 +141,21 @@ def run_kernel(
             command.extend(["--confidence-level", repr(float(confidence_level))])
         if acceleration_significance != 0.05:
             command.extend(["--acceleration-significance", repr(float(acceleration_significance))])
-        completed = subprocess.run(
-            command,
-            input=csv_text,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                command,
+                input=csv_text,
+                capture_output=True,
+                text=True,
+                timeout=kernel_timeout_s(),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise KernelError(
+                f"kernel timed out after {kernel_timeout_s():g} s"
+            ) from error
+        except OSError as error:
+            raise KernelError(f"could not execute kernel binary: {error}") from error
         if completed.returncode != 0:
             raise KernelError(completed.stderr.strip() or "kernel exited with an error")
         try:

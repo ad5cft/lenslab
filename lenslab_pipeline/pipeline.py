@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from lenslab_api.kernel import run_kernel
-from lenslab_api.video_probe import probe_video
+from lenslab_api.video_probe import VideoProbeError, probe_video
 from lenslab_eval.real_footage import (
     _points_to_csv,
     analyze_arc,
@@ -34,13 +34,15 @@ from .derived import derive_metrics
 from .render import render_overlay
 
 PROVIDER_METHODS = ("bright_blob", "motion")
+OPENCV_TRACKER_METHODS = ("mil", "kcf", "csrt")
+SUPPORTED_METHODS = ("auto",) + PROVIDER_METHODS + OPENCV_TRACKER_METHODS
 
 LIMITATIONS = [
     "perception providers report candidate observations, not ground truth",
     "derived physical quantities are estimates from the track, not kernel measurements",
     "a single-camera track cannot establish metric scale without calibration",
     "the single-candidate bounce detector may select an apex rather than an impact on periodic footage",
-    "multi-object identity association is a nearest-neighbour heuristic and can swap identities when objects cross",
+    "multi-object identity association is a Kalman/Hungarian heuristic with nearest-neighbour gating and an appearance cue; it can swap identities when objects cross",
     "the kernel contract is single-track, so a multi-object run is several independent single-track analyses and each object envelope names its entity track-1",
 ]
 
@@ -63,6 +65,7 @@ class PipelineOutput:
     @property
     def summary(self) -> dict[str, Any]:
         return {
+            "analysis_id": self.result.get("analysis_id"),
             "source": self.source,
             "method": self.method,
             "provider": self.provider,
@@ -104,6 +107,34 @@ def _track_quality(
     return quality, None
 
 
+def _validate_calibration(calibration: dict[str, float] | None) -> dict[str, float] | None:
+    if calibration is None:
+        return None
+    if not isinstance(calibration, dict):
+        raise ValueError("calibration must be an object or null")
+    required = ("reference_px", "reference_m", "origin_x", "origin_y")
+    missing = [key for key in required if key not in calibration]
+    if missing:
+        raise ValueError(f"calibration is missing required field(s): {', '.join(missing)}")
+    values = {key: float(calibration[key]) for key in required}
+    if any(not math.isfinite(value) for value in values.values()):
+        raise ValueError("calibration values must be finite")
+    if values["reference_px"] <= 0.0 or values["reference_m"] <= 0.0:
+        raise ValueError("calibration reference lengths must be positive")
+    return values
+
+
+def _validate_bbox(bbox: object) -> tuple[int, int, int, int] | None:
+    if bbox is None:
+        return None
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        raise ValueError("bbox must be [x, y, width, height]")
+    values = tuple(int(round(float(value))) for value in bbox)
+    if values[2] < 3 or values[3] < 3 or values[0] < 0 or values[1] < 0:
+        raise ValueError("bbox must have non-negative origin and at least 3x3 size")
+    return values  # type: ignore[return-value]
+
+
 def _select_provider(
     path: Path,
     *,
@@ -114,6 +145,7 @@ def _select_provider(
     height: int | None,
     max_objects: int = 1,
     width: int | None = None,
+    bbox: tuple[int, int, int, int] | None = None,
 ) -> tuple[str, list[Any], list[dict[str, Any]]]:
     """Track one or more objects, returning ``(method, tracks, attempts)``."""
     from lenslab_video import (
@@ -122,19 +154,50 @@ def _select_provider(
         track_bright_blobs_multi,
         track_motion_blobs,
         track_motion_blobs_multi,
+        track_opencv_tracker,
     )
 
-    single = {"bright_blob": track_bright_blob, "motion": track_motion_blobs}
+    single = {
+        "bright_blob": track_bright_blob,
+        "motion": track_motion_blobs,
+        "mil": lambda video, **options: track_opencv_tracker(video, bbox, method="mil", **options),
+        "kcf": lambda video, **options: track_opencv_tracker(video, bbox, method="kcf", **options),
+        "csrt": lambda video, **options: track_opencv_tracker(video, bbox, method="csrt", **options),
+    }
     multi = {"bright_blob": track_bright_blobs_multi, "motion": track_motion_blobs_multi}
     trackers = multi if max_objects > 1 else single
+    if method not in SUPPORTED_METHODS:
+        raise TrackingError(f"unknown tracking method: {method}")
     names = PROVIDER_METHODS if method == "auto" else (method,)
     attempts: list[dict[str, Any]] = []
     for name in names:
         tracker = trackers.get(name)
         if tracker is None:
+            if max_objects > 1 and name in OPENCV_TRACKER_METHODS:
+                raise TrackingError(
+                    f"method {name!r} is single-object only; use max_objects=1 with a bbox"
+                )
+            if name in OPENCV_TRACKER_METHODS and bbox is None:
+                attempts.append({
+                    "method": name,
+                    "tracks": [],
+                    "coverage": 0.0,
+                    "quality": 0.0,
+                    "error": f"method {name!r} requires a bbox [x, y, width, height]",
+                })
+                continue
             raise TrackingError(f"unknown tracking method: {name}")
         options = dict(tracking_options or {})
-        if region is not None:
+        if name in OPENCV_TRACKER_METHODS and bbox is None:
+            attempts.append({
+                "method": name,
+                "tracks": [],
+                "coverage": 0.0,
+                "quality": 0.0,
+                "error": f"method {name!r} requires a bbox [x, y, width, height]",
+            })
+            continue
+        if region is not None and name in PROVIDER_METHODS:
             options["region"] = region
         if max_objects > 1:
             options["max_objects"] = max_objects
@@ -250,6 +313,7 @@ def run_batch(
     *,
     method: str = "auto",
     region: tuple[float, float, float, float] | None = None,
+    bbox: tuple[int, int, int, int] | None = None,
     tracking_options: dict[str, Any] | None = None,
     calibration: dict[str, float] | None = None,
     output_dir: str | Path | None = None,
@@ -267,6 +331,7 @@ def run_batch(
                 path,
                 method=method,
                 region=region,
+                bbox=bbox,
                 tracking_options=tracking_options,
                 calibration=calibration,
                 segment_arcs=segment_arcs,
@@ -318,6 +383,7 @@ def _analyze_track(
         calibration=calibration,
         confidence_level=0.95,
         acceleration_significance=0.05,
+        use_rust=use_rust,
     )
     arcs: list[dict[str, Any]] | None = None
     if segment_arcs:
@@ -370,6 +436,7 @@ def run_pipeline(
     *,
     method: str = "auto",
     region: tuple[float, float, float, float] | None = None,
+    bbox: tuple[int, int, int, int] | None = None,
     tracking_options: dict[str, Any] | None = None,
     calibration: dict[str, float] | None = None,
     segment_arcs: bool = True,
@@ -377,14 +444,33 @@ def run_pipeline(
     output_dir: str | Path | None = None,
     render: bool = True,
     use_rust: bool = True,
+    analysis_id: str | None = None,
+    progress: Any | None = None,
 ) -> PipelineOutput:
     """Run a video through tracking, measurement, arc analysis, and reporting.
 
     ``max_objects`` greater than one switches to the multi-object providers and
-    runs the kernel once per associated track.
+    runs the kernel once per associated track. ``bbox`` initializes the
+    single-object OpenCV providers (``mil``/``kcf``/``csrt``).
     """
+    if isinstance(max_objects, bool) or not isinstance(max_objects, int) or max_objects < 1:
+        raise ValueError("max_objects must be a positive integer")
+    if method not in SUPPORTED_METHODS:
+        raise ValueError(f"unknown tracking method: {method}")
+    calibration = _validate_calibration(calibration)
+    bbox = _validate_bbox(bbox)
+    if max_objects > 1 and method in OPENCV_TRACKER_METHODS:
+        raise ValueError(f"method {method!r} is single-object only; use max_objects=1")
+
+    def notify(**payload: Any) -> None:
+        if progress is not None:
+            progress(payload)
+
     path = Path(video_path)
+    notify(stage="probing", video=path.name)
     probe = probe_video(path)
+    notify(stage="probed", frame_count=probe.get("frame_count"), width=probe.get("width"), height=probe.get("height"))
+    notify(stage="tracking", method=method)
     method_used, tracks, attempts = _select_provider(
         path,
         method=method,
@@ -394,14 +480,18 @@ def run_pipeline(
         height=probe.get("height"),
         max_objects=max_objects,
         width=probe.get("width"),
+        bbox=bbox,
     )
+    notify(stage="tracked", method=method_used, track_count=len(tracks))
 
+    base_analysis_id = analysis_id or path.stem
     objects: list[dict[str, Any]] = []
     for index, track in enumerate(tracks):
+        notify(stage="measuring", track_index=index, track_count=len(tracks))
         envelope, arcs, derived = _analyze_track(
             track,
             source_id=path.name,
-            analysis_id=f"{path.stem}-track{index}" if max_objects > 1 else path.stem,
+            analysis_id=f"{base_analysis_id}-track{index}" if max_objects > 1 else base_analysis_id,
             calibration=calibration,
             segment_arcs=segment_arcs,
             use_rust=use_rust,
@@ -419,6 +509,7 @@ def run_pipeline(
             "arcs": arcs,
             "derived": derived,
         })
+        notify(stage="measured", track_index=index, track_count=len(tracks), confirmed_bounces=objects[-1]["confirmed_bounce_count"])
 
     primary = objects[0]
     aggregate = _aggregate(objects)
@@ -435,10 +526,12 @@ def run_pipeline(
     result = {
         "schema_version": 1,
         "report_kind": "pipeline",
+        "analysis_id": base_analysis_id,
         "source": probe,
         "method": method_used,
         "provider": primary["provider"],
         "provider_warning": selected_attempt.get("error"),
+        "calibration": calibration,
         "object_count": len(objects),
         "tracking": {
             "point_count": primary["point_count"],
@@ -469,13 +562,16 @@ def run_pipeline(
     result_path.write_text(json.dumps(result, indent=2) + "\n")
     paths["result"] = str(result_path)
 
+    track_path = destination / "track.csv"
+    track_path.write_text(_points_to_csv(list(tracks[0].points), path.name))
+    paths["track"] = str(track_path)
     if max_objects > 1:
         for obj in objects:
-            track_path = destination / f"track-{obj['track_index']}.csv"
-            track_path.write_text(
+            indexed_path = destination / f"track-{obj['track_index']}.csv"
+            indexed_path.write_text(
                 _points_to_csv(list(tracks[obj["track_index"]].points), path.name)
             )
-            paths[f"track-{obj['track_index']}"] = str(track_path)
+            paths[f"track-{obj['track_index']}"] = str(indexed_path)
 
     output = PipelineOutput(
         source=probe,
@@ -494,9 +590,13 @@ def run_pipeline(
     paths["summary"] = str(summary_path)
 
     if render:
+        notify(stage="rendering")
         overlay = render_overlay(
             path, tracks[0], primary["arcs"], destination / "overlay.mp4", title=path.name
         )
         if overlay is not None:
             paths["overlay"] = str(overlay)
+    result["paths"] = dict(paths)
+    result_path.write_text(json.dumps(result, indent=2) + "\n")
+    notify(stage="complete", artifact_keys=sorted(paths))
     return output

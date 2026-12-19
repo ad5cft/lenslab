@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from .pipeline import run_batch, run_pipeline
+from .pipeline import SUPPORTED_METHODS, run_batch, run_pipeline
 
 
 def _region(value: str) -> tuple[float, float, float, float]:
@@ -16,6 +16,16 @@ def _region(value: str) -> tuple[float, float, float, float]:
         raise argparse.ArgumentTypeError("region must be four comma-separated fractions: x0,y0,x1,y1")
     if len(parts) != 4:
         raise argparse.ArgumentTypeError("region must be four comma-separated fractions: x0,y0,x1,y1")
+    return parts
+
+
+def _bbox(value: str) -> tuple[int, int, int, int]:
+    try:
+        parts = tuple(int(part) for part in value.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("bbox must be four comma-separated integers: x,y,width,height")
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError("bbox must be four comma-separated integers: x,y,width,height")
     return parts
 
 
@@ -30,11 +40,12 @@ def main() -> None:
     parser.add_argument("--out", help="output directory (default: <video>.lenslab/)")
     parser.add_argument(
         "--method",
-        choices=("auto", "bright_blob", "motion"),
+        choices=SUPPORTED_METHODS,
         default="auto",
-        help="perception provider; auto tries bright_blob then motion and keeps the best coverage",
+        help="perception provider; auto tries bright_blob then motion and keeps the best coverage; mil/kcf/csrt require --bbox",
     )
     parser.add_argument("--region", type=_region, metavar="X0,Y0,X1,Y1", help="fractional search region")
+    parser.add_argument("--bbox", type=_bbox, metavar="X,Y,W,H", help="first-frame box for mil/kcf/csrt")
     parser.add_argument("--tracking-options", help="JSON object of extra provider options")
     parser.add_argument("--reference-px", type=float, help="calibration reference length in pixels")
     parser.add_argument("--reference-m", type=float, help="calibration reference length in meters")
@@ -82,6 +93,7 @@ def main() -> None:
     common = {
         "method": arguments.method,
         "region": arguments.region,
+        "bbox": arguments.bbox,
         "tracking_options": tracking_options,
         "calibration": calibration,
         "segment_arcs": not arguments.no_arcs,

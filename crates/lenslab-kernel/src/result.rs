@@ -65,14 +65,41 @@ impl ResultEnvelope {
     pub fn to_json(&self) -> Result<String, ResultValidationError> {
         self.validate()?;
         let model = &self.world_model;
-        let observations = model.observations.iter().map(encode_observation).collect::<Vec<_>>().join(",");
-        let entities = model.entities.iter().map(|entity| format!(
-            "{{\"id\":{},\"entity_type\":{},\"label\":{}}}",
-            json_string(&entity.id), json_string(&entity.entity_type),
-            entity.label.as_deref().map(json_string).unwrap_or_else(|| "null".into())
-        )).collect::<Vec<_>>().join(",");
-        let calibrations = model.calibrations.iter().map(encode_calibration).collect::<Vec<_>>().join(",");
-        let measurements = model.measurements.iter().map(encode_measurement).collect::<Vec<_>>().join(",");
+        let observations = model
+            .observations
+            .iter()
+            .map(encode_observation)
+            .collect::<Vec<_>>()
+            .join(",");
+        let entities = model
+            .entities
+            .iter()
+            .map(|entity| {
+                format!(
+                    "{{\"id\":{},\"entity_type\":{},\"label\":{}}}",
+                    json_string(&entity.id),
+                    json_string(&entity.entity_type),
+                    entity
+                        .label
+                        .as_deref()
+                        .map(json_string)
+                        .unwrap_or_else(|| "null".into())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let calibrations = model
+            .calibrations
+            .iter()
+            .map(encode_calibration)
+            .collect::<Vec<_>>()
+            .join(",");
+        let measurements = model
+            .measurements
+            .iter()
+            .map(encode_measurement)
+            .collect::<Vec<_>>()
+            .join(",");
         let relationships = model.relationships.iter().map(|relationship| format!(
             "{{\"id\":{},\"subject_id\":{},\"predicate\":{},\"object_id\":{},\"evidence_observation_ids\":{}}}",
             json_string(&relationship.id), json_string(&relationship.subject_id),
@@ -119,13 +146,26 @@ fn json_string(value: &str) -> String {
 }
 
 fn json_string_array(values: &[String]) -> String {
-    format!("[{}]", values.iter().map(|value| json_string(value)).collect::<Vec<_>>().join(","))
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|value| json_string(value))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 fn json_number_array(values: &[f64]) -> String {
-    format!("[{}]", values.iter().map(f64::to_string).collect::<Vec<_>>().join(","))
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
-
 
 /// Minimal dependency-free JSON value used for decoding stored results.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,9 +297,8 @@ impl<'a> JsonParser<'a> {
                                     if !(0xDC00..=0xDFFF).contains(&second) {
                                         return json_error("invalid surrogate pair");
                                     }
-                                    let combined = 0x10000
-                                        + ((first - 0xD800) << 10)
-                                        + (second - 0xDC00);
+                                    let combined =
+                                        0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
                                     output.push(char::from_u32(combined).ok_or_else(|| {
                                         ResultValidationError::InvalidJson {
                                             message: "invalid unicode escape".into(),
@@ -276,7 +315,9 @@ impl<'a> JsonParser<'a> {
                                 })?);
                             }
                         }
-                        _ => return json_error(format!("invalid escape at byte {}", self.position)),
+                        _ => {
+                            return json_error(format!("invalid escape at byte {}", self.position))
+                        }
                     }
                 }
                 byte if byte < 0x20 => {
@@ -295,9 +336,11 @@ impl<'a> JsonParser<'a> {
                     if start + width > self.bytes.len() {
                         return json_error("truncated UTF-8 in string");
                     }
-                    let slice = std::str::from_utf8(&self.bytes[start..start + width])
-                        .map_err(|_| ResultValidationError::InvalidJson {
-                            message: "invalid UTF-8 in string".into(),
+                    let slice =
+                        std::str::from_utf8(&self.bytes[start..start + width]).map_err(|_| {
+                            ResultValidationError::InvalidJson {
+                                message: "invalid UTF-8 in string".into(),
+                            }
                         })?;
                     output.push_str(slice);
                     self.position = start + width;
@@ -317,9 +360,10 @@ impl<'a> JsonParser<'a> {
         let text = std::str::from_utf8(slice).map_err(|_| ResultValidationError::InvalidJson {
             message: "invalid unicode escape".into(),
         })?;
-        let value = u32::from_str_radix(text, 16).map_err(|_| ResultValidationError::InvalidJson {
-            message: "invalid unicode escape".into(),
-        })?;
+        let value =
+            u32::from_str_radix(text, 16).map_err(|_| ResultValidationError::InvalidJson {
+                message: "invalid unicode escape".into(),
+            })?;
         self.position += 4;
         Ok(value)
     }
@@ -336,13 +380,16 @@ impl<'a> JsonParser<'a> {
                 break;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.position])
-            .map_err(|_| ResultValidationError::InvalidJson {
+        let text = std::str::from_utf8(&self.bytes[start..self.position]).map_err(|_| {
+            ResultValidationError::InvalidJson {
                 message: "invalid number".into(),
-            })?;
-        let value = text.parse::<f64>().map_err(|_| ResultValidationError::InvalidJson {
-            message: format!("invalid number literal {text:?}"),
+            }
         })?;
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| ResultValidationError::InvalidJson {
+                message: format!("invalid number literal {text:?}"),
+            })?;
         if !value.is_finite() {
             return json_error("number is not finite");
         }
@@ -423,10 +470,7 @@ pub fn parse_json(input: &str) -> Result<JsonValue, ResultValidationError> {
     Ok(value)
 }
 
-fn required<'a>(
-    value: &'a JsonValue,
-    key: &str,
-) -> Result<&'a JsonValue, ResultValidationError> {
+fn required<'a>(value: &'a JsonValue, key: &str) -> Result<&'a JsonValue, ResultValidationError> {
     value
         .get(key)
         .ok_or_else(|| ResultValidationError::InvalidJson {
@@ -461,10 +505,7 @@ fn as_optional_number(
 
 fn as_string_array(value: &JsonValue, context: &str) -> Result<Vec<String>, ResultValidationError> {
     match value {
-        JsonValue::Array(items) => items
-            .iter()
-            .map(|item| as_string(item, context))
-            .collect(),
+        JsonValue::Array(items) => items.iter().map(|item| as_string(item, context)).collect(),
         _ => json_error(format!("{context} must be an array of strings")),
     }
 }
@@ -486,10 +527,7 @@ fn as_optional_number_array(
 
 fn as_number_array(value: &JsonValue, context: &str) -> Result<Vec<f64>, ResultValidationError> {
     match value {
-        JsonValue::Array(items) => items
-            .iter()
-            .map(|item| as_number(item, context))
-            .collect(),
+        JsonValue::Array(items) => items.iter().map(|item| as_number(item, context)).collect(),
         _ => json_error(format!("{context} must be an array of numbers")),
     }
 }
@@ -605,7 +643,10 @@ fn decode_measurement(value: &JsonValue) -> Result<Measurement, ResultValidation
         status,
         event_status: decode_event_status(required(value, "event_status")?)?,
         method: as_string(required(value, "method")?, "measurement.method")?,
-        evidence_ids: as_string_array(required(value, "evidence_ids")?, "measurement.evidence_ids")?,
+        evidence_ids: as_string_array(
+            required(value, "evidence_ids")?,
+            "measurement.evidence_ids",
+        )?,
         limitations: as_string_array(required(value, "limitations")?, "measurement.limitations")?,
         uncertainty_status: decode_uncertainty_status(required(value, "uncertainty_status")?)?,
     })
@@ -732,10 +773,18 @@ impl ResultEnvelope {
 }
 
 fn encode_observation(observation: &Observation) -> String {
-    let perception_score = observation.perception_score.as_ref().map(|score: &PerceptionScore| format!(
-        "{{\"value\":{},\"metric\":{},\"provider\":{}}}",
-        score.value, json_string(&score.metric), json_string(&score.provider)
-    )).unwrap_or_else(|| "null".into());
+    let perception_score = observation
+        .perception_score
+        .as_ref()
+        .map(|score: &PerceptionScore| {
+            format!(
+                "{{\"value\":{},\"metric\":{},\"provider\":{}}}",
+                score.value,
+                json_string(&score.metric),
+                json_string(&score.provider)
+            )
+        })
+        .unwrap_or_else(|| "null".into());
     format!(
         "{{\"id\":{},\"source_id\":{},\"timestamp_s\":{},\"coordinates\":{},\"coordinate_frame\":{},\"perception_score\":{}}}",
         json_string(&observation.id), json_string(&observation.source_id),
@@ -774,7 +823,11 @@ fn encode_uncertainty_status(status: &UncertaintyStatus) -> String {
 
 fn encode_measurement(measurement: &Measurement) -> String {
     let status = measurement.status.as_str();
-    let value = measurement.value.as_deref().map(json_number_array).unwrap_or_else(|| "null".into());
+    let value = measurement
+        .value
+        .as_deref()
+        .map(json_number_array)
+        .unwrap_or_else(|| "null".into());
     let uncertainty = measurement
         .uncertainty
         .as_deref()
@@ -855,7 +908,10 @@ mod tests {
         ));
         envelope.schema_version = RESULT_SCHEMA_VERSION;
         envelope.analysis_id = "  ".into();
-        assert_eq!(envelope.validate(), Err(ResultValidationError::EmptyAnalysisId));
+        assert_eq!(
+            envelope.validate(),
+            Err(ResultValidationError::EmptyAnalysisId)
+        );
     }
 
     #[test]
@@ -920,7 +976,10 @@ mod tests {
         assert!(json.contains("\"uncertainty\":[0.1,0.2]"), "{json}");
         assert!(json.contains("\"uncertainty_status\":{\"status\":\"quantified\",\"method\":\"ols_slope_se\",\"confidence_level\":0.95,\"assumptions\":[\"independent residuals\"]}"), "{json}");
         assert!(json.contains("\"event_status\":\"confirmed\""), "{json}");
-        assert!(json.contains("\"uncertainty\":{\"status\":\"quantified\",\"method\":\"student_t\""), "{json}");
+        assert!(
+            json.contains("\"uncertainty\":{\"status\":\"quantified\",\"method\":\"student_t\""),
+            "{json}"
+        );
     }
 
     #[test]
@@ -998,7 +1057,9 @@ mod tests {
     #[test]
     fn json_decoder_rejects_unsupported_versions_and_bad_input() {
         assert!(matches!(
-            ResultEnvelope::from_json("{\"schema_version\":2,\"analysis_id\":\"x\",\"world_model\":{}}"),
+            ResultEnvelope::from_json(
+                "{\"schema_version\":2,\"analysis_id\":\"x\",\"world_model\":{}}"
+            ),
             Err(ResultValidationError::UnsupportedSchemaVersion { found: 2, .. })
         ));
         assert!(matches!(
@@ -1011,7 +1072,10 @@ mod tests {
         ));
         // Strings with escapes and unicode survive decoding.
         let document = parse_json("{\"k\":\"a\\\"b\\n\\u00e9\"}").unwrap();
-        assert_eq!(document.get("k"), Some(&JsonValue::String("a\"b\né".into())));
+        assert_eq!(
+            document.get("k"),
+            Some(&JsonValue::String("a\"b\né".into()))
+        );
     }
 
     #[test]

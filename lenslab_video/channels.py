@@ -25,8 +25,8 @@ class AlignedChannel:
     unmatched_track_samples: int
     unmatched_series_samples: int
     max_skew_s: float
-    median_skew_s: float
-    skew_rms_s: float
+    median_skew_s: float | None
+    skew_rms_s: float | None
     matched_pairs: tuple[tuple[float, float, float], ...]  # (track_t, series_t, value)
     warnings: tuple[str, ...]
 
@@ -109,22 +109,26 @@ def align_channels(
             matched_series.add(best)
 
     warnings: list[str] = []
+    median: float | None = None
+    skew_rms: float | None = None
     if not pairs:
         warnings.append(
             f"no {name} samples matched within {max_skew_s:g} s; channels are not time-aligned"
         )
     else:
         skews_sorted = sorted(skews)
-        median = skews_sorted[len(skews_sorted) // 2]
+        middle = len(skews_sorted) // 2
+        median = (
+            skews_sorted[middle]
+            if len(skews_sorted) % 2
+            else 0.5 * (skews_sorted[middle - 1] + skews_sorted[middle])
+        )
         skew_rms = math.sqrt(sum(value * value for value in skews) / len(skews))
         if skew_rms > 0.5 * max_skew_s:
             warnings.append(
                 f"alignment skew RMS {skew_rms:.4f} s is more than half the tolerance "
                 f"{max_skew_s:g} s; check clock alignment between channels"
             )
-    if not pairs:
-        median = float("nan")
-        skew_rms = float("nan")
     return AlignedChannel(
         name=name,
         track_samples=len(ordered_track),

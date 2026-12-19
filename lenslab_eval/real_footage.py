@@ -244,6 +244,7 @@ def analyze_arc(
         analysis_id=analysis_id,
         confidence_level=0.95,
         acceleration_significance=0.05,
+        use_rust=use_rust,
     )
     world = invocation.envelope.get("world_model", {})
     events = list(world.get("event_hypotheses", []))
@@ -409,6 +410,7 @@ def run_real_footage_benchmark(
             analysis_id=analysis_id or path.stem,
             confidence_level=0.95,
             acceleration_significance=0.05,
+            use_rust=use_rust,
         )
         backend = invocation.backend
         world = invocation.envelope.get("world_model", {})

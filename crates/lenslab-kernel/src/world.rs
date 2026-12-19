@@ -5,8 +5,7 @@
 //! validate whether an event actually occurred in the physical world.
 
 use crate::{
-    EventStatus, Measurement, Observation, PlanarScaleCalibration, ResultStatus,
-    UncertaintyStatus,
+    EventStatus, Measurement, Observation, PlanarScaleCalibration, ResultStatus, UncertaintyStatus,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -153,7 +152,10 @@ impl WorldModel {
             insert_unique(&mut observation_ids, &observation.id, "observation")?;
             if !observation.timestamp_s.is_finite()
                 || observation.coordinates.is_empty()
-                || observation.coordinates.iter().any(|value| !value.is_finite())
+                || observation
+                    .coordinates
+                    .iter()
+                    .any(|value| !value.is_finite())
                 || observation.source_id.trim().is_empty()
                 || observation.coordinate_frame.trim().is_empty()
                 || observation.perception_score.as_ref().is_some_and(|score| {
@@ -213,7 +215,10 @@ impl WorldModel {
                 || measurement.unit.trim().is_empty()
                 || measurement.coordinate_frame.trim().is_empty()
                 || measurement.method.trim().is_empty()
-                || measurement.limitations.iter().any(|limitation| limitation.trim().is_empty())
+                || measurement
+                    .limitations
+                    .iter()
+                    .any(|limitation| limitation.trim().is_empty())
             {
                 return Err(WorldModelError::InvalidMeasurementMetadata {
                     id: measurement.id.clone(),
@@ -231,8 +236,7 @@ impl WorldModel {
                 });
             }
             for evidence_id in &measurement.evidence_ids {
-                if !observation_ids.contains(evidence_id)
-                    && !calibration_ids.contains(evidence_id)
+                if !observation_ids.contains(evidence_id) && !calibration_ids.contains(evidence_id)
                 {
                     return Err(WorldModelError::MissingObservation {
                         id: evidence_id.clone(),
@@ -413,15 +417,18 @@ mod tests {
     fn bounce_model() -> WorldModel {
         WorldModel {
             observations: vec![observation("frame-10", 1.0), observation("frame-11", 1.1)],
-            entities: vec![Entity {
-                id: "ball-1".into(),
-                entity_type: "ball".into(),
-                label: Some("Ball".into()),
-            }, Entity {
-                id: "surface-1".into(),
-                entity_type: "surface".into(),
-                label: None,
-            }],
+            entities: vec![
+                Entity {
+                    id: "ball-1".into(),
+                    entity_type: "ball".into(),
+                    label: Some("Ball".into()),
+                },
+                Entity {
+                    id: "surface-1".into(),
+                    entity_type: "surface".into(),
+                    label: None,
+                },
+            ],
             calibrations: vec![],
             measurements: vec![Measurement {
                 id: "speed-before-impact".into(),
@@ -471,7 +478,10 @@ mod tests {
             metric: "tm_ccoeff_normed".into(),
             provider: "opencv".into(),
         });
-        assert!(matches!(model.validate(), Err(WorldModelError::InvalidObservation { .. })));
+        assert!(matches!(
+            model.validate(),
+            Err(WorldModelError::InvalidObservation { .. })
+        ));
     }
 
     #[test]
@@ -480,23 +490,32 @@ mod tests {
         assert_eq!(model.validate(), Ok(()));
         assert_eq!(model.entity("ball-1").unwrap().entity_type, "ball");
         assert_eq!(model.observation("frame-10").unwrap().timestamp_s, 1.0);
-        assert_eq!(model.measurement("speed-before-impact").unwrap().unit, "m/s");
+        assert_eq!(
+            model.measurement("speed-before-impact").unwrap().unit,
+            "m/s"
+        );
     }
 
     #[test]
     fn rejects_unknown_evidence_and_entities() {
         let mut model = bounce_model();
-        model.event_hypotheses[0].evidence_observation_ids.push("missing-frame".into());
+        model.event_hypotheses[0]
+            .evidence_observation_ids
+            .push("missing-frame".into());
         assert_eq!(
             model.validate(),
-            Err(WorldModelError::MissingObservation { id: "missing-frame".into() })
+            Err(WorldModelError::MissingObservation {
+                id: "missing-frame".into()
+            })
         );
 
         let mut model = bounce_model();
         model.relationships[0].object_id = "missing-surface".into();
         assert_eq!(
             model.validate(),
-            Err(WorldModelError::MissingEntity { id: "missing-surface".into() })
+            Err(WorldModelError::MissingEntity {
+                id: "missing-surface".into()
+            })
         );
     }
 
@@ -538,11 +557,17 @@ mod tests {
     fn rejects_bad_event_time_and_unexplained_confidence() {
         let mut model = bounce_model();
         model.event_hypotheses[0].end_time_s = f64::NAN;
-        assert!(matches!(model.validate(), Err(WorldModelError::InvalidEventInterval { .. })));
+        assert!(matches!(
+            model.validate(),
+            Err(WorldModelError::InvalidEventInterval { .. })
+        ));
 
         let mut model = bounce_model();
         model.event_hypotheses[0].confidence_basis = None;
-        assert!(matches!(model.validate(), Err(WorldModelError::ConfidenceWithoutBasis { .. })));
+        assert!(matches!(
+            model.validate(),
+            Err(WorldModelError::ConfidenceWithoutBasis { .. })
+        ));
     }
 
     #[test]

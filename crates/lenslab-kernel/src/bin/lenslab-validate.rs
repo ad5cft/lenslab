@@ -19,10 +19,15 @@ fn usage() -> &'static str {
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
-    let mut options = Options { kind: "scalar".into(), ..Options::default() };
+    let mut options = Options {
+        kind: "scalar".into(),
+        ..Options::default()
+    };
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
-        let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag.as_str() {
             "--input" => options.input = Some(value),
             "--kind" => options.kind = value,
@@ -176,10 +181,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows.len(), 3);
-        let options = Options { kind: "scalar".into(), ..Options::default() };
+        let options = Options {
+            kind: "scalar".into(),
+            ..Options::default()
+        };
         let (summary, pass) = summarize(&options, &rows);
         assert!(pass);
-        assert!(summary.contains("\"interval_coverage\":0.6666666666666666"), "{summary}");
+        assert!(
+            summary.contains("\"interval_coverage\":0.6666666666666666"),
+            "{summary}"
+        );
         assert!(summary.contains("\"sample_count\":3"), "{summary}");
         let strict = Options {
             kind: "scalar".into(),

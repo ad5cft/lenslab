@@ -48,4 +48,10 @@ A perception score is provider-specific. For the current OpenCV template matcher
 - Readers reject unsupported versions (`ResultEnvelope::from_json` returns `UnsupportedSchemaVersion`).
 - Keep schemas/examples in sync with Rust result validation and API contracts.
 
-CI checks JSON syntax, envelope versions, evidence shape, and round-trips scored tracks through the Rust CLI. Full JSON Schema instance validation remains a follow-up before this becomes an external API guarantee.
+The measurement kernel and API are production-oriented for a single-node
+deployment; distributed queues, object storage, multi-tenant authorization,
+and real-footage ground-truth validation remain future work.
+
+CI checks JSON syntax, envelope versions, evidence shape, JSON Schema instance
+validation, and round-trips scored tracks through the Rust CLI. Published
+v1/v2/v3 schemas remain immutable.

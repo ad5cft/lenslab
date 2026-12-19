@@ -46,16 +46,30 @@ def observations_to_csv(observations: list[dict[str, Any]]) -> str:
         timestamp = float(observation["timestamp_s"])
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(timestamp)):
             raise KernelError("observation coordinates and timestamps must be finite")
-        source_id = str(observation.get("source_id") or "source")
+        source_id = str(observation.get("source_id") or "")
         observation_id = str(observation.get("id") or "")
         if not observation_id.strip() or not source_id.strip():
             raise KernelError("observation id and source_id cannot be empty")
         if scored:
             score = observation.get("perception_score")
             if score:
+                if not isinstance(score, dict):
+                    raise KernelError(f"observation {observation_id!r} perception_score must be an object or null")
+                try:
+                    score_value = float(score["value"])
+                    metric = str(score["metric"]).strip()
+                    provider = str(score["provider"]).strip()
+                except (KeyError, TypeError, ValueError) as error:
+                    raise KernelError(
+                        f"observation {observation_id!r} perception_score requires value, metric, and provider"
+                    ) from error
+                if not math.isfinite(score_value) or not metric or not provider:
+                    raise KernelError(
+                        f"observation {observation_id!r} has an invalid perception_score"
+                    )
                 writer.writerow([
                     observation_id, source_id, repr(timestamp), repr(x), repr(y),
-                    repr(float(score["value"])), str(score["metric"]), str(score["provider"]),
+                    repr(score_value), metric, provider,
                 ])
             else:
                 writer.writerow([observation_id, source_id, repr(timestamp), repr(x), repr(y), "", "", ""])
@@ -85,7 +99,9 @@ def _timing_summary(observations: list[dict[str, Any]]) -> dict[str, Any]:
     timestamps = [float(observation["timestamp_s"]) for observation in observations]
     if analyze_timestamps is None:
         return {"sample_count": len(timestamps)}
-    report = analyze_timestamps(sorted(timestamps))
+    # Preserve source order so duplicate and non-monotonic diagnostics are not
+    # hidden by sorting before analysis.
+    report = analyze_timestamps(timestamps)
     summary = report.to_dict()
     summary["warnings"] = report.warnings()
     return summary
@@ -97,9 +113,11 @@ def _track_video(
     progress: Callable[[dict[str, Any]], None],
 ) -> tuple[str, dict[str, Any], list[str]]:
     from lenslab_video import (
+        OPENCV_TRACKER_METHODS,
         TrackingError,
         track_bright_blob,
         track_motion_blobs,
+        track_opencv_tracker,
         track_optical_flow,
         track_sam2,
         track_template,
@@ -134,6 +152,8 @@ def _track_video(
             result = track_template(path, bbox, **tracker_options)
         elif method == "optical_flow":
             result = track_optical_flow(path, bbox, **tracker_options)
+        elif method in OPENCV_TRACKER_METHODS:
+            result = track_opencv_tracker(path, bbox, method=method, **tracker_options)
         elif method == "bright_blob":
             result = track_bright_blob(path, **tracker_options)
         elif method == "motion":
@@ -258,7 +278,7 @@ def execute_analysis(
     }
 
 
-def summarize_result(envelope: dict[str, Any]) -> dict[str, Any]:
+def summarize_result(envelope: dict[str, Any], *, warnings: list[str] | None = None) -> dict[str, Any]:
     """Compact human-readable summary derived from a result envelope."""
     world = envelope.get("world_model", {})
     measurements = world.get("measurements", [])
@@ -291,7 +311,7 @@ def summarize_result(envelope: dict[str, Any]) -> dict[str, Any]:
             }
             for item in events
         ],
-        "warnings": [],
+        "warnings": list(warnings or []),
     }
 
 
