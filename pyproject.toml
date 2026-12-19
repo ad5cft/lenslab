@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lenslab-video"
+version = "0.1.0"
+description = "Video observation adapter and analysis API for LensLab"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26,<3", "opencv-python-headless>=4.9,<5"]
+
+[project.optional-dependencies]
+dev = ["jsonschema>=4.22,<5", "pytest>=8"]
+api = [
+    "fastapi>=0.110,<1",
+    "uvicorn[standard]>=0.29,<1",
+    "python-multipart>=0.0.9,<1",
+    "httpx>=0.27,<1",
+]
+
+[project.scripts]
+lenslab-track = "lenslab_video.cli:main"
+lenslab-api = "lenslab_api.__main__:main"
+lenslab-eval = "lenslab_eval.report:main"
+lenslab-bench = "lenslab_eval.real_footage:main"
+lenslab-pipeline = "lenslab_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["lenslab_video*", "lenslab_api*", "lenslab_eval*", "lenslab_pipeline*"]

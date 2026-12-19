@@ -1,0 +1,324 @@
+# LensLab API
+
+The backend HTTP service wraps the LensLab video adapter and measurement kernel
+in a stable JSON API. It is built with FastAPI and is designed to be run by the
+separately built frontend or any HTTP client.
+
+All analysis results follow the versioned result contract described in
+[RESULT_CONTRACT.md](RESULT_CONTRACT.md) (currently **v3**).
+
+## Running the service
+
+```sh
+python -m pip install --editable ".[api]"
+lenslab-api            # or: python -m lenslab_api
+```
+
+Environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LENSLAB_HOST` | `0.0.0.0` | Bind address. |
+| `LENSLAB_PORT` | `8000` | Listening port. |
+| `LENSLAB_DATA_DIR` | `<repo>/var` | Root for uploaded videos, scratch directories, and jobs. |
+| `LENSLAB_JOBS_DIR` | `<data dir>/jobs` | Job records. |
+| `LENSLAB_KERNEL_BIN` | auto-detected | Path to the compiled Rust `lenslab-kernel` binary. |
+| `LENSLAB_API_KEY` | unset | When set, all `/v1/*` requests must send matching `X-API-Key`. |
+| `LENSLAB_MAX_VIDEO_BYTES` | `536870912` | Upload size limit (512 MiB). |
+
+The API prefers the compiled Rust binary for measurement. If the binary is not
+available it falls back to a pure-Python mirror of the same estimators and
+adds a warning to the response; `/health` reports which backend is active.
+Build the kernel with:
+
+```sh
+cargo build --release -p lenslab-kernel --bins
+```
+
+## Error envelope
+
+Non-2xx responses always have the shape:
+
+```json
+{"error": {"code": "analysis_error", "message": "human-readable detail", "details": {}}}
+```
+
+`details` appears for request-validation failures. Codes currently emitted:
+`invalid_request` (422), `analysis_error` (422), `job_error` (404),
+`job_not_found` (404), `video_not_found` (404), `video_too_large` (413),
+`empty_upload` (422), `undecodable_video` (422), `result_not_ready` (409),
+`unauthorized` (401), `http_error` (other).
+
+## Endpoints
+
+### `GET /health`
+
+```json
+{
+  "status": "ok",
+  "version": "0.2.0",
+  "schema_version": 3,
+  "kernel_binary": "target/debug/lenslab-kernel",
+  "kernel_backend": "rust",
+  "data_directory": "/repo/var"
+}
+```
+
+### `POST /v1/videos`
+
+Multipart upload (`file` field). Stores the video, probes it with OpenCV, and
+returns metadata. The stored file is referenced later by `video_id`.
+
+```sh
+curl -F "file=@clip.mp4" http://localhost:8000/v1/videos
+```
+
+Response (`201`):
+
+```json
+{
+  "video_id": "8d0f5f...",
+  "original_filename": "clip.mp4",
+  "stored_filename": "8d0f5f....mp4",
+  "stored_path": "/repo/var/videos/8d0f5f....mp4",
+  "size_bytes": 123456,
+  "width": 640,
+  "height": 480,
+  "fps": 29.97,
+  "frame_count": 300,
+  "duration_s": 10.01,
+  "decodable": true,
+  "first_frame_shape": [480, 640, 3]
+}
+```
+
+`GET /v1/videos/{video_id}` returns the same record or `404`.
+
+### `POST /v1/analyses`
+
+Synchronous analysis. Returns the full validated result envelope plus a
+summary and warnings. Request body:
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `analysis_id` | no | Stable identifier; generated when omitted. |
+| `input` | yes | One of the input forms below. |
+| `calibration` | no | `{reference_px, reference_m, origin_x, origin_y}` planar scale calibration. |
+| `confidence_level` | no | Confidence level for statistical intervals, default `0.95`. |
+| `acceleration_significance` | no | Significance level used to confirm a bounce hypothesis, default `0.05`. |
+
+Input forms:
+
+```json
+{"type": "csv", "csv_text": "id,source_id,timestamp_s,x_px,y_px\n..."}
+```
+```json
+{"type": "csv", "path": "/absolute/path/to/track.csv"}
+```
+```json
+{"type": "observations", "observations": [
+  {"id": "frame-0", "source_id": "clip", "timestamp_s": 0.0,
+   "coordinates": [10.0, 20.0]},
+  {"id": "frame-1", "source_id": "clip", "timestamp_s": 0.1,
+   "coordinates": [14.0, 19.0]}
+]}
+```
+```json
+{"type": "video", "video_id": "8d0f5f...", "bbox": [40, 50, 32, 32],
+ "method": "template", "tracking": {"search_radius": 32}}
+```
+```json
+{"type": "video", "video_id": "8d0f5f...", "method": "bright_blob",
+ "region": [0.35, 0.15, 1.0, 1.0],
+ "tracking": {"min_area": 50, "value_min": 195, "saturation_max": 45}}
+```
+```json
+{"type": "video", "video_id": "8d0f5f...", "method": "motion",
+ "tracking": {"max_area": 6000}}
+```
+
+Video tracking methods: `template` (OpenCV normalized cross-correlation),
+`optical_flow` (sparse Lucas-Kanade with forward-backward consistency),
+`bright_blob` (bright low-saturation blob in a fractional `region`; no `bbox`
+needed), `motion` (promptless MOG2 background subtraction for a static camera;
+no `bbox` needed), and `sam2` (optional external SAM 2 installation: also
+supply `sam2: {checkpoint, model_config, device}`). Tracking options include
+`search_radius`, `maximum_search_radius`, `minimum_match_score`, and
+`on_missing` (`omit` / `interpolate` / `fail`). The bright-blob provider also
+accepts `min_area`, `max_area`, `value_min`, `saturation_max`, `min_aspect`,
+`max_aspect`, and `min_fill`; its score metric is
+`bright_blob_fill_fraction` and its provider is `opencv_bright_blob`. The
+motion provider also accepts `min_area`, `max_area`, `min_aspect`, `max_aspect`,
+`min_fill`, `history`, `var_threshold`, `learning_rate`, `warmup_frames`, and
+`detect_shadows`; its score metric is `motion_blob_fill_fraction` and its
+provider is `opencv_mog2_motion`.
+
+Response (`200`):
+
+```json
+{
+  "analysis_id": "demo",
+  "schema_version": 3,
+  "warnings": ["..."],
+  "summary": {"observation_count": 15, "measurements": [...], "events": [...]},
+  "result": { "schema_version": 3, "analysis_id": "demo", "world_model": { } },
+  "progress": {
+    "stage": "complete",
+    "kernel_backend": "rust",
+    "observation_count": 15,
+    "measurement_count": 4,
+    "event_count": 1,
+    "timing": {"source": "...", "dt_median_s": 0.1, "jitter_cv": 0.0, "is_uniform": true, ...},
+    "tracking": {"method": "template", "time_basis": "...", "failure_status": "ok", ...}
+  }
+}
+```
+
+### `POST /v1/pipeline`
+
+Runs the opinionated end-to-end pipeline (auto provider selection, whole-track and per-arc measurement, derived physics estimates, JSON + report + overlay):
+
+```json
+{"analysis_id": "demo", "input": {"type": "video", "video_id": "8d0f5f...",
+ "method": "auto", "region": [0.35, 0.15, 1.0, 1.0], "max_objects": 1,
+ "tracking": {"max_area": 6000}},
+ "calibration": {"reference_px": 100, "reference_m": 0.5, "origin_x": 0, "origin_y": 0}}
+```
+
+`max_objects` (default `1`) switches to the multi-object providers and runs the
+kernel once per associated track; the response then carries `objects[]` with a
+per-object envelope, arcs, and derived estimates, and `derived` becomes an
+aggregate (`object_count`, summed bounce counts, `tracked_points_total`).
+Identity association is a nearest-neighbour heuristic and can swap identities
+when objects cross.
+
+Response (`200`):
+
+```json
+{
+  "analysis_id": "demo",
+  "schema_version": 1,
+  "report": {"source": {}, "method": "bright_blob", "provider": "opencv_bright_blob", "derived": {}},
+  "derived": {"confirmed_bounce_count": 11, "gravity_px_s2_median": 3702.2},
+  "paths": {"result": "var/pipeline/demo/result.json", "summary": "...", "overlay": "..."},
+  "limitations": ["..."]
+}
+```
+
+`derived` quantities are estimates computed from the track and arc analyses, not kernel measurements; `calibration` is required for the m/s and m/s² values.
+
+### `POST /v1/analysis-jobs`
+
+Asynchronous variant of `/v1/analyses`; same request body. Returns `202` with a
+job record (`id`, `status: "queued"`, `result_url`). The worker runs in a
+background thread and records progress, warnings, result, or error.
+
+### `GET /v1/analysis-jobs` and `GET /v1/analysis-jobs/{job_id}`
+
+List recent jobs (default limit 50, max 200) or fetch one job record:
+
+```json
+{
+  "schema_version": 1,
+  "id": "job-id",
+  "status": "succeeded",
+  "created_at": 1766160000.0,
+  "updated_at": 1766160001.2,
+  "request": { },
+  "progress": { },
+  "result": { "schema_version": 3, "...": "..." },
+  "error": null,
+  "warnings": [],
+  "result_url": "/v1/analysis-jobs/job-id/result"
+}
+```
+
+Statuses: `queued`, `running`, `succeeded`, `failed`. Jobs persisted as
+`queued`/`running` when the process restarts are marked `failed` with code
+`interrupted`. Job records are written atomically to `LENSLAB_JOBS_DIR`.
+
+### `GET /v1/analysis-jobs/{job_id}/result`
+
+Returns the result envelope when the job has succeeded; `409` with
+`result_not_ready` otherwise.
+
+### `POST /v1/world-view`
+
+Projects a result envelope into an inspectable world-state view: ordered
+segments split around event windows, event hypotheses grouped by type with all
+candidates retained, and measurement/event/relationship evidence links.
+
+```json
+{"result": { "schema_version": 3, "analysis_id": "demo", "world_model": { } }}
+```
+
+The body may also be the envelope itself. Response (`schema_version: 1`):
+
+```json
+{
+  "analysis_id": "demo",
+  "segments": [
+    {"kind": "observation_segment", "start_time_s": 0.0, "end_time_s": 0.6,
+     "observation_ids": ["frame-0", "..."], "event_ids": ["bounce-1"]},
+    {"kind": "event_window", "event_id": "bounce-1", "event_type": "bounce",
+     "start_time_s": 0.7, "end_time_s": 0.8, "event_status": "confirmed",
+     "observation_ids": ["frame-7", "frame-8"]}
+  ],
+  "hypothesis_groups": [
+    {"event_type": "bounce", "candidate_count": 1, "candidates": [ ]}
+  ],
+  "evidence_links": [
+    {"claim_kind": "measurement", "claim_id": "trajectory-velocity-fit",
+     "evidence_ids": ["frame-0", "..."], "status": "estimated"}
+  ],
+  "counts": {"observations": 15, "entities": 2, "measurements": 4,
+             "events": 1, "relationships": 1}
+}
+```
+
+### `GET /v1/analysis-jobs/{job_id}/world-view`
+
+Same view for a completed job; `409 result_not_ready` otherwise.
+
+### `GET /v1/analysis-jobs/{job_id}/evidence/{evidence_id}`
+
+Returns the observation or calibration record for `evidence_id` plus every
+measurement, event hypothesis, and relationship that cites it:
+
+```json
+{"evidence_id": "frame-7", "observation": { }, "calibration": null,
+ "measurements": [ ], "events": [ ], "relationships": [ ]}
+```
+
+### Channel alignment (`align_channel`)
+
+Any analysis request may include an optional timestamped sensor channel to be
+aligned to the track's observation times:
+
+```json
+{"align_channel": {"name": "accelerometer",
+  "series": [{"timestamp_s": 0.0, "value": 9.81}, {"timestamp_s": 0.1, "value": 9.79}],
+  "max_skew_s": 0.05}}
+```
+
+Each track timestamp is matched to its nearest series sample within `max_skew_s`.
+The response result gains a `channel_alignment` object with matched pairs,
+`matched_samples`, `unmatched_*` counts, `median_skew_s`, `skew_rms_s`, and
+warnings (for example when no samples match or skew RMS exceeds half the
+tolerance). Alignment is temporal only; LensLab does not claim the channels
+measure the same phenomenon.
+
+## Result semantics callers must respect
+
+- `status: "indeterminate"` measurements always have `value: null`; do not
+  render them as zero or guess.
+- `uncertainty` is an interval half-width vector (`null` when
+  `uncertainty_status.status` is `not_quantified`). Quantified intervals cover
+  statistical scatter under the stated assumptions only.
+- `event_status` is `confirmed`, `provisional`, or `indeterminate`. Event
+  `confidence` is `null` unless an explicit calibrated basis was supplied; it
+  must not be presented as a probability.
+- Perception scores are provider diagnostics with explicit `metric` and
+  `provider`; they are not probabilities or physical uncertainty.
+- All numeric measurements include units, coordinate frame, method, evidence
+  references, and limitations.

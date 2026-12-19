@@ -1,0 +1,502 @@
+"""One-command video -> evidence-backed motion result pipeline.
+
+The pipeline composes existing components rather than adding measurement
+semantics: probe, track (with automatic provider selection), run the kernel,
+split into arcs for periodic footage, derive physical estimates, and write a JSON
+result, a human-readable report, and an annotated overlay video.
+
+Derived quantities are estimates computed from the track and the arc analyses;
+they are labelled as such and are not kernel measurements.
+
+With ``max_objects > 1`` the pipeline uses the multi-object providers and runs
+the kernel once per associated track, because the kernel contract is
+single-track. Identity association is a nearest-neighbour heuristic, not a
+proof of identity.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from lenslab_api.kernel import run_kernel
+from lenslab_api.video_probe import probe_video
+from lenslab_eval.real_footage import (
+    _points_to_csv,
+    analyze_arc,
+    segment_track_at_apexes,
+)
+
+from .derived import derive_metrics
+from .render import render_overlay
+
+PROVIDER_METHODS = ("bright_blob", "motion")
+
+LIMITATIONS = [
+    "perception providers report candidate observations, not ground truth",
+    "derived physical quantities are estimates from the track, not kernel measurements",
+    "a single-camera track cannot establish metric scale without calibration",
+    "the single-candidate bounce detector may select an apex rather than an impact on periodic footage",
+    "multi-object identity association is a nearest-neighbour heuristic and can swap identities when objects cross",
+    "the kernel contract is single-track, so a multi-object run is several independent single-track analyses and each object envelope names its entity track-1",
+]
+
+
+@dataclass
+class PipelineOutput:
+    """Files and payloads produced by :func:`run_pipeline`."""
+
+    source: dict[str, Any]
+    method: str
+    provider: str
+    envelope: dict[str, Any]
+    arcs: list[dict[str, Any]] | None
+    derived: dict[str, Any]
+    result: dict[str, Any]
+    output_dir: Path
+    tracks: list[dict[str, Any]] = field(default_factory=list)
+    paths: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def summary(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "method": self.method,
+            "provider": self.provider,
+            "object_count": len(self.tracks),
+            "derived": self.derived,
+            "arc_count": len(self.arcs) if self.arcs else 0,
+            "limitations": list(LIMITATIONS),
+        }
+
+
+def _track_quality(
+    result: Any,
+    frame_count: int | None,
+    height: int | None,
+    width: int | None = None,
+) -> tuple[float, str | None]:
+    """Coverage combined with a motion-span gate.
+
+    Coverage alone is not enough: a provider can lock onto a static bright
+    background patch and report 100% coverage of a motionless target. A useful
+    track must also span a meaningful fraction of the frame, in either axis.
+    """
+    coverage = len(result.points) / frame_count if frame_count else 1.0
+    if not result.points:
+        return 0.0, "track is empty"
+    xs = [point.x_px for point in result.points]
+    ys = [point.y_px for point in result.points]
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    span_x_fraction = span_x / width if width else 0.0
+    span_y_fraction = span_y / height if height else 0.0
+    span_fraction = max(span_x_fraction, span_y_fraction)
+    if span_fraction < 0.05:
+        return 0.0, (
+            f"track barely moves (span {span_x:.1f}x{span_y:.1f}px, "
+            f"{span_fraction:.3f} of frame); likely a false lock"
+        )
+    quality = coverage * min(1.0, span_fraction / 0.1)
+    return quality, None
+
+
+def _select_provider(
+    path: Path,
+    *,
+    method: str,
+    region: tuple[float, float, float, float] | None,
+    tracking_options: dict[str, Any] | None,
+    frame_count: int | None,
+    height: int | None,
+    max_objects: int = 1,
+    width: int | None = None,
+) -> tuple[str, list[Any], list[dict[str, Any]]]:
+    """Track one or more objects, returning ``(method, tracks, attempts)``."""
+    from lenslab_video import (
+        TrackingError,
+        track_bright_blob,
+        track_bright_blobs_multi,
+        track_motion_blobs,
+        track_motion_blobs_multi,
+    )
+
+    single = {"bright_blob": track_bright_blob, "motion": track_motion_blobs}
+    multi = {"bright_blob": track_bright_blobs_multi, "motion": track_motion_blobs_multi}
+    trackers = multi if max_objects > 1 else single
+    names = PROVIDER_METHODS if method == "auto" else (method,)
+    attempts: list[dict[str, Any]] = []
+    for name in names:
+        tracker = trackers.get(name)
+        if tracker is None:
+            raise TrackingError(f"unknown tracking method: {name}")
+        options = dict(tracking_options or {})
+        if region is not None:
+            options["region"] = region
+        if max_objects > 1:
+            options["max_objects"] = max_objects
+        try:
+            outcome = tracker(path, **options)
+        except (TrackingError, OSError, ValueError, TypeError) as error:
+            attempts.append(
+                {"method": name, "tracks": [], "coverage": 0.0, "quality": 0.0, "error": str(error)}
+            )
+            continue
+        candidate_tracks = list(outcome.tracks) if max_objects > 1 else [outcome]
+        qualities: list[float] = []
+        reasons: list[str | None] = []
+        for candidate in candidate_tracks:
+            quality, reason = _track_quality(candidate, frame_count, height, width)
+            qualities.append(quality)
+            reasons.append(reason)
+        coverage = (
+            max((len(candidate.points) / frame_count for candidate in candidate_tracks), default=0.0)
+            if frame_count else 1.0
+        )
+        if max_objects > 1:
+            usable = [
+                candidate for candidate, quality in zip(candidate_tracks, qualities) if quality > 0.0
+            ]
+            if not usable:
+                attempts.append({
+                    "method": name,
+                    "tracks": [],
+                    "coverage": coverage,
+                    "quality": 0.0,
+                    "error": "every track failed the motion-span gate (likely a false lock)",
+                })
+                continue
+            attempts.append({
+                "method": name,
+                "tracks": usable,
+                "coverage": coverage,
+                "quality": sum(quality for quality in qualities if quality > 0.0),
+                "error": None,
+            })
+            continue
+        attempts.append({
+            "method": name,
+            "tracks": candidate_tracks,
+            "coverage": coverage,
+            "quality": qualities[0],
+            "error": reasons[0],
+        })
+    if method == "auto":
+        usable = [
+            attempt for attempt in attempts
+            if attempt["tracks"] and attempt["quality"] > 0.0
+        ]
+        if not usable:
+            detail = "; ".join(f"{attempt['method']}: {attempt['error']}" for attempt in attempts)
+            raise TrackingError(f"no tracking method produced a usable track ({detail})")
+        best = max(usable, key=lambda attempt: (attempt["quality"], len(attempt["tracks"])))
+        return str(best["method"]), list(best["tracks"]), attempts
+
+    chosen = next((attempt for attempt in attempts if attempt["tracks"]), None)
+    if chosen is None:
+        detail = "; ".join(f"{attempt['method']}: {attempt['error']}" for attempt in attempts)
+        raise TrackingError(f"tracking method {method!r} failed ({detail})")
+    return method, list(chosen["tracks"]), attempts
+
+
+def build_summary_text(output: PipelineOutput) -> str:
+    source = output.source
+    derived = output.derived
+    point_count = int(output.result.get("tracking", {}).get("point_count", 0))
+    lines = [
+        "LensLab pipeline report",
+        "=" * 60,
+        f"source:        {source.get('filename')} ({source.get('width')}x{source.get('height')}, "
+        f"{source.get('fps')} fps, {source.get('frame_count')} frames, "
+        f"{source.get('duration_s')}s)",
+        f"provider:      {output.method} / {output.provider}",
+        f"tracked:       {point_count} frames",
+        f"arcs:          {len(output.arcs) if output.arcs else 0}",
+        f"bounces:       {derived.get('confirmed_bounce_count')} confirmed, "
+        f"{derived.get('provisional_bounce_count')} provisional",
+    ]
+    if len(output.tracks) > 1:
+        lines.append(f"objects:       {len(output.tracks)}")
+        for obj in output.tracks:
+            lines.append(
+                f"  object {obj['track_index']}: {obj['point_count']} frames, "
+                f"{obj['confirmed_bounce_count']} confirmed bounce(s), "
+                f"status {obj['failure_status']}"
+            )
+    if derived.get("bounce_interval_s_median") is not None:
+        lines.append(f"bounce interval (median): {derived['bounce_interval_s_median']:.4f} s")
+    if derived.get("gravity_px_s2_median") is not None:
+        lines.append(f"gravity:       {derived['gravity_px_s2_median']:.1f} px/s^2")
+    if derived.get("gravity_m_s2_median") is not None:
+        lines.append(f"gravity:       {derived['gravity_m_s2_median']:.3f} m/s^2")
+    if derived.get("coefficient_of_restitution_median") is not None:
+        lines.append(
+            f"restitution:   {derived['coefficient_of_restitution_median']:.3f} (estimate)"
+        )
+    if derived.get("peak_speed_px_s") is not None:
+        lines.append(f"peak speed:    {derived['peak_speed_px_s']:.1f} px/s")
+    if derived.get("peak_speed_m_s") is not None:
+        lines.append(f"peak speed:    {derived['peak_speed_m_s']:.3f} m/s")
+    lines.extend(["", "limitations:"])
+    lines.extend(f"  - {item}" for item in LIMITATIONS)
+    return "\n".join(lines) + "\n"
+
+
+def run_batch(
+    video_paths: list[str | Path],
+    *,
+    method: str = "auto",
+    region: tuple[float, float, float, float] | None = None,
+    tracking_options: dict[str, Any] | None = None,
+    calibration: dict[str, float] | None = None,
+    output_dir: str | Path | None = None,
+    render: bool = True,
+    segment_arcs: bool = True,
+    max_objects: int = 1,
+) -> dict[str, Any]:
+    """Run the pipeline over several clips and aggregate a comparison table."""
+    root = Path(output_dir) if output_dir else None
+    clips: list[dict[str, Any]] = []
+    for path in video_paths:
+        destination = root / Path(path).stem if root else None
+        try:
+            output = run_pipeline(
+                path,
+                method=method,
+                region=region,
+                tracking_options=tracking_options,
+                calibration=calibration,
+                segment_arcs=segment_arcs,
+                output_dir=destination,
+                render=render,
+                max_objects=max_objects,
+            )
+            clips.append({
+                "source": str(path),
+                "ok": True,
+                "method": output.method,
+                "provider": output.provider,
+                "object_count": len(output.tracks),
+                "derived": output.derived,
+                "paths": output.paths,
+            })
+        except Exception as error:  # noqa: BLE001 - a batch reports per-clip failures
+            clips.append({"source": str(path), "ok": False, "error": str(error)})
+    succeeded = [clip for clip in clips if clip["ok"]]
+    return {
+        "schema_version": 1,
+        "report_kind": "pipeline_batch",
+        "summary": {
+            "clip_count": len(clips),
+            "succeeded": len(succeeded),
+            "failed": len(clips) - len(succeeded),
+            "confirmed_bounces_total": sum(
+                clip["derived"]["confirmed_bounce_count"] for clip in succeeded
+            ),
+        },
+        "clips": clips,
+        "limitations": list(LIMITATIONS),
+    }
+
+
+def _analyze_track(
+    track: Any,
+    *,
+    source_id: str,
+    analysis_id: str,
+    calibration: dict[str, float] | None,
+    segment_arcs: bool,
+    use_rust: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]] | None, dict[str, Any]]:
+    """Run the kernel on one track, split it into arcs, and derive estimates."""
+    invocation = run_kernel(
+        _points_to_csv(list(track.points), source_id),
+        analysis_id=analysis_id,
+        calibration=calibration,
+        confidence_level=0.95,
+        acceleration_significance=0.05,
+    )
+    arcs: list[dict[str, Any]] | None = None
+    if segment_arcs:
+        arcs = []
+        for index, segment in enumerate(segment_track_at_apexes(list(track.points))):
+            outcome = analyze_arc(
+                segment,
+                analysis_id=f"{analysis_id}-arc{index}",
+                source_id=source_id,
+                use_rust=use_rust,
+            )
+            if outcome is not None:
+                arcs.append(outcome)
+    return invocation.envelope, arcs, derive_metrics(track, arcs, calibration=calibration)
+
+
+def _aggregate(objects: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize per-object estimates without pretending they share one track."""
+    return {
+        "object_count": len(objects),
+        "confirmed_bounce_count": sum(
+            int(obj["derived"].get("confirmed_bounce_count", 0)) for obj in objects
+        ),
+        "provisional_bounce_count": sum(
+            int(obj["derived"].get("provisional_bounce_count", 0)) for obj in objects
+        ),
+        "tracked_points_total": sum(int(obj["point_count"]) for obj in objects),
+        "objects": [
+            {
+                "track_index": obj["track_index"],
+                "point_count": obj["point_count"],
+                "failure_status": obj["failure_status"],
+                "confirmed_bounce_count": obj["derived"].get("confirmed_bounce_count"),
+                "gravity_px_s2_median": obj["derived"].get("gravity_px_s2_median"),
+                "coefficient_of_restitution_median": obj["derived"].get(
+                    "coefficient_of_restitution_median"
+                ),
+            }
+            for obj in objects
+        ],
+        "estimate_basis": [
+            "per-object estimates come from each track and its arc analyses",
+            "multi-object identity association is a nearest-neighbour heuristic",
+        ],
+    }
+
+
+def run_pipeline(
+    video_path: str | Path,
+    *,
+    method: str = "auto",
+    region: tuple[float, float, float, float] | None = None,
+    tracking_options: dict[str, Any] | None = None,
+    calibration: dict[str, float] | None = None,
+    segment_arcs: bool = True,
+    max_objects: int = 1,
+    output_dir: str | Path | None = None,
+    render: bool = True,
+    use_rust: bool = True,
+) -> PipelineOutput:
+    """Run a video through tracking, measurement, arc analysis, and reporting.
+
+    ``max_objects`` greater than one switches to the multi-object providers and
+    runs the kernel once per associated track.
+    """
+    path = Path(video_path)
+    probe = probe_video(path)
+    method_used, tracks, attempts = _select_provider(
+        path,
+        method=method,
+        region=region,
+        tracking_options=tracking_options,
+        frame_count=probe.get("frame_count"),
+        height=probe.get("height"),
+        max_objects=max_objects,
+        width=probe.get("width"),
+    )
+
+    objects: list[dict[str, Any]] = []
+    for index, track in enumerate(tracks):
+        envelope, arcs, derived = _analyze_track(
+            track,
+            source_id=path.name,
+            analysis_id=f"{path.stem}-track{index}" if max_objects > 1 else path.stem,
+            calibration=calibration,
+            segment_arcs=segment_arcs,
+            use_rust=use_rust,
+        )
+        objects.append({
+            "track_index": index,
+            "point_count": len(track.points),
+            "failure_status": track.failure_status,
+            "confirmed_bounce_count": int(derived.get("confirmed_bounce_count", 0)),
+            "time_basis": track.time_basis,
+            "warnings": list(track.warnings),
+            "timing": track.timing.to_dict() if track.timing is not None else None,
+            "provider": track.points[0].score_provider if track.points else None,
+            "envelope": envelope,
+            "arcs": arcs,
+            "derived": derived,
+        })
+
+    primary = objects[0]
+    aggregate = _aggregate(objects)
+    derived = aggregate if max_objects > 1 else primary["derived"]
+
+    destination = Path(output_dir) if output_dir else path.parent / f"{path.stem}.lenslab"
+    destination.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, str] = {}
+
+    selected_attempt = next(
+        (attempt for attempt in attempts if attempt["method"] == method_used and attempt["tracks"]),
+        attempts[0],
+    )
+    result = {
+        "schema_version": 1,
+        "report_kind": "pipeline",
+        "source": probe,
+        "method": method_used,
+        "provider": primary["provider"],
+        "provider_warning": selected_attempt.get("error"),
+        "object_count": len(objects),
+        "tracking": {
+            "point_count": primary["point_count"],
+            "time_basis": primary["time_basis"],
+            "failure_status": primary["failure_status"],
+            "warnings": primary["warnings"],
+            "timing": primary["timing"],
+        },
+        "method_attempts": [
+            {
+                "method": attempt["method"],
+                "coverage": attempt["coverage"],
+                "quality": attempt.get("quality"),
+                "track_count": len(attempt["tracks"]),
+                "error": attempt["error"],
+            }
+            for attempt in attempts
+        ],
+        "objects": objects,
+        "envelope": primary["envelope"],
+        "arcs": primary["arcs"],
+        "derived": derived,
+        "primary_derived": primary["derived"],
+        "limitations": list(LIMITATIONS),
+    }
+
+    result_path = destination / "result.json"
+    result_path.write_text(json.dumps(result, indent=2) + "\n")
+    paths["result"] = str(result_path)
+
+    if max_objects > 1:
+        for obj in objects:
+            track_path = destination / f"track-{obj['track_index']}.csv"
+            track_path.write_text(
+                _points_to_csv(list(tracks[obj["track_index"]].points), path.name)
+            )
+            paths[f"track-{obj['track_index']}"] = str(track_path)
+
+    output = PipelineOutput(
+        source=probe,
+        method=method_used,
+        provider=str(result["provider"]),
+        envelope=primary["envelope"],
+        arcs=primary["arcs"],
+        derived=derived,
+        result=result,
+        output_dir=destination,
+        tracks=objects,
+        paths=paths,
+    )
+    summary_path = destination / "summary.txt"
+    summary_path.write_text(build_summary_text(output))
+    paths["summary"] = str(summary_path)
+
+    if render:
+        overlay = render_overlay(
+            path, tracks[0], primary["arcs"], destination / "overlay.mp4", title=path.name
+        )
+        if overlay is not None:
+            paths["overlay"] = str(overlay)
+    return output

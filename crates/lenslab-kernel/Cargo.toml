@@ -1,0 +1,10 @@
+[package]
+name = "lenslab-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic measurement kernel for LensLab"
+license = "MIT"
+
+[lib]
+name = "lenslab_kernel"
+path = "src/lib.rs"
