@@ -23,6 +23,7 @@ COPY lenslab_video ./lenslab_video
 COPY lenslab_api ./lenslab_api
 COPY lenslab_eval ./lenslab_eval
 COPY lenslab_pipeline ./lenslab_pipeline
+COPY lenslab_analysis ./lenslab_analysis
 COPY docs ./docs
 COPY examples ./examples
 RUN pip install --no-cache-dir ".[api]" \

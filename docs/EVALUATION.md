@@ -61,6 +61,51 @@ calibration, a 5% reference-length error produces exactly a 5% bias in metric
 velocity (`relative_velocity_error = 0.05`). Any future calibration-uncertainty
 propagation must reproduce this linear result.
 
+## Codec-aware rendered ground-truth benchmark
+
+`lenslab_eval.reference` renders bouncing-ball clips from known physics (with
+MJPG compression and optional noise) and runs the full tracking → kernel →
+arc → derived-estimates pipeline against the known truth:
+
+```sh
+lenslab-bench --rendered-benchmark --output rendered-benchmark.json
+# or: python -m lenslab_eval --rendered-benchmark
+```
+
+Each scenario reports track coverage, position RMSE against ground-truth
+positions, gravity/restitution/bounce-interval errors, confirmed-bounce count,
+and pass/fail checks. This covers perception and codec effects that the
+ideal-observation synthetic scenarios do not.
+
+## Reference manifest validation
+
+For real footage with human/reference annotations, pass a JSON manifest to
+`lenslab-bench` (or `python -m lenslab_eval`):
+
+```json
+{
+  "schema_version": 1,
+  "clips": [{
+    "id": "clip-a",
+    "video": "clip-a.mp4",
+    "method": "bright_blob",
+    "region": [0.35, 0.15, 1.0, 1.0],
+    "truth": {
+      "observations_csv": "clip-a-truth.csv",
+      "metrics": {"gravity_px_s2_median": 3700.0},
+      "event": {"time_s": 2.4}
+    },
+    "tolerances": {"position_rmse_px": 3.0, "event_time_error_s": 0.1}
+  }]
+}
+```
+
+`observations_csv` uses columns `timestamp_s,x_px,y_px`. The report includes
+nearest-timestamp matched position errors (RMSE/MAE/max/p95/bias/coverage),
+relative errors for supplied metrics, nearest event-time error, and explicit
+limitations. Results are only as trustworthy as the supplied annotations and
+do not constitute a general accuracy claim.
+
 ## Real-footage smoke benchmark
 
 Synthetic scenarios have ground truth; real footage does not. The real-footage
@@ -136,6 +181,10 @@ single reversal and, on periodic footage, tends to select an **apex** reversal
 arc segmentation is what turns repeated juggling into repeated impact
 detections. This is a property of the single-candidate kernel design, not a
 tracking failure.
+
+The reference manifest and rendered benchmarks now provide Stage-3 validation
+machinery, but they still do not replace a broad annotated real-footage corpus
+or propagate calibration/tracking error into intervals.
 
 ### Result with the promptless motion provider
 

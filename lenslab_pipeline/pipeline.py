@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from lenslab_analysis import build_advice
 from lenslab_api.kernel import run_kernel
 from lenslab_api.video_probe import VideoProbeError, probe_video
 from lenslab_eval.real_footage import (
@@ -61,6 +62,7 @@ class PipelineOutput:
     output_dir: Path
     tracks: list[dict[str, Any]] = field(default_factory=list)
     paths: dict[str, str] = field(default_factory=dict)
+    raw_tracks: list[Any] = field(default_factory=list)
 
     @property
     def summary(self) -> dict[str, Any]:
@@ -557,6 +559,11 @@ def run_pipeline(
         "primary_derived": primary["derived"],
         "limitations": list(LIMITATIONS),
     }
+    result["advice"] = build_advice(
+        primary["envelope"],
+        timing=primary.get("timing"),
+        calibration=calibration,
+    )
 
     result_path = destination / "result.json"
     result_path.write_text(json.dumps(result, indent=2) + "\n")
@@ -584,6 +591,7 @@ def run_pipeline(
         output_dir=destination,
         tracks=objects,
         paths=paths,
+        raw_tracks=list(tracks),
     )
     summary_path = destination / "summary.txt"
     summary_path.write_text(build_summary_text(output))

@@ -153,6 +153,169 @@ def build_world_view(envelope: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def query_world(envelope: dict[str, Any], query: Any) -> dict[str, Any]:
+    """Filter a result envelope's claims and observations for inspection.
+
+    This is a deterministic in-memory query over the canonical evidence graph;
+    it does not invent or re-rank evidence. Supported filters: ``time_range``,
+    ``observation_ids``, ``measurement_ids``, ``quantities``, ``statuses``,
+    ``event_statuses``, ``event_types``, ``relationship_predicates``, and
+    ``evidence_ids``.
+    """
+    if query is None:
+        query = {}
+    if not isinstance(query, dict):
+        raise ValueError("query must be a JSON object")
+    world = _world(envelope)
+    observations = list(world.get("observations", []))
+    measurements = list(world.get("measurements", []))
+    events = list(world.get("event_hypotheses", []))
+    relationships = list(world.get("relationships", []))
+
+    time_range = query.get("time_range")
+    if time_range is not None:
+        if (
+            not isinstance(time_range, (list, tuple))
+            or len(time_range) != 2
+            or any(not isinstance(value, (int, float)) for value in time_range)
+            or time_range[0] > time_range[1]
+        ):
+            raise ValueError("time_range must be [start_s, end_s] with start <= end")
+        start, end = float(time_range[0]), float(time_range[1])
+        observations = [
+            item for item in observations
+            if start <= float(item.get("timestamp_s", 0.0)) <= end
+        ]
+        events = [
+            item for item in events
+            if float(item.get("start_time_s", 0.0)) <= end
+            and float(item.get("end_time_s", 0.0)) >= start
+        ]
+    observation_ids = query.get("observation_ids")
+    if observation_ids is not None:
+        if not isinstance(observation_ids, list):
+            raise ValueError("observation_ids must be a list")
+        selected = set(str(item) for item in observation_ids)
+        observations = [item for item in observations if item.get("id") in selected]
+        events = [
+            item for item in events
+            if set(item.get("evidence_observation_ids", [])) & selected
+        ]
+    measurement_ids = query.get("measurement_ids")
+    if measurement_ids is not None:
+        if not isinstance(measurement_ids, list):
+            raise ValueError("measurement_ids must be a list")
+        selected_measurements = set(str(item) for item in measurement_ids)
+        measurements = [item for item in measurements if item.get("id") in selected_measurements]
+    quantities = query.get("quantities")
+    if quantities is not None:
+        if not isinstance(quantities, list):
+            raise ValueError("quantities must be a list")
+        selected_quantities = set(str(item) for item in quantities)
+        measurements = [item for item in measurements if item.get("quantity") in selected_quantities]
+    statuses = query.get("statuses")
+    if statuses is not None:
+        if not isinstance(statuses, list):
+            raise ValueError("statuses must be a list")
+        selected_statuses = set(str(item) for item in statuses)
+        measurements = [item for item in measurements if item.get("status") in selected_statuses]
+    event_statuses = query.get("event_statuses")
+    if event_statuses is not None:
+        if not isinstance(event_statuses, list):
+            raise ValueError("event_statuses must be a list")
+        selected_event_statuses = set(str(item) for item in event_statuses)
+        events = [item for item in events if item.get("event_status") in selected_event_statuses]
+    event_types = query.get("event_types")
+    if event_types is not None:
+        if not isinstance(event_types, list):
+            raise ValueError("event_types must be a list")
+        selected_event_types = set(str(item) for item in event_types)
+        events = [item for item in events if item.get("event_type") in selected_event_types]
+    event_ids = query.get("event_ids")
+    if event_ids is not None:
+        if not isinstance(event_ids, list):
+            raise ValueError("event_ids must be a list")
+        selected_event_ids = set(str(item) for item in event_ids)
+        events = [item for item in events if item.get("id") in selected_event_ids]
+    predicates = query.get("relationship_predicates")
+    if predicates is not None:
+        if not isinstance(predicates, list):
+            raise ValueError("relationship_predicates must be a list")
+        selected_predicates = set(str(item) for item in predicates)
+        relationships = [item for item in relationships if item.get("predicate") in selected_predicates]
+    evidence_ids = query.get("evidence_ids")
+    if evidence_ids is not None:
+        if not isinstance(evidence_ids, list):
+            raise ValueError("evidence_ids must be a list")
+        selected_evidence = set(str(item) for item in evidence_ids)
+        observations = [item for item in observations if item.get("id") in selected_evidence]
+        measurements = [
+            item for item in measurements
+            if selected_evidence & set(item.get("evidence_ids", []))
+        ]
+        events = [
+            item for item in events
+            if selected_evidence & set(item.get("evidence_observation_ids", []))
+        ]
+        relationships = [
+            item for item in relationships
+            if selected_evidence & set(item.get("evidence_observation_ids", []))
+        ]
+
+    supporting: set[str] = set()
+    for item in measurements:
+        supporting.update(item.get("evidence_ids", []))
+    for item in events:
+        supporting.update(item.get("evidence_observation_ids", []))
+    for item in relationships:
+        supporting.update(item.get("evidence_observation_ids", []))
+    evidence_links = []
+    for measurement in measurements:
+        evidence_links.append({
+            "claim_kind": "measurement",
+            "claim_id": measurement.get("id"),
+            "quantity": measurement.get("quantity"),
+            "evidence_ids": measurement.get("evidence_ids", []),
+            "status": measurement.get("status"),
+            "event_status": measurement.get("event_status"),
+        })
+    for event in events:
+        evidence_links.append({
+            "claim_kind": "event_hypothesis",
+            "claim_id": event.get("id"),
+            "event_type": event.get("event_type"),
+            "evidence_ids": event.get("evidence_observation_ids", []),
+            "status": event.get("event_status"),
+        })
+    for relationship in relationships:
+        evidence_links.append({
+            "claim_kind": "relationship",
+            "claim_id": relationship.get("id"),
+            "predicate": relationship.get("predicate"),
+            "evidence_ids": relationship.get("evidence_observation_ids", []),
+            "status": None,
+        })
+    return {
+        "schema_version": 1,
+        "analysis_id": envelope.get("analysis_id"),
+        "query": query,
+        "observations": observations,
+        "measurements": measurements,
+        "events": events,
+        "relationships": relationships,
+        "entities": world.get("entities", []),
+        "calibrations": world.get("calibrations", []),
+        "evidence_links": evidence_links,
+        "supporting_observation_ids": sorted(supporting),
+        "counts": {
+            "observations": len(observations),
+            "measurements": len(measurements),
+            "events": len(events),
+            "relationships": len(relationships),
+        },
+    }
+
+
 def evidence_lookup(envelope: dict[str, Any], evidence_id: str) -> dict[str, Any]:
     """Return every claim in the envelope that cites ``evidence_id``."""
     world = _world(envelope)

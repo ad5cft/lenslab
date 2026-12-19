@@ -65,6 +65,17 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=0.02, help="MOG2 learning rate (default 0.02; -1 = automatic)")
     parser.add_argument("--warmup-frames", type=int, default=3, help="frames to skip while MOG2 learns the background")
     parser.add_argument("--detect-shadows", action="store_true", help="let MOG2 detect shadows for --method motion")
+    parser.add_argument(
+        "--compensate-camera",
+        action="store_true",
+        help="estimate global translation by phase correlation before MOG2 (small camera pans)",
+    )
+    parser.add_argument(
+        "--camera-motion-min-response",
+        type=float,
+        default=0.1,
+        help="minimum phase-correlation response to accept a camera shift (default 0.1)",
+    )
     parser.add_argument("--sam2-config", help="SAM 2 model config path, e.g. configs/sam2.1/sam2.1_hiera_t.yaml")
     parser.add_argument("--sam2-checkpoint", help="path to a locally downloaded SAM 2 checkpoint")
     parser.add_argument("--device", help="SAM 2 device, e.g. cuda or cpu (default: auto)")
@@ -123,6 +134,8 @@ def main() -> None:
                 warmup_frames=arguments.warmup_frames,
                 detect_shadows=arguments.detect_shadows,
                 on_missing=arguments.on_missing,
+                compensate_camera=arguments.compensate_camera,
+                camera_motion_min_response=arguments.camera_motion_min_response,
             )
         else:
             result = track_template(

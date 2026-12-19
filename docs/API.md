@@ -29,6 +29,8 @@ Environment variables:
 | `LENSLAB_CORS_ORIGINS` | `*` | Comma-separated browser origins; set to `""` to disable CORS. |
 | `LENSLAB_ALLOWED_INPUT_ROOTS` | repo + data dir | Extra `os.pathsep`-separated filesystem roots from which `input.path` may be read. |
 | `LENSLAB_KERNEL_TIMEOUT_S` | `120` | Subprocess timeout for the Rust measurement kernel. |
+| `LENSLAB_MAX_AUDIO_BYTES` | `134217728` | Audio channel upload limit (128 MiB). |
+| `LENSLAB_WORLD_DB` | `<data dir>/worlds.sqlite3` | SQLite world-state/revision database path. |
 
 The API prefers the compiled Rust binary for measurement. If the binary is not
 available it falls back to a pure-Python mirror of the same estimators and
@@ -53,8 +55,11 @@ Non-2xx responses always have the shape:
 `video_not_found` (404), `video_too_large` (413), `empty_upload` (422),
 `undecodable_video` (422), `result_not_ready` (409), `pipeline_not_found` (404),
 `artifact_not_found` (404), `invalid_artifact` (400), `path_not_allowed` (403),
-`file_not_found` (404), `request_too_large` (413), `unauthorized` (401),
-`internal_error` (500), `http_error` (other).
+`file_not_found` (404), `request_too_large` (413), `audio_too_large` (413),
+`empty_audio` (422), `undecodable_audio` (422), `audio_not_found` (404),
+`audio_error` (422), `world_not_found` (404), `revision_not_found` (404),
+`world_conflict` (409), `world_error` (422), `correction_error` (422),
+`unauthorized` (401), `internal_error` (500), `http_error` (other).
 
 Unexpected failures return the same JSON envelope (`internal_error`) rather than
 plain text. Every response carries `X-Request-ID`, `X-Correlation-ID` (echoing a
@@ -401,3 +406,102 @@ measure the same phenomenon.
   `provider`; they are not probabilities or physical uncertainty.
 - All numeric measurements include units, coordinate frame, method, evidence
   references, and limitations.
+
+## World-state store, revisions, and corrections
+
+Every synchronous `/v1/analyses` request and completed `/v1/analysis-jobs`
+analysis is automatically persisted as revision `0` in the SQLite world store
+under `LENSLAB_DATA_DIR` (set `"persist_world": false` to opt out). Original
+revisions are immutable; corrections create a new revision and preserve the
+old evidence.
+
+```text
+POST   /v1/worlds                                  import a v3 envelope as revision 0
+GET    /v1/worlds?limit=&offset=                   list stored worlds
+GET    /v1/worlds/{analysis_id}                    latest revision + result + metadata
+DELETE /v1/worlds/{analysis_id}                    delete world and all revisions
+GET    /v1/worlds/{analysis_id}/revisions          revision history (metadata/changes)
+GET    /v1/worlds/{analysis_id}/revisions/{n}      immutable result at revision n
+POST   /v1/worlds/{analysis_id}/corrections        create corrected revision
+POST   /v1/worlds/{analysis_id}/query              filter observations/claims/evidence
+GET    /v1/worlds/{analysis_id}/advice             active-observation advice
+```
+
+Correction bodies support:
+
+```json
+{"kind": "observation_correction", "observation_id": "frame-7", "coordinates": [320.5, 210.0], "timestamp_s": 0.7}
+```
+```json
+{"kind": "observation_correction", "updates": [{"id": "frame-7", "coordinates": [320.5, 210.0]}], "remove_ids": ["frame-8"]}
+```
+```json
+{"kind": "calibration_update", "calibration": {"reference_px": 100, "reference_m": 0.5, "origin_x": 0, "origin_y": 0}}
+```
+```json
+{"kind": "calibration_update", "calibration": null}
+```
+```json
+{"kind": "entity_update", "entity_id": "track-1", "label": "Ball", "entity_type": "tracked_object"}
+```
+```json
+{"kind": "recompute", "confidence_level": 0.9, "acceleration_significance": 0.05}
+```
+
+Observation/calibration/recompute corrections feed the corrected observations
+through the measurement kernel and return a new validated v3 envelope plus
+`revision`, `parent_revision`, and a `changes` audit list. `persist_world`
+metadata stores the original image-space observations, calibration, confidence
+settings, warnings, and kernel backend so calibrated envelopes can always be
+recomputed without double-transforming coordinates. A correction response is a
+revision record: `{schema_version: 1, analysis_id, revision, parent_revision,
+reason, changes, metadata, result}`.
+
+Query bodies accept optional filters: `time_range`, `observation_ids`,
+`measurement_ids`, `quantities`, `statuses`, `event_statuses`, `event_types`,
+`event_ids`, `relationship_predicates`, `evidence_ids`, and optional
+`revision`. The response returns matching observations, measurements, events,
+relationships, evidence links, and supporting observation IDs.
+
+## Active-observation advice
+
+`POST /v1/advice` accepts `{result: <v3 envelope>}`, an envelope directly, or
+`{analysis_id: "..."}` (from the world store). The response reports quality
+diagnostics, evidence gaps, and prioritized recommendations with transparent
+`expected_information_gain` heuristics, missing evidence, and related claim
+IDs. These are planning aids, not calibrated probabilities or conclusions.
+Pipeline responses/results also include an `advice` object.
+
+## Audio observation channel
+
+An uncompressed PCM WAV channel can be uploaded and aligned to a track as a
+second observation modality:
+
+```text
+POST   /v1/audio                                   multipart upload (<audio_id>)
+GET    /v1/audio?limit=&offset=                    list audio channels
+GET    /v1/audio/{audio_id}                        metadata
+GET    /v1/audio/{audio_id}/envelope?window_s=&hop_s=&max_points=
+DELETE /v1/audio/{audio_id}
+```
+
+Use it in any analysis request with:
+
+```json
+{"align_channel": {"type": "audio", "audio_id": "...", "window_s": 0.02, "hop_s": 0.02, "max_skew_s": 0.05}}
+```
+
+The envelope is normalized linear RMS amplitude per window with window-center
+timestamps. `result.channel_alignment` includes the same matched-pair/skew
+diagnostics plus `source` metadata and descriptive `motion_correlation`
+(Pearson r against track speed and vertical velocity). Correlation is
+descriptive only and does not establish physical coupling.
+
+## Camera-motion compensation
+
+The MOG2 motion providers accept `tracking: {"compensate_camera": true,
+"camera_motion_min_response": 0.1}` (or `--compensate-camera` in
+`lenslab-track`). A phase-correlation translation estimate is applied before
+background subtraction for small camera pans; rotation, zoom, and parallax are
+not corrected, invalid borders are masked, and coordinates are reported in the
+stabilized first-frame image plane with a warning.

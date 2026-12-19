@@ -110,6 +110,26 @@ arcs, 2 confirmed bounces, inconsistent velocity-change signs) because it
 follows the largest moving region, which includes the juggler's body. It is a
 capability add, not a replacement for the bright-blob path on this scene.
 
+## World-state, channel, and validation implementation updates (2026-12-20)
+
+- **World-state revisions:** `lenslab_api/world_store.py` implements a
+  stdlib-SQLite immutable revision store; `lenslab_api/corrections.py` supports
+  observation, calibration, entity-label, and recompute corrections that rerun
+  the measurement kernel from stored source observations. `lenslab_api/world.py`
+  now also provides filtered evidence-graph queries, and `lenslab_analysis`
+  provides heuristic active-observation advice.
+- **Second modality:** `lenslab_video/audio.py` adds standard-library PCM WAV
+  decoding and RMS-envelope extraction; `/v1/audio` stores channels and
+  `channel_alignment.py` aligns them to track timestamps with descriptive
+  motion-correlation diagnostics. It is an alignment/diagnostic modality, not
+  learned audio event recognition.
+- **Camera compensation:** MOG2 motion providers accept translation-only
+  phase-correlation stabilization for small camera pans, with border masking and
+  explicit coordinate-frame warnings.
+- **Validation:** `lenslab_eval/reference.py` adds a codec-aware rendered
+  ground-truth end-to-end benchmark and a reference-manifest evaluator for
+  annotated real footage.
+
 ## Production API pattern check (2026-12-20)
 
 The backend hardening follows common open-source FastAPI production templates

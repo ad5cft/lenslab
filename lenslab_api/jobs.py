@@ -283,27 +283,19 @@ def analyze_request(
     outcome = execute_analysis(request, upload_dir, progress, timing_analyzer=timing_analyzer)
     channel = request.get("align_channel")
     if channel is not None:
-        from lenslab_video.channels import ChannelError, align_channels
+        from lenslab_video.audio import AudioError
+        from lenslab_video.channels import ChannelError
 
-        if not isinstance(channel, dict):
-            raise JobError("align_channel must be an object")
-        timestamps = [
-            float(item["timestamp_s"])
-            for item in outcome["result"].get("world_model", {}).get("observations", [])
-        ]
+        from .channel_alignment import align_channel_spec
+
         try:
-            aligned = align_channels(
-                timestamps,
-                channel.get("series"),
-                name=str(channel.get("name", "sensor")),
-                max_skew_s=float(channel.get("max_skew_s", 0.05)),
-            )
-        except (ChannelError, TypeError, ValueError) as error:
+            alignment, channel_warnings = align_channel_spec(channel, outcome["result"])
+        except (ChannelError, AudioError, TypeError, ValueError) as error:
             raise JobError(str(error)) from error
         result = dict(outcome["result"])
-        result["channel_alignment"] = aligned.to_dict()
+        result["channel_alignment"] = alignment
         outcome["result"] = result
-        outcome["warnings"] = list(outcome.get("warnings", [])) + list(aligned.warnings)
+        outcome["warnings"] = list(outcome.get("warnings", [])) + list(channel_warnings)
     return outcome
 
 

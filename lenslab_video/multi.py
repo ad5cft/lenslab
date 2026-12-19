@@ -522,6 +522,8 @@ def track_motion_blobs_multi(
     on_missing: str = "omit",
     use_appearance: bool = True,
     appearance_weight: float = 0.25,
+    compensate_camera: bool = False,
+    camera_motion_min_response: float = 0.1,
 ) -> MultiTrackResult:
     """Associate MOG2 motion blobs into object tracks (see :func:`track_blobs`)."""
     return track_blobs(
@@ -538,6 +540,8 @@ def track_motion_blobs_multi(
             learning_rate=learning_rate,
             warmup_frames=warmup_frames,
             detect_shadows=detect_shadows,
+            compensate_camera=compensate_camera,
+            camera_motion_min_response=camera_motion_min_response,
         ),
         provider="opencv_mog2_motion",
         metric="motion_blob_fill_fraction",
@@ -564,24 +568,39 @@ def motion_detector(
     learning_rate: float = 0.02,
     warmup_frames: int = 3,
     detect_shadows: bool = False,
+    compensate_camera: bool = False,
+    camera_motion_min_response: float = 0.1,
 ) -> Detector:
     """Build a per-frame MOG2 motion detector for :func:`track_blobs`."""
-    from .motion import plausible_blobs
+    from .motion import (
+        CameraStabilizer,
+        _validate_compensation,
+        _zero_border,
+        plausible_blobs,
+    )
 
+    _validate_compensation(compensate_camera, camera_motion_min_response)
     background = cv2.createBackgroundSubtractorMOG2(
         history=history,
         varThreshold=var_threshold,
         detectShadows=detect_shadows,
     )
     kernel = np.ones((3, 3), np.uint8)
-    state = {"warmup": 0}
+    state: dict[str, Any] = {"warmup": 0, "stabilizer": None}
 
     def detect(frame: np.ndarray) -> list[tuple[float, float, float]]:
+        height, width = frame.shape[:2]
+        border_x = border_y = 0
+        if compensate_camera:
+            if state["stabilizer"] is None:
+                state["stabilizer"] = CameraStabilizer(
+                    width, height, min_response=camera_motion_min_response
+                )
+            frame, border_x, border_y = state["stabilizer"].stabilize(frame)
         foreground = background.apply(frame, learningRate=learning_rate)
         if state["warmup"] < warmup_frames:
             state["warmup"] += 1
             return []
-        height, width = frame.shape[:2]
         x0, y0, x1, y1 = region
         left = max(0, min(int(round(x0 * width)), width - 1))
         top = max(0, min(int(round(y0 * height)), height - 1))
@@ -592,6 +611,7 @@ def motion_detector(
         region_mask = np.zeros_like(mask)
         region_mask[top:bottom, left:right] = 255
         mask = cv2.bitwise_and(mask, region_mask)
+        _zero_border(mask, border_x, border_y)
         return plausible_blobs(
             mask,
             min_area=min_area,

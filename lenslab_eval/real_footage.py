@@ -569,7 +569,7 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description="Run the LensLab real-footage smoke benchmark")
-    parser.add_argument("videos", nargs="+", help="video file(s) to analyze")
+    parser.add_argument("videos", nargs="*", help="video file(s) to analyze")
     parser.add_argument("--region", help="fractional search region X0,Y0,X1,Y1 for the bright-blob provider")
     parser.add_argument("--output", help="write the JSON report to this path")
     parser.add_argument("--force-fallback", action="store_true", help="use the Python kernel fallback")
@@ -587,7 +587,57 @@ def main() -> None:
         "--tracking-options",
         help="JSON object of extra provider options, e.g. '{\"max_area\": 6000}'",
     )
+    parser.add_argument(
+        "--rendered-benchmark",
+        action="store_true",
+        help="run the codec-aware rendered ground-truth end-to-end benchmark instead of real clips",
+    )
+    parser.add_argument(
+        "--reference-manifest",
+        help="JSON manifest of clips with user-supplied reference annotations",
+    )
     arguments = parser.parse_args()
+
+    if arguments.rendered_benchmark:
+        from .reference import run_rendered_benchmark
+
+        report = run_rendered_benchmark(use_rust=not arguments.force_fallback)
+        if arguments.output:
+            output = Path(arguments.output)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(report, indent=2) + "\n")
+        summary = report["summary"]
+        print(
+            f"{summary['checks_passed']}/{summary['checks_total']} checks passed "
+            f"across {summary['scenario_count']} rendered scenarios"
+        )
+        for failure in summary["failed_checks"]:
+            print(f"FAILED {failure}")
+        raise SystemExit(0 if summary["passed"] else 1)
+    if arguments.reference_manifest:
+        from .reference import ReferenceValidationError, run_reference_manifest
+
+        try:
+            report = run_reference_manifest(
+                arguments.reference_manifest,
+                use_rust=not arguments.force_fallback,
+            )
+        except ReferenceValidationError as error:
+            parser.error(str(error))
+        if arguments.output:
+            output = Path(arguments.output)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(report, indent=2) + "\n")
+        summary = report["summary"]
+        print(
+            f"{summary['checks_passed']}/{summary['checks_total']} checks passed "
+            f"across {summary['clip_count']} reference clip(s)"
+        )
+        for failure in summary["failed_checks"]:
+            print(f"FAILED {failure}")
+        raise SystemExit(0 if summary["passed"] else 1)
+    if not arguments.videos:
+        parser.error("provide at least one video, or use --rendered-benchmark / --reference-manifest")
 
     tracking_options = None
     if arguments.tracking_options:

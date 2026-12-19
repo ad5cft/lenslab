@@ -22,6 +22,8 @@ lenslab-api (FastAPI/uvicorn, one process)
          videos/     uploaded videos + JSON metadata
          jobs/       durable job records + scratch dirs
          pipeline/   result.json, summary.txt, track*.csv, overlay.mp4
+         audio/      uploaded WAV channels + metadata
+         worlds.sqlite3  immutable world-state revisions and corrections
          scratch/    per-analysis temporary directories
 ```
 
@@ -51,7 +53,9 @@ Rules for production:
 | `LENSLAB_ALLOWED_INPUT_ROOTS` | repo + data dir | `os.pathsep`-separated extra roots for `input.path`. Avoid exposing broad host paths. |
 | `LENSLAB_MAX_VIDEO_BYTES` | `536870912` | Upload cap (512 MiB). |
 | `LENSLAB_MAX_REQUEST_BYTES` | `16777216` | JSON body cap on non-upload routes (16 MiB). |
+| `LENSLAB_MAX_AUDIO_BYTES` | `134217728` | WAV audio upload cap (128 MiB). |
 | `LENSLAB_KERNEL_TIMEOUT_S` | `120` | Kernel subprocess timeout. |
+| `LENSLAB_WORLD_DB` | `<data dir>/worlds.sqlite3` | SQLite world-state/revision catalog. |
 
 ## API integration contract (for the frontend team)
 
@@ -117,6 +121,14 @@ URLs from the documented routes). All errors use the JSON envelope
 - **Kernel fallback:** the Rust kernel is preferred for production. If the
   binary is missing, the pure-Python mirror runs and adds a warning; CI tests
   both paths.
+- **World-state storage:** `/v1/analyses` and completed analysis jobs persist
+  immutable revisions in `<data dir>/worlds.sqlite3` (SQLite WAL). Back up the
+  database if revisions/corrections must be retained; `LENSLAB_WORLD_DB`
+  overrides the path.
+- **Benchmarking:** `lenslab-bench --rendered-benchmark` runs the codec-aware
+  rendered ground-truth benchmark; `--reference-manifest manifest.json`
+  evaluates clips against supplied reference annotations and reports position
+  error, coverage, metric error, and event-time error.
 
 ## Known boundaries (do not over-claim)
 
@@ -130,7 +142,17 @@ URLs from the documented routes). All errors use the JSON envelope
   status is not a probability or ground truth.
 - Identity association for multiple objects is a heuristic (Kalman + Hungarian
   + appearance cue) and can swap identities during crossings.
-- Perception providers (bright blob, MOG2 motion, template, optical flow, MIL,
-  SAM 2 adapter) are replaceable baselines, not general object understanding.
-- `LENSLAB_DATA_DIR` storage is local filesystem only; no built-in S3/object
-  store, authentication roles, or multi-tenant isolation beyond the API key.
+- Perception providers (bright blob, MOG2 motion with optional translation-only
+  camera compensation, template, optical flow, MIL/KCF/CSRT, SAM 2 adapter) are
+  replaceable baselines, not general object understanding.
+- World-state persistence and revisions are single-node SQLite/JSON-backed;
+  there is no distributed queue, S3/object store, multi-tenant authorization,
+  or role-based access beyond the shared API key.
+- Audio support is uncompressed PCM WAV RMS-envelope alignment with descriptive
+  motion correlation; it is not speech/event recognition or proven cross-modal
+  fusion.
+- Active-observation advice uses transparent planning heuristics; expected
+  information gain is not a formal Shannon-information or calibrated
+  probability calculation until prospectively validated.
+- Rendered and reference benchmarks validate only the tested clips, conditions,
+  and annotations; they are not a universal accuracy claim.

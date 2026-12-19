@@ -1,7 +1,8 @@
 """Replaceable video observation adapter for LensLab."""
 
+from .audio import AudioError, probe_wav, wav_envelope
 from .bright_blob import track_bright_blob
-from .motion import track_motion_blobs
+from .motion import CameraStabilizer, track_motion_blobs
 from .multi import (
     MultiTrackResult,
     track_blobs,
@@ -25,6 +26,8 @@ from .tracking import (
 )
 
 __all__ = [
+    "AudioError",
+    "CameraStabilizer",
     "ON_MISSING_POLICIES",
     "OPENCV_TRACKER_METHODS",
     "TimingReport",
@@ -32,6 +35,8 @@ __all__ = [
     "TrackingResult",
     "analyze_timestamps",
     "mask_logits_to_point",
+    "probe_wav",
+    "wav_envelope",
     "opencv_tracker_available",
     "timestamp_basis_is_valid",
     "MultiTrackResult",

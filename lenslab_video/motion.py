@@ -22,6 +22,14 @@ import numpy as np
 
 from .tracking import ON_MISSING_POLICIES, TrackedPoint, TrackingError, _finalize
 
+__all__ = [
+    "CameraStabilizer",
+    "METRIC",
+    "PROVIDER",
+    "plausible_blobs",
+    "track_motion_blobs",
+]
+
 METRIC = "motion_blob_fill_fraction"
 PROVIDER = "opencv_mog2_motion"
 
@@ -34,6 +42,93 @@ def _validate_region(region: tuple[float, float, float, float]) -> None:
         raise TrackingError("region fractions must be finite")
     if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
         raise TrackingError("region fractions must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1")
+
+
+def _validate_compensation(compensate_camera: bool, camera_motion_min_response: float) -> None:
+    if not isinstance(compensate_camera, bool):
+        raise TrackingError("compensate_camera must be a boolean")
+    if not math.isfinite(camera_motion_min_response) or not 0.0 <= camera_motion_min_response <= 1.0:
+        raise TrackingError("camera_motion_min_response must be finite and within [0, 1]")
+
+
+class CameraStabilizer:
+    """Estimate global translation with phase correlation and warp frames.
+
+    This is a lightweight camera-motion compensator for mostly planar
+    translation (pan). It is disabled by default because moving backgrounds
+    require an explicit opt-in; rotation/zoom/parallax are not corrected and
+    the stabilized coordinate frame is the first frame's image plane.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        *,
+        min_response: float = 0.1,
+        max_shift_fraction: float = 0.25,
+    ):
+        _validate_compensation(True, min_response)
+        self.width = int(width)
+        self.height = int(height)
+        self.min_response = float(min_response)
+        self.max_shift_fraction = float(max_shift_fraction)
+        self.previous_gray: np.ndarray | None = None
+        self.window = cv2.createHanningWindow((self.width, self.height), cv2.CV_32F)
+        self.last_shift = (0.0, 0.0)
+        self.last_response = 0.0
+
+    def stabilize(self, frame: np.ndarray) -> tuple[np.ndarray, int, int]:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self.previous_gray is None:
+            self.previous_gray = gray
+            self.last_shift = (0.0, 0.0)
+            self.last_response = 0.0
+            return frame, 0, 0
+        previous = self.previous_gray.astype(np.float32) / 255.0
+        current = gray.astype(np.float32) / 255.0
+        try:
+            (dx, dy), response = cv2.phaseCorrelate(previous, current, self.window)
+        except cv2.error:
+            dx = dy = 0.0
+            response = 0.0
+        self.previous_gray = gray
+        max_x = self.width * self.max_shift_fraction
+        max_y = self.height * self.max_shift_fraction
+        if (
+            not math.isfinite(dx)
+            or not math.isfinite(dy)
+            or not math.isfinite(response)
+            or response < self.min_response
+            or abs(dx) > max_x
+            or abs(dy) > max_y
+        ):
+            dx = dy = 0.0
+            response = 0.0
+        self.last_shift = (float(dx), float(dy))
+        self.last_response = float(response)
+        if dx == 0.0 and dy == 0.0:
+            return frame, 0, 0
+        matrix = np.float32([[1.0, 0.0, -dx], [0.0, 1.0, -dy]])
+        stabilized = cv2.warpAffine(
+            frame,
+            matrix,
+            (self.width, self.height),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        border_x = min(self.width // 2, int(math.ceil(abs(dx))) + 1)
+        border_y = min(self.height // 2, int(math.ceil(abs(dy))) + 1)
+        return stabilized, border_x, border_y
+
+
+def _zero_border(mask: np.ndarray, border_x: int, border_y: int) -> None:
+    if border_x > 0:
+        mask[:, :border_x] = 0
+        mask[:, max(0, mask.shape[1] - border_x):] = 0
+    if border_y > 0:
+        mask[:border_y, :] = 0
+        mask[max(0, mask.shape[0] - border_y):, :] = 0
 
 
 def _validate_params(
@@ -137,6 +232,8 @@ def track_motion_blobs(
     warmup_frames: int = 3,
     detect_shadows: bool = False,
     on_missing: str = "omit",
+    compensate_camera: bool = False,
+    camera_motion_min_response: float = 0.1,
 ):
     """Track the largest moving blob in a static-camera video.
 
@@ -145,6 +242,11 @@ def track_motion_blobs(
     interpolated, or reported as an error according to ``on_missing`` (via the
     shared finalizer). The score is the blob fill fraction; it is not a
     probability.
+
+    Set ``compensate_camera=True`` to estimate global translation with phase
+    correlation before MOG2 background subtraction (for small camera pans;
+    rotation/zoom/parallax are not corrected and coordinates are reported in
+    the stabilized first-frame plane).
     """
     _validate_region(region)
     _validate_params(
@@ -159,6 +261,7 @@ def track_motion_blobs(
         warmup_frames=warmup_frames,
         on_missing=on_missing,
     )
+    _validate_compensation(compensate_camera, camera_motion_min_response)
 
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
@@ -181,9 +284,18 @@ def track_motion_blobs(
         detectShadows=detect_shadows,
     )
     kernel = np.ones((3, 3), np.uint8)
+    stabilizer = (
+        CameraStabilizer(width, height, min_response=camera_motion_min_response)
+        if compensate_camera else None
+    )
 
     points: list[TrackedPoint] = []
     warnings: list[str] = []
+    if compensate_camera:
+        warnings.append(
+            "camera motion compensation enabled (translation-only phase correlation); "
+            "coordinates are in the stabilized first-frame image plane"
+        )
     decoder_time_valid = True
     last_decoder_time = -1.0
     frame_index = 0
@@ -197,6 +309,9 @@ def track_motion_blobs(
         else:
             last_decoder_time = timestamp_s
 
+        border_x = border_y = 0
+        if stabilizer is not None:
+            frame, border_x, border_y = stabilizer.stabilize(frame)
         foreground = background.apply(frame, learningRate=learning_rate)
         if frame_index < warmup_frames:
             # Learn the background, but do not report detections while the
@@ -209,6 +324,7 @@ def track_motion_blobs(
         region_mask = np.zeros_like(mask)
         region_mask[top:bottom, left:right] = 255
         mask = cv2.bitwise_and(mask, region_mask)
+        _zero_border(mask, border_x, border_y)
 
         detection = _largest_plausible_blob(
             mask,

@@ -45,6 +45,15 @@ def max_upload_bytes() -> int:
     return max(value, 1)
 
 
+def max_audio_bytes() -> int:
+    raw = os.environ.get("LENSLAB_MAX_AUDIO_BYTES", str(128 * 1024 * 1024))
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 128 * 1024 * 1024
+    return max(value, 1)
+
+
 def max_request_bytes() -> int:
     raw = os.environ.get("LENSLAB_MAX_REQUEST_BYTES", str(16 * 1024 * 1024))
     try:
@@ -200,6 +209,7 @@ __all__ = [
     "is_safe_identifier",
     "jobs_directory",
     "kernel_timeout_s",
+    "max_audio_bytes",
     "max_request_bytes",
     "max_upload_bytes",
     "parse_bool",

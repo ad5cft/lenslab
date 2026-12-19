@@ -86,6 +86,46 @@ class OpenCvTrackerTests(unittest.TestCase):
             track_opencv_tracker("missing.avi", (0, 0, 10, 10), method="nope")
 
 
+class CameraCompensationTests(unittest.TestCase):
+    def test_motion_provider_compensates_translation_pan(self):
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("OpenCV/NumPy unavailable")
+        from lenslab_video import track_motion_blobs
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pan.avi"
+            width, height = 200, 120
+            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 20.0, (width, height))
+            if not writer.isOpened():
+                self.skipTest("MJPG encoder unavailable")
+            rng = np.random.default_rng(1)
+            background = rng.integers(0, 70, size=(height, width + 80, 3), dtype=np.uint8)
+            background = cv2.GaussianBlur(background, (5, 5), 0)
+            for index in range(45):
+                offset = 50 - index if 50 - index >= 0 else 0
+                frame = background[:, offset:offset + width].copy()
+                cv2.circle(frame, (100, int(30 + index * 1.3)), 7, (250, 250, 250), -1)
+                writer.write(frame)
+            writer.release()
+            result = track_motion_blobs(
+                path, min_area=20, max_area=2000, min_fill=0.3, history=50,
+                compensate_camera=True,
+            )
+            self.assertGreater(len(result.points), 30)
+            self.assertTrue(any("camera motion compensation" in warning for warning in result.warnings))
+            xs = [point.x_px for point in result.points]
+            self.assertLess(max(xs) - min(xs), 6.0)
+            ys = [point.y_px for point in result.points]
+            self.assertGreater(ys[-1] - ys[0], 35.0)
+            with self.assertRaisesRegex(Exception, "compensate_camera"):
+                track_motion_blobs("missing.avi", compensate_camera="yes")
+            with self.assertRaisesRegex(Exception, "camera_motion_min_response"):
+                track_motion_blobs("missing.avi", camera_motion_min_response=2.0)
+
+
 class ChannelFiniteTests(unittest.TestCase):
     def test_no_matches_returns_null_skew_not_nan(self):
         import json

@@ -47,6 +47,7 @@ import shutil
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -56,12 +57,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from . import __version__
+from .audio_store import (
+    AudioLookupError,
+    audio_directory,
+    delete_audio_record,
+    list_audio_records,
+    load_audio_record,
+    resolve_audio_path,
+    write_audio_metadata,
+)
+from .channel_alignment import align_channel_spec
 from .config import (
     api_key as configured_api_key,
     atomic_write_text,
     cors_origins,
     data_directory as configured_data_directory,
     is_safe_identifier,
+    max_audio_bytes,
     max_request_bytes,
     max_upload_bytes,
     parse_bool,
@@ -71,12 +83,17 @@ from .config import (
     resolve_confined_path,
     safe_video_storage_suffix,
 )
+from .corrections import CorrectionError, apply_correction
 from .jobs import JobError, JobRecord, JobStore, analyze_request, start_job_thread
-from .kernel import KernelError, find_kernel_binary
+from .kernel import KernelError, find_kernel_binary, parse_csv
 from .routes import VideoLookupError, load_video_record as load_video_record_from_disk, resolve_video_path
 from .service import _validate_calibration, execute_analysis, summarize_result
-from .world import build_world_view, evidence_lookup
+from .world import build_world_view, evidence_lookup, query_world
+from .world_store import WorldConflict, WorldNotFound, WorldStore, WorldStoreError
 from .video_probe import VideoProbeError, probe_video
+from lenslab_analysis import build_advice
+from lenslab_video.audio import AudioError, probe_wav, wav_envelope
+from lenslab_video.channels import ChannelError
 
 logger = logging.getLogger("lenslab.api")
 
@@ -130,7 +147,20 @@ def _error_response(status_code: int, code: str, message: str, request_id: str, 
     return response
 
 
-def create_app(*, store: JobStore | None = None) -> FastAPI:
+def create_app(
+    *,
+    store: JobStore | None = None,
+    world_store: WorldStore | None = None,
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        try:
+            yield
+        finally:
+            world_store_instance = getattr(application.state, "world_store", None)
+            if world_store_instance is not None:
+                world_store_instance.close()
+
     app = FastAPI(
         title="LensLab API",
         version=__version__,
@@ -138,14 +168,18 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             "Evidence-backed motion analysis from tracked observations or video. "
             "Every numeric result is traceable to observations and method metadata."
         ),
+        lifespan=lifespan,
     )
     app.state.store = store or JobStore()
+    app.state.world_store = world_store or WorldStore()
     app.state.metrics = {
         "requests_total": 0,
         "requests_by_status": {},
         "analyses_total": 0,
         "pipeline_total": 0,
         "pipeline_jobs_total": 0,
+        "corrections_total": 0,
+        "audio_uploads_total": 0,
     }
     metrics_lock = threading.Lock()
 
@@ -329,30 +363,16 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
         channel = payload.get("align_channel")
         if channel is None:
             return envelope, []
-        from lenslab_video.channels import ChannelError, align_channels
-
-        if not isinstance(channel, dict):
-            raise HTTPException(
-                status_code=422,
-                detail={"error": {"code": "invalid_request", "message": "align_channel must be an object"}},
-            )
-        series = channel.get("series")
-        name = str(channel.get("name", "sensor"))
-        max_skew = float(channel.get("max_skew_s", 0.05))
-        timestamps = [
-            float(item["timestamp_s"])
-            for item in envelope.get("world_model", {}).get("observations", [])
-        ]
         try:
-            aligned = align_channels(timestamps, series, name=name, max_skew_s=max_skew)
-        except (ChannelError, TypeError, ValueError) as error:
+            alignment, warnings = align_channel_spec(channel, envelope)
+        except (ChannelError, TypeError, ValueError, AudioError) as error:
             raise HTTPException(
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": str(error)}},
             ) from error
         updated = dict(envelope)
-        updated["channel_alignment"] = aligned.to_dict()
-        return updated, list(aligned.warnings)
+        updated["channel_alignment"] = alignment
+        return updated, warnings
 
     def validated_analysis_id(payload: dict[str, Any], *, default: str | None = None) -> str:
         raw = payload.get("analysis_id")
@@ -453,6 +473,24 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             request["input"] = {**input_spec, "path": str(csv_path)}
         return request
 
+    def world_metadata_for_request(
+        request: dict[str, Any], outcome: dict[str, Any]
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "calibration": request.get("calibration"),
+            "confidence_level": float(request.get("confidence_level", 0.95)),
+            "acceleration_significance": float(request.get("acceleration_significance", 0.05)),
+            "warnings": list(outcome.get("warnings", [])),
+            "kernel_backend": outcome.get("progress", {}).get("kernel_backend"),
+        }
+        csv_text = outcome.get("observations_csv")
+        if isinstance(csv_text, str):
+            try:
+                metadata["input_observations"] = parse_csv(csv_text)
+            except KernelError:
+                pass
+        return metadata
+
     def run_now(payload: dict[str, Any]) -> dict[str, Any]:
         request = prepare_analysis_request(payload)
         analysis_id = request["analysis_id"]
@@ -462,6 +500,17 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             outcome = execute_analysis(request, upload_dir, lambda stage: None)
             result, channel_warnings = align_attached_channel(payload, outcome["result"])
             warnings = outcome["warnings"] + channel_warnings
+            if payload.get("persist_world", True):
+                try:
+                    app.state.world_store.save_analysis(
+                        analysis_id,
+                        result,
+                        reason=str(payload.get("world_reason") or "analysis"),
+                        metadata=world_metadata_for_request(request, outcome),
+                    )
+                except (WorldStoreError, WorldConflict, ValueError) as error:
+                    warnings.append(f"world-state persistence skipped: {error}")
+                    logger.warning("world persistence failed for %s: %s", analysis_id, error)
             increment_metric("analyses_total")
             return {
                 "analysis_id": analysis_id,
@@ -640,6 +689,7 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             "derived": output.derived,
             "paths": output.paths,
             "artifact_urls": artifact_urls,
+            "advice": output.result.get("advice"),
             "limitations": list(output.result.get("limitations", [])),
         }
 
@@ -914,7 +964,29 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
             def set_analysis_id(item: JobRecord) -> None:
                 item.request["analysis_id"] = analysis_id
             app.state.store.update(record.id, mutate=set_analysis_id)
-        start_job_thread(app.state.store, record.id, analyze_request)
+
+        def analyze_and_persist(
+            stored_request: dict[str, Any],
+            upload_dir: Path,
+            progress: Any,
+        ) -> dict[str, Any]:
+            outcome = analyze_request(stored_request, upload_dir, progress)
+            if stored_request.get("persist_world", True):
+                try:
+                    app.state.world_store.save_analysis(
+                        str(stored_request.get("analysis_id") or analysis_id),
+                        outcome["result"],
+                        reason="analysis_job",
+                        metadata=world_metadata_for_request(stored_request, outcome),
+                    )
+                except (WorldStoreError, WorldConflict, ValueError) as error:
+                    outcome["warnings"] = list(outcome.get("warnings", [])) + [
+                        f"world-state persistence skipped: {error}"
+                    ]
+                    logger.warning("world persistence failed for job %s: %s", record.id, error)
+            return outcome
+
+        start_job_thread(app.state.store, record.id, analyze_and_persist)
         return job_payload(app.state.store.get(record.id))
 
     def job_payload(record: Any) -> dict[str, Any] | None:
@@ -1130,6 +1202,310 @@ def create_app(*, store: JobStore | None = None) -> FastAPI:
         except ValueError:
             pass
         return {"deleted": True, "video_id": video_id}
+
+    # ------------------------------------------------------------------
+    # Audio-channel upload and envelope endpoints (second modality).
+    # ------------------------------------------------------------------
+    @app.post("/v1/audio", status_code=201)
+    async def upload_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+        audio_id = uuid.uuid4().hex
+        filename = Path(file.filename or "audio.wav").name or "audio.wav"
+        destination = audio_directory() / f"{audio_id}.wav"
+        limit = max_audio_bytes()
+        size = 0
+        try:
+            with destination.open("wb") as output:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        output.close()
+                        destination.unlink(missing_ok=True)
+                        raise HTTPException(
+                            status_code=413,
+                            detail={
+                                "error": {
+                                    "code": "audio_too_large",
+                                    "message": f"audio upload exceeds {limit} bytes",
+                                }
+                            },
+                        )
+                    output.write(chunk)
+        finally:
+            await file.close()
+        if size == 0:
+            destination.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "empty_audio", "message": "uploaded audio file is empty"}},
+            )
+        try:
+            metadata = probe_wav(destination)
+        except AudioError as error:
+            destination.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "undecodable_audio", "message": str(error)}},
+            ) from error
+        record = write_audio_metadata(audio_id, metadata, filename)
+        increment_metric("audio_uploads_total")
+        return record
+
+    @app.get("/v1/audio")
+    def list_audio(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        offset = max(offset, 0)
+        records = list_audio_records()
+        return {
+            "schema_version": 1,
+            "count": len(records),
+            "audio": records[offset: offset + limit],
+        }
+
+    @app.get("/v1/audio/{audio_id}")
+    def get_audio(audio_id: str) -> dict[str, Any]:
+        record = load_audio_record(audio_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "audio_not_found", "message": f"unknown audio_id {audio_id}"}},
+            )
+        return record
+
+    @app.get("/v1/audio/{audio_id}/envelope")
+    def get_audio_envelope(
+        audio_id: str,
+        window_s: float = 0.02,
+        hop_s: float | None = None,
+        max_points: int = 20000,
+    ) -> dict[str, Any]:
+        record = load_audio_record(audio_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "audio_not_found", "message": f"unknown audio_id {audio_id}"}},
+            )
+        try:
+            path = resolve_audio_path(record)
+            metadata, series = wav_envelope(
+                path,
+                window_s=window_s,
+                hop_s=hop_s,
+                max_points=max(10, min(max_points, 100000)),
+            )
+        except AudioLookupError as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "audio_not_found", "message": str(error)}},
+            ) from error
+        except (AudioError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "audio_error", "message": str(error)}},
+            ) from error
+        return {
+            "schema_version": 1,
+            "audio_id": audio_id,
+            "metadata": metadata,
+            "series": series,
+        }
+
+    @app.delete("/v1/audio/{audio_id}")
+    def delete_audio(audio_id: str) -> dict[str, Any]:
+        if not delete_audio_record(audio_id):
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "audio_not_found", "message": f"unknown audio_id {audio_id}"}},
+            )
+        return {"deleted": True, "audio_id": audio_id}
+
+    # ------------------------------------------------------------------
+    # World-state store, revisions, corrections, queries, advice.
+    # ------------------------------------------------------------------
+    def world_or_404(analysis_id: str) -> dict[str, Any]:
+        try:
+            return app.state.world_store.get_analysis(analysis_id)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_not_found", "message": str(error)}},
+            ) from error
+
+    @app.post("/v1/worlds")
+    def save_world(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        envelope = payload.get("result")
+        if not isinstance(envelope, dict):
+            envelope = payload if isinstance(payload.get("world_model"), dict) else None
+        if envelope is None:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request requires a v3 result envelope"}},
+            )
+        analysis_id = envelope.get("analysis_id")
+        if not isinstance(analysis_id, str) or not analysis_id.strip():
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "result envelope requires analysis_id"}},
+            )
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        try:
+            return app.state.world_store.save_analysis(
+                analysis_id,
+                envelope,
+                reason=str(payload.get("reason") or "imported"),
+                metadata=metadata,
+                source="api",
+            )
+        except WorldConflict as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "world_conflict", "message": str(error)}},
+            ) from error
+        except (WorldStoreError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "world_error", "message": str(error)}},
+            ) from error
+
+    @app.get("/v1/worlds")
+    def list_worlds(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        offset = max(offset, 0)
+        worlds = app.state.world_store.list_analyses(limit, offset)
+        return {"schema_version": 1, "count": len(worlds), "worlds": worlds}
+
+    @app.get("/v1/worlds/{analysis_id}")
+    def get_world(analysis_id: str) -> dict[str, Any]:
+        return world_or_404(analysis_id)
+
+    @app.delete("/v1/worlds/{analysis_id}")
+    def delete_world(analysis_id: str) -> dict[str, Any]:
+        if not app.state.world_store.delete_analysis(analysis_id):
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_not_found", "message": f"unknown world {analysis_id!r}"}},
+            )
+        return {"deleted": True, "analysis_id": analysis_id}
+
+    @app.get("/v1/worlds/{analysis_id}/revisions")
+    def world_revisions(analysis_id: str) -> dict[str, Any]:
+        try:
+            revisions = app.state.world_store.list_revisions(analysis_id)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_not_found", "message": str(error)}},
+            ) from error
+        return {"schema_version": 1, "analysis_id": analysis_id, "revisions": revisions}
+
+    @app.get("/v1/worlds/{analysis_id}/revisions/{revision}")
+    def world_revision(analysis_id: str, revision: int) -> dict[str, Any]:
+        try:
+            return app.state.world_store.get_revision(analysis_id, revision, include_result=True)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "revision_not_found", "message": str(error)}},
+            ) from error
+
+    @app.post("/v1/worlds/{analysis_id}/corrections")
+    def correct_world(analysis_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        record = world_or_404(analysis_id)
+        correction = payload.get("correction", payload) if isinstance(payload, dict) else payload
+        reason = payload.get("reason") if isinstance(payload, dict) and payload.get("reason") else None
+        try:
+            new_result, new_metadata, changes = apply_correction(
+                record["result"],
+                correction,
+                metadata=record.get("metadata"),
+                use_rust=True,
+            )
+            saved = app.state.world_store.save_analysis(
+                analysis_id,
+                new_result,
+                reason=str(reason or f"correction:{correction.get('kind') or correction.get('type')}"),
+                metadata=new_metadata,
+                changes=changes,
+                source=record.get("source"),
+            )
+        except CorrectionError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "correction_error", "message": str(error)}},
+            ) from error
+        except WorldConflict as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "world_conflict", "message": str(error)}},
+            ) from error
+        except (WorldStoreError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "world_error", "message": str(error)}},
+            ) from error
+        increment_metric("corrections_total")
+        return saved
+
+    @app.post("/v1/worlds/{analysis_id}/query")
+    def query_world_endpoint(analysis_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        revision = payload.get("revision")
+        try:
+            if revision is not None:
+                record = app.state.world_store.get_revision(analysis_id, int(revision), include_result=True)
+                envelope = record["result"]
+            else:
+                envelope = world_or_404(analysis_id)["result"]
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_not_found", "message": str(error)}},
+            ) from error
+        query = {key: value for key, value in payload.items() if key != "revision"}
+        try:
+            return query_world(envelope, query)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+
+    @app.get("/v1/worlds/{analysis_id}/advice")
+    def world_advice(analysis_id: str) -> dict[str, Any]:
+        record = world_or_404(analysis_id)
+        return build_advice(record["result"])
+
+    @app.post("/v1/advice")
+    def advice_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        envelope = payload.get("result")
+        if envelope is None and isinstance(payload.get("analysis_id"), str):
+            envelope = world_or_404(str(payload["analysis_id"]))["result"]
+        if envelope is None and isinstance(payload.get("world_model"), dict):
+            envelope = payload
+        if not isinstance(envelope, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "advice requires a result envelope or analysis_id"}},
+            )
+        try:
+            return build_advice(
+                envelope,
+                timing=payload.get("timing") if isinstance(payload.get("timing"), dict) else None,
+                calibration=payload.get("calibration") if isinstance(payload.get("calibration"), dict) else None,
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
 
     origins = cors_origins()
     if origins:
