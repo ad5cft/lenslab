@@ -206,14 +206,26 @@ export interface LabContextEstimate {
   method: string;
 }
 
+export interface LabContextCandidate {
+  mode: LabMode;
+  domain: string;
+  content_type: string;
+  confidence: number;
+  basis: string;
+}
+
 export interface LabContext {
   schema_version: number;
   provider: string;
   content_type: string;
   recommended_domain: string;
   suggested_mode: LabMode;
+  suggested_operation?: string | null;
+  classification_source?: string;
   confidence: number;
   confidence_label: string;
+  requires_confirmation?: boolean;
+  candidates?: LabContextCandidate[];
   summary: string;
   rationale: string[];
   suggested_start_time_s: number;

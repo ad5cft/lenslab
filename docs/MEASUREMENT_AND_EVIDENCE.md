@@ -52,7 +52,13 @@ Observation context (`POST /v1/lab/context`) may suggest the content type, analy
 
 ## Shared evidence contract
 
-The mechanics v3 envelope, v1 `domain_analysis` envelope and `video_lab` result all project into `lenslab.common_evidence.v1` (`lenslab_evidence.py`, `POST /v1/evidence/project`). The projection exposes source/modality, resolvable observation references, measurements with uncertainty semantics and parameter origins, models, events, calibrations, assumptions, limitations, warnings, provenance and identifiability notes. Domain-specific state spaces remain distinct; only the evidence/provenance semantics are unified.
+The mechanics v3 envelope, v1 `domain_analysis` envelope and `video_lab` result all project into `lenslab.common_evidence.v1` (`lenslab_evidence.py`, `POST /v1/evidence/project`). The projection exposes source/modality, resolvable observation references, measurements with uncertainty semantics and parameter origins, models, events, calibrations, assumptions, limitations, warnings, provenance and identifiability notes. Domain-specific state spaces remain distinct; only the evidence/provenance semantics are unified. Evidence integrity is enforced: missing or unresolved references are rejected (no fabricated fallback to a first observation), unknown parameter-origin labels are rejected rather than silently coerced to `unidentifiable`, and domain source/modality/calibration metadata is preserved.
+
+## Derivation DAGs and scientific claims
+
+`lenslab_derivation.py` records how each result was produced as a versioned DAG (`lenslab.derivation_dag.v1`) with source, observation, measurement, model-fit, event-hypothesis, validation and scientific-claim nodes. Each node stores inputs, operation, algorithm version, parameters/config, outputs, software/runtime version, uncertainty transform and validation context; `invalidate_dependents` propagates changes downstream and marks claims for recomputation.
+
+Claims (`lenslab.scientific_claim.v1`) are compiled from the common evidence record and state: claim type, statement, supporting evidence IDs, measurements/models, derivation node IDs, assumptions, competing alternatives and discriminators, falsifiers, validation checks, uncertainty semantics and an explicit validity scope. A good fit is model consistency under assumptions, not proof of the correct explanation. Indeterminate quantities produce explicitly indeterminate claims (e.g. missing mass blocks momentum/energy claims). `lenslab_knowledge.py` persists records, DAG nodes/edges, claims and claim challenges in SQLite (`knowledge.sqlite3`), exposing the `/v1/knowledge/*` and `/v1/claims/*` API and the `/knowledge` UI page.
 
 ## Evidence record
 

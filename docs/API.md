@@ -731,5 +731,24 @@ stabilized first-frame image plane with a warning.
 ### Video Lab context and evidence projection
 
 - `POST /v1/lab/jobs` / `GET /v1/lab/jobs/{id}` / `GET /v1/lab/jobs/{id}/result` — asynchronous Video Lab analysis with progress stages (`tracking`, `inferring`, `estimating_context`, `complete`). Supports `start_time_s` (selection frame), `processing_max_dim`, `stop_after_missing_s` and `max_frames` parameters.
-- `POST /v1/lab/context` — advisory observation context/estimates (local heuristics plus optional OpenAI-compatible vision provider via `LENSLAB_VISION_API_URL`, `LENSLAB_VISION_API_KEY`, `LENSLAB_VISION_MODEL`). Estimates are labelled `estimate_not_measurement`.
+- `POST /v1/lab/context` — advisory observation context/estimates (local heuristics plus optional OpenAI-compatible vision provider via `LENSLAB_VISION_API_URL`, `LENSLAB_VISION_API_KEY`, `LENSLAB_VISION_MODEL`). Estimates are labelled `estimate_not_measurement`. Context uses temporal foreground segmentation (not per-frame blob counts) to distinguish one compact moving object / periodic oscillator from a particle field; returns `candidates`, `requires_confirmation` and `suggested_operation` (e.g. `oscillation` for pendulum-like motion).
 - `POST /v1/evidence/project` — project a v3 envelope, domain analysis or Video Lab result into `lenslab.common_evidence.v1`.
+
+### Knowledge substrate: derivation DAGs and scientific claims
+
+Completed Video Lab and domain analyses are persisted automatically in `<LENSLAB_DATA_DIR>/knowledge.sqlite3` as canonical records containing `common_evidence`, a versioned derivation DAG and compiled scientific claims. Every DAG node records inputs, operation, algorithm version, parameters/config, outputs, software version, uncertainty transform and validation. Claims carry statement, evidence IDs, measurement/model IDs, derivation node IDs, assumptions, alternatives, falsifiers, validation checks, uncertainty semantics and status (`supported_under_assumptions`, `provisional`, `indeterminate`); support under assumptions is explicitly not proof of mechanism.
+
+```text
+POST   /v1/knowledge/records                       save a supported result (auto on analysis)
+GET    /v1/knowledge/records?domain=&source_kind=  list persisted records
+GET    /v1/knowledge/records/{analysis_id}         full evidence + derivation + claims
+DELETE /v1/knowledge/records/{analysis_id}         delete record
+GET    /v1/knowledge/records/{analysis_id}/derivation
+GET    /v1/knowledge/records/{analysis_id}/derivation/nodes/{node_id}
+POST   /v1/knowledge/records/{analysis_id}/invalidate   {"node_id": "..."} downstream impact
+GET    /v1/claims?analysis_id=&domain=&status=&challenged=
+GET    /v1/claims/{claim_id}
+POST   /v1/claims/{claim_id}/challenges            {"reason": "...", "actor": "..."}
+```
+
+Evidence validation is strict: measurements/models/events/claims must cite resolvable observations; a missing reference is rejected rather than replaced with a default or first observation. Unknown parameter-origin labels are rejected rather than silently mapped to `unidentifiable`. Invalidation marks downstream claims `recomputation_required` instead of pretending they are still current.

@@ -39,6 +39,7 @@ const NAV_GROUPS: Array<{
       { href: "/domains", label: "Domains", icon: FlaskConical },
       { href: "/media", label: "Media", icon: Video },
       { href: "/worlds", label: "Worlds", icon: Boxes },
+      { href: "/knowledge", label: "Knowledge", icon: Layers },
     ],
   },
   {

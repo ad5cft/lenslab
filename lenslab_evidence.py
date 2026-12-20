@@ -62,15 +62,20 @@ def _finite_json(value: Any) -> bool:
 
 
 def _normalize_parameter_origins(origins: Any) -> dict[str, str]:
-    if not isinstance(origins, dict):
+    if origins is None:
         return {}
+    if not isinstance(origins, dict):
+        raise ValueError("parameter_origins must be an object")
     cleaned: dict[str, str] = {}
     for key, value in origins.items():
-        if isinstance(value, str) and value in PARAMETER_ORIGINS:
-            cleaned[str(key)] = value
-        elif isinstance(value, str):
-            # Preserve unknown labels but make them explicit rather than dropping provenance.
-            cleaned[str(key)] = "unidentifiable"
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("parameter_origins keys must be non-empty strings")
+        if not isinstance(value, str) or value not in PARAMETER_ORIGINS:
+            raise ValueError(
+                f"unsupported parameter origin {value!r} for {key!r}; "
+                f"expected one of {', '.join(PARAMETER_ORIGINS)}"
+            )
+        cleaned[key] = value
     return cleaned
 
 
@@ -123,10 +128,15 @@ def _scalar_or_list(value: Any) -> Any:
     return value
 
 
-def _measurement_projection(measurement: dict[str, Any], *, default_evidence: list[str]) -> dict[str, Any]:
-    evidence = measurement.get("evidence_ids") or measurement.get("evidence_refs") or default_evidence
-    if not isinstance(evidence, list):
-        evidence = list(default_evidence)
+def _measurement_projection(measurement: dict[str, Any]) -> dict[str, Any]:
+    raw_evidence = measurement.get("evidence_ids")
+    if raw_evidence is None:
+        raw_evidence = measurement.get("evidence_refs")
+    if raw_evidence is None:
+        raw_evidence = []
+    if not isinstance(raw_evidence, list):
+        raise ValueError(f"measurement {measurement.get('id')!r} evidence references must be a list")
+    evidence_ids = [str(item) for item in raw_evidence if str(item).strip()]
     origins = _normalize_parameter_origins(
         measurement.get("parameter_origins") or measurement.get("parameter_provenance") or {}
     )
@@ -162,7 +172,8 @@ def _measurement_projection(measurement: dict[str, Any], *, default_evidence: li
         "method": measurement.get("method"),
         "uncertainty": uncertainty,
         "uncertainty_semantics": _uncertainty_block(measurement),
-        "evidence_ids": [str(item) for item in evidence],
+        "evidence_ids": evidence_ids,
+        "evidence_status": "supported" if evidence_ids else "missing",
         "parameter_origins": origins,
         "assumptions": assumptions,
         "limitations": limitations,
@@ -188,9 +199,8 @@ def _domain_analysis_projection(result: dict[str, Any]) -> dict[str, Any]:
             "coordinate_frame": f"domain_axes({item.get('x_label')},{item.get('y_label')})",
             "modality": "scalar_series",
         })
-    default_evidence = observation_ids[:1]
     measurements = [
-        _measurement_projection(item, default_evidence=default_evidence)
+        _measurement_projection(item)
         for item in result.get("measurements", [])
         if isinstance(item, dict)
     ]
@@ -205,7 +215,7 @@ def _domain_analysis_projection(result: dict[str, Any]) -> dict[str, Any]:
                 key: value for key, value in model.items()
                 if key not in ("model", "id", "equation", "observation_count", "evidence_ids")
             },
-            "evidence_ids": [str(item) for item in (model.get("evidence_ids") or observation_ids)],
+            "evidence_ids": [str(item) for item in (model.get("evidence_ids") or [])],
             "assumptions": list(model.get("assumptions") or []),
         })
     events = []
@@ -221,7 +231,7 @@ def _domain_analysis_projection(result: dict[str, Any]) -> dict[str, Any]:
                 str(item) for item in (
                     event.get("evidence_observation_ids")
                     or event.get("evidence_ids")
-                    or observation_ids[:1]
+                    or []
                 )
             ],
             "details": {key: value for key, value in event.items() if key not in ("id", "type", "event")},
@@ -239,8 +249,8 @@ def _domain_analysis_projection(result: dict[str, Any]) -> dict[str, Any]:
         "domain": result.get("domain"),
         "operation": result.get("operation"),
         "analysis_id": result.get("analysis_id"),
-        "modality": "scalar_series",
-        "source": None,
+        "modality": result.get("modality") or "scalar_series",
+        "source": result.get("source"),
         "observations": observations,
         "observations_ref": {
             "result_field": "observations",
@@ -251,13 +261,10 @@ def _domain_analysis_projection(result: dict[str, Any]) -> dict[str, Any]:
         "measurements": measurements,
         "models": models,
         "events": events,
-        "calibrations": [],
+        "calibrations": list(result.get("calibrations") or []),
         "parameter_origins": {
             "input_series": "observed",
-            **{
-                f"measurement:{item['id']}": item["parameter_origins"]
-                for item in measurements if item["parameter_origins"]
-            },
+            "model_parameters": "estimated_from_observations",
         },
         "assumptions": assumptions,
         "limitations": list(result.get("limitations") or []),
@@ -274,14 +281,20 @@ def _domain_analysis_projection(result: dict[str, Any]) -> dict[str, Any]:
 def _video_lab_projection(result: dict[str, Any]) -> dict[str, Any]:
     path_points = result.get("path") or []
     boxes = result.get("boxes") or []
-    observation_count = max(len(path_points), len(boxes))
-    observation_ids = [f"obs-{index}" for index in range(observation_count)]
+    tracks = result.get("tracks") or []
+    observation_ids = [f"obs-{index}" for index in range(max(len(path_points), len(boxes)))]
+    if not observation_ids and isinstance(tracks, list):
+        observation_ids = [
+            f"track-{track_index}-point-{point_index}"
+            for track_index, track in enumerate(tracks)
+            if isinstance(track, dict)
+            for point_index in range(len(track.get("points") or []))
+        ]
     source = result.get("source") or {}
     tracking = result.get("tracking") or {}
     selection = result.get("selection") or {}
-    default_evidence = observation_ids[:1]
     measurements = [
-        _measurement_projection(item, default_evidence=default_evidence)
+        _measurement_projection(item)
         for item in result.get("measurements", [])
         if isinstance(item, dict)
     ]
@@ -289,12 +302,13 @@ def _video_lab_projection(result: dict[str, Any]) -> dict[str, Any]:
     domain_results = result.get("domain_results") or {}
     if isinstance(domain_results.get("physics_oscillation"), dict):
         oscillation = domain_results["physics_oscillation"]
+        oscillation_model = (oscillation.get("models") or [{}])[0]
         models.append({
             "id": "physics_oscillation",
             "equation": "x(t) = offset + A*cos(2*pi*f*t - phase)",
-            "parameters": (oscillation.get("models") or [{}])[0],
-            "evidence_ids": observation_ids,
-            "assumptions": list((oscillation.get("models") or [{}])[0].get("assumptions") or []),
+            "parameters": oscillation_model,
+            "evidence_ids": [str(item) for item in (oscillation_model.get("evidence_ids") or [])],
+            "assumptions": list(oscillation_model.get("assumptions") or []),
         })
     events = []
     for index, event in enumerate(result.get("events", [])):
@@ -305,14 +319,11 @@ def _video_lab_projection(result: dict[str, Any]) -> dict[str, Any]:
             "type": event.get("type"),
             "time": event.get("time_s"),
             "status": event.get("status") or "provisional",
-            "evidence_ids": list(event.get("evidence_ids") or observation_ids[:1]),
-            "details": {key: value for key, value in event.items() if key not in ("id", "type", "time_s", "status")},
+            "evidence_ids": [str(item) for item in (event.get("evidence_ids") or [])],
+            "details": {key: value for key, value in event.items() if key not in ("id", "type", "time_s", "status", "evidence_ids")},
         })
     provenance = dict(result.get("provenance") or {})
     parameter_origins = dict(provenance.get("parameter_origins") or {})
-    for measurement in measurements:
-        if measurement["parameter_origins"]:
-            parameter_origins[f"measurement:{measurement['id']}"] = measurement["parameter_origins"]
     assumptions = list(result.get("assumptions") or [])
     for measurement in measurements:
         for assumption in measurement["assumptions"]:
@@ -323,8 +334,8 @@ def _video_lab_projection(result: dict[str, Any]) -> dict[str, Any]:
             "measurements are derived from image-space tracking of the selected region",
             "no physical scale is assumed unless calibration is supplied",
         ]
-    calibrations = []
-    if provenance.get("calibration") is not None:
+    calibrations = list(result.get("calibrations") or [])
+    if provenance.get("calibration") is not None and not calibrations:
         calibrations.append({
             "id": "planar-scale-calibration",
             "type": "planar_scale_calibration",
@@ -353,9 +364,10 @@ def _video_lab_projection(result: dict[str, Any]) -> dict[str, Any]:
         },
         "observations": [],
         "observations_ref": {
-            "result_field": "path/boxes",
-            "count": observation_count,
-            "id_scheme": "obs-{index} aligns with path[index] and boxes[index]",
+            "result_field": "path/boxes/tracks",
+            "count": len(observation_ids),
+            "observation_ids": observation_ids,
+            "id_scheme": "obs-{index} aligns with path[index]/boxes[index]; track-{i}-point-{j} for particle tracks",
             "coordinate_frame": "image_pixels(origin_top_left)",
             "tracking": {
                 "provider": tracking.get("provider"),
@@ -417,9 +429,8 @@ def _v3_envelope_projection(result: dict[str, Any]) -> dict[str, Any]:
             "perception_score": item.get("perception_score"),
             "raw": {key: value for key, value in item.items() if key not in ("id",)},
         })
-    default_evidence = observation_ids[:1]
     measurements = [
-        _measurement_projection(item, default_evidence=default_evidence)
+        _measurement_projection(item)
         for item in world.get("measurements", [])
         if isinstance(item, dict)
     ]
@@ -433,7 +444,7 @@ def _v3_envelope_projection(result: dict[str, Any]) -> dict[str, Any]:
             "parameters": model.get("parameters") or {
                 key: value for key, value in model.items() if key not in ("id", "name", "model", "equation")
             },
-            "evidence_ids": list(model.get("evidence_ids") or observation_ids),
+            "evidence_ids": [str(item) for item in (model.get("evidence_ids") or [])],
             "assumptions": list(model.get("assumptions") or []),
         })
     events = []
@@ -445,7 +456,7 @@ def _v3_envelope_projection(result: dict[str, Any]) -> dict[str, Any]:
             "type": event.get("event_type") or event.get("type"),
             "time": event.get("time_s", event.get("timestamp_s")),
             "status": event.get("event_status") or event.get("status") or "provisional",
-            "evidence_ids": [str(item) for item in (event.get("evidence_ids") or default_evidence)],
+            "evidence_ids": [str(item) for item in (event.get("evidence_observation_ids") or event.get("evidence_ids") or [])],
             "details": {key: value for key, value in event.items() if key not in ("id", "event_type", "type")},
         })
     calibrations = []
@@ -530,11 +541,11 @@ def _analysis_report_projection(result: dict[str, Any]) -> dict[str, Any]:
     for item in result.get("measurements", []) or []:
         if not isinstance(item, dict):
             continue
-        measurements.append(_measurement_projection(item, default_evidence=[]))
+        measurements.append(_measurement_projection(item))
     for item in result.get("model_scores", result.get("models", [])) or []:
         if not isinstance(item, dict) or "value" not in item:
             continue
-        measurements.append(_measurement_projection(item, default_evidence=[]))
+        measurements.append(_measurement_projection(item))
     return {
         "contract": COMMON_EVIDENCE_CONTRACT,
         "source_kind": str(kind),
@@ -572,34 +583,150 @@ def attach_common_evidence(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_common_evidence(record: Any) -> bool:
+    """Validate evidence integrity, resolution, and semantic consistency.
+
+    This is intentionally stricter than a shape check: references must resolve
+    to observations in the same record, unsupported evidence is rejected, and
+    status/value/uncertainty/parameter-origin semantics must be coherent.
+    """
     if not isinstance(record, dict):
         raise ValueError("common evidence record must be an object")
     if record.get("contract") != COMMON_EVIDENCE_CONTRACT:
         raise ValueError("unsupported common evidence contract")
-    if not isinstance(record.get("analysis_id"), str) or not record["analysis_id"].strip():
-        raise ValueError("common evidence requires a non-empty analysis_id")
+    for field in ("analysis_id", "source_kind", "domain", "operation", "modality"):
+        if not isinstance(record.get(field), str) or not record[field].strip():
+            raise ValueError(f"common evidence requires non-empty {field}")
     for field in ("observations", "measurements", "models", "events", "calibrations",
                   "assumptions", "limitations", "warnings"):
         if not isinstance(record.get(field), list):
             raise ValueError(f"common evidence field {field!r} must be a list")
-    if not isinstance(record.get("parameter_origins"), dict):
-        raise ValueError("common evidence parameter_origins must be an object")
+    for field in ("parameter_origins", "uncertainty_semantics", "identifiability", "provenance"):
+        if not isinstance(record.get(field), dict):
+            raise ValueError(f"common evidence field {field!r} must be an object")
+    _normalize_parameter_origins(record["parameter_origins"])
+    # Resolve observation identifiers from the observations list and, for
+    # compressed video projections, from observations_ref.
+    observation_ids: set[str] = set()
+    for observation in record["observations"]:
+        if not isinstance(observation, dict):
+            raise ValueError("common observation must be an object")
+        obs_id = observation.get("id")
+        if not isinstance(obs_id, str) or not obs_id.strip():
+            raise ValueError("common observation requires a non-empty id")
+        if obs_id in observation_ids:
+            raise ValueError(f"duplicate observation id {obs_id!r}")
+        observation_ids.add(obs_id)
+        frame = observation.get("coordinate_frame")
+        if not isinstance(frame, str) or not frame.strip():
+            raise ValueError(f"observation {obs_id!r} requires a coordinate_frame")
+    observations_ref = record.get("observations_ref")
+    if not isinstance(observations_ref, dict):
+        raise ValueError("common evidence requires observations_ref")
+    ref_ids = observations_ref.get("observation_ids")
+    if ref_ids is not None:
+        if not isinstance(ref_ids, list):
+            raise ValueError("observations_ref.observation_ids must be a list")
+        for ref_id in ref_ids:
+            if not isinstance(ref_id, str) or not ref_id.strip():
+                raise ValueError("observations_ref observation ids must be non-empty strings")
+            if ref_id in observation_ids and record["observations"]:
+                raise ValueError(f"duplicate observation id {ref_id!r}")
+            observation_ids.add(ref_id)
+    if observations_ref.get("count") is not None and not isinstance(observations_ref.get("count"), int):
+        raise ValueError("observations_ref.count must be an integer")
+    allowed_status = {"observed", "estimated", "calibrated_estimate", "validated", "indeterminate"}
+    measurement_ids: set[str] = set()
     for measurement in record["measurements"]:
         if not isinstance(measurement, dict):
             raise ValueError("common evidence measurement must be an object")
-        for field in ("id", "quantity", "status", "method"):
+        for field in ("id", "quantity", "status", "method", "unit", "coordinate_frame"):
             if not isinstance(measurement.get(field), str) or not measurement[field].strip():
                 raise ValueError(f"common measurement missing {field}")
-        if not isinstance(measurement.get("evidence_ids"), list):
-            raise ValueError("common measurement evidence_ids must be a list")
-        if not isinstance(measurement.get("uncertainty_semantics"), dict):
-            raise ValueError("common measurement requires uncertainty_semantics")
-        origins = measurement.get("parameter_origins")
-        if not isinstance(origins, dict):
-            raise ValueError("common measurement parameter_origins must be an object")
-        for key, value in origins.items():
-            if value not in PARAMETER_ORIGINS:
-                raise ValueError(f"unsupported parameter origin {value!r} for {key!r}")
+        if measurement["id"] in measurement_ids:
+            raise ValueError(f"duplicate measurement id {measurement['id']!r}")
+        measurement_ids.add(measurement["id"])
+        if measurement["status"] not in allowed_status:
+            raise ValueError(f"measurement {measurement['id']!r} has invalid status {measurement['status']!r}")
+        value = measurement.get("value")
+        if measurement["status"] == "indeterminate" and value is not None:
+            raise ValueError(f"indeterminate measurement {measurement['id']!r} must have value null")
+        if measurement["status"] != "indeterminate" and value is None:
+            raise ValueError(f"measurement {measurement['id']!r} with value null must be indeterminate")
+        evidence_ids = measurement.get("evidence_ids")
+        if not isinstance(evidence_ids, list) or not evidence_ids:
+            raise ValueError(
+                f"measurement {measurement['id']!r} has no evidence references; missing support is not a valid link"
+            )
+        unresolved = [item for item in evidence_ids if item not in observation_ids]
+        if unresolved:
+            raise ValueError(f"measurement {measurement['id']!r} cites unresolved evidence {unresolved[:5]}")
+        semantics = measurement.get("uncertainty_semantics")
+        if not isinstance(semantics, dict) or not isinstance(semantics.get("interpretation"), str):
+            raise ValueError(f"measurement {measurement['id']!r} requires uncertainty_semantics")
+        if semantics.get("status") == "quantified" and measurement.get("status") == "indeterminate":
+            raise ValueError(f"indeterminate measurement {measurement['id']!r} cannot have quantified uncertainty")
+        origins = _normalize_parameter_origins(measurement.get("parameter_origins"))
+        measurement["parameter_origins"] = origins
+        if not isinstance(measurement.get("limitations"), list):
+            raise ValueError(f"measurement {measurement['id']!r} limitations must be a list")
+        if not isinstance(measurement.get("assumptions"), list):
+            raise ValueError(f"measurement {measurement['id']!r} assumptions must be a list")
+        if measurement["status"] == "estimated" and "model_parameters" in origins:
+            pass
+    model_ids: set[str] = set()
+    for model in record["models"]:
+        if not isinstance(model, dict):
+            raise ValueError("common model must be an object")
+        model_id = model.get("id")
+        if not isinstance(model_id, str) or not model_id.strip() or model_id in model_ids:
+            raise ValueError("common models require unique non-empty ids")
+        model_ids.add(model_id)
+        evidence_ids = model.get("evidence_ids")
+        if not isinstance(evidence_ids, list) or not evidence_ids:
+            raise ValueError(f"model {model_id!r} requires explicit evidence references")
+        unresolved = [item for item in evidence_ids if item not in observation_ids]
+        if unresolved:
+            raise ValueError(f"model {model_id!r} cites unresolved evidence {unresolved[:5]}")
+    event_ids: set[str] = set()
+    allowed_event_status = {"confirmed", "provisional", "indeterminate"}
+    for event in record["events"]:
+        if not isinstance(event, dict):
+            raise ValueError("common event must be an object")
+        event_id = event.get("id")
+        if not isinstance(event_id, str) or not event_id.strip() or event_id in event_ids:
+            raise ValueError("common events require unique non-empty ids")
+        event_ids.add(event_id)
+        if event.get("status") not in allowed_event_status:
+            raise ValueError(f"event {event_id!r} has invalid status {event.get('status')!r}")
+        time_value = event.get("time")
+        if time_value is not None and (
+            isinstance(time_value, bool)
+            or not isinstance(time_value, (int, float))
+            or not math.isfinite(float(time_value))
+        ):
+            raise ValueError(f"event {event_id!r} time must be finite numeric or null")
+        evidence_ids = event.get("evidence_ids")
+        if not isinstance(evidence_ids, list) or not evidence_ids:
+            raise ValueError(f"event {event_id!r} requires explicit evidence references")
+        unresolved = [item for item in evidence_ids if item not in observation_ids]
+        if unresolved:
+            raise ValueError(f"event {event_id!r} cites unresolved evidence {unresolved[:5]}")
+    calibration_ids: set[str] = set()
+    for calibration in record["calibrations"]:
+        if not isinstance(calibration, dict):
+            raise ValueError("common calibration must be an object")
+        calibration_id = calibration.get("id")
+        if not isinstance(calibration_id, str) or not calibration_id.strip() or calibration_id in calibration_ids:
+            raise ValueError("common calibrations require unique non-empty ids")
+        calibration_ids.add(calibration_id)
+        if not isinstance(calibration.get("parameters"), dict):
+            raise ValueError(f"calibration {calibration_id!r} parameters must be an object")
+    identifiability = record["identifiability"]
+    if not isinstance(identifiability.get("indeterminate_measurements"), list):
+        raise ValueError("identifiability.indeterminate_measurements must be a list")
+    expected_indeterminate = sorted(item["id"] for item in record["measurements"] if item["value"] is None)
+    if sorted(identifiability["indeterminate_measurements"]) != expected_indeterminate:
+        raise ValueError("identifiability.indeterminate_measurements does not match measurement values")
     return True
 
 

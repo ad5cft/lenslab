@@ -208,6 +208,122 @@ def _estimate_object_from_selection(frame: np.ndarray, bbox: tuple[int, int, int
     return out
 
 
+def _temporal_motion_analysis(samples: list[tuple[float, np.ndarray]]) -> dict[str, Any]:
+    """Detect macroscopic moving objects and oscillatory trajectories.
+
+    Per-frame blob counts confuse a pendulum or bouncing ball on a textured
+    background with a particle/microscopy field.  Temporal foreground
+    segmentation (against the sampled median background) isolates what is
+    actually moving and measures whether the motion is a compact object,
+    many small particles, or a periodic back-and-forth trajectory.
+    """
+    frames: list[np.ndarray] = []
+    for _, frame in samples:
+        small = _resize(frame, 160)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        frames.append(gray)
+    if len(frames) < 3:
+        return {"available": False, "reason": "fewer than three temporal samples"}
+    height, width = frames[0].shape[:2]
+    for index, gray in enumerate(frames):
+        if gray.shape != (height, width):
+            frames[index] = cv2.resize(gray, (width, height))
+    stack = np.stack(frames, axis=0)
+    background = np.median(stack, axis=0)
+    total = float(height * width)
+    dominant_areas: list[float] = []
+    dominant_aspects: list[float] = []
+    dominant_fills: list[float] = []
+    centroids: list[tuple[float, float] | None] = []
+    component_counts: list[int] = []
+    for gray in frames:
+        diff = np.abs(gray - background)
+        threshold = max(18.0, float(np.percentile(diff, 90)) * 0.55)
+        mask = (diff > threshold).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        count, _, stats, centroid = cv2.connectedComponentsWithStats(mask)
+        best = None
+        small_moving = 0
+        for label in range(1, count):
+            area = float(stats[label, cv2.CC_STAT_AREA])
+            if area < max(4.0, total * 0.00015):
+                continue
+            small_moving += 1
+            fraction = area / total
+            if 0.00035 <= fraction <= 0.35:
+                if best is None or area > best["area"]:
+                    bx = int(stats[label, cv2.CC_STAT_LEFT])
+                    by = int(stats[label, cv2.CC_STAT_TOP])
+                    bw = int(stats[label, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+                    best = {
+                        "area": area,
+                        "fraction": fraction,
+                        "aspect": bw / max(1.0, float(bh)),
+                        "fill": area / max(1.0, float(bw * bh)),
+                        "bbox_norm": [bx / width, by / height, bw / width, bh / height],
+                        "centroid": (float(centroid[label][0]) / width, float(centroid[label][1]) / height),
+                    }
+        component_counts.append(small_moving)
+        if best is None:
+            centroids.append(None)
+            continue
+        dominant_areas.append(best["fraction"])
+        dominant_aspects.append(best["aspect"])
+        dominant_fills.append(best["fill"])
+        centroids.append(best["centroid"])
+    dominant_frames = len(dominant_areas)
+    median_area = float(np.median(dominant_areas)) if dominant_areas else 0.0
+    median_aspect = float(np.median(dominant_aspects)) if dominant_aspects else 1.0
+    median_fill = float(np.median(dominant_fills)) if dominant_fills else 0.0
+    compact_object = (
+        dominant_frames >= max(2, int(0.35 * len(frames)))
+        and 0.0005 <= median_area <= 0.32
+        and median_fill >= 0.22
+        and 0.18 <= median_aspect <= 5.5
+    )
+    xs = [point[0] for point in centroids if point is not None]
+    ys = [point[1] for point in centroids if point is not None]
+    def _axis_oscillation(values: list[float]) -> tuple[int, float]:
+        if len(values) < 4:
+            return 0, 0.0
+        smooth = np.convolve(np.asarray(values, dtype=np.float64), np.ones(3) / 3.0, mode="valid")
+        diffs = np.diff(smooth)
+        nonzero = diffs[np.abs(diffs) >= 0.004]
+        if nonzero.size < 2:
+            return 0, 0.0
+        signs = np.sign(nonzero)
+        reversals = int(np.sum(signs[1:] != signs[:-1]))
+        return reversals, float(float(np.max(smooth) - np.min(smooth)))
+    x_reversals, x_range = _axis_oscillation(xs)
+    y_reversals, y_range = _axis_oscillation(ys)
+    periodic = compact_object and max(x_reversals, y_reversals) >= 2 and max(x_range, y_range) >= 0.035
+    median_components = float(np.median(component_counts)) if component_counts else 0.0
+    particle_field = (
+        not compact_object
+        and median_components >= 8
+        and median_area < 0.0002
+    )
+    return {
+        "available": True,
+        "sample_count": len(frames),
+        "dominant_frames": dominant_frames,
+        "dominant_fraction": round(dominant_frames / len(frames), 3),
+        "median_object_area_fraction": round(median_area, 5),
+        "median_aspect": round(median_aspect, 3),
+        "median_fill": round(median_fill, 3),
+        "median_moving_component_count": round(median_components, 2),
+        "compact_moving_object": bool(compact_object),
+        "periodic_motion": bool(periodic),
+        "periodic_x_reversals": x_reversals,
+        "periodic_y_reversals": y_reversals,
+        "periodic_x_range": round(x_range, 3),
+        "periodic_y_range": round(y_range, 3),
+        "particle_field": bool(particle_field),
+    }
+
+
 def _local_context(
     path: Path,
     samples: list[tuple[float, np.ndarray]],
@@ -216,6 +332,7 @@ def _local_context(
     bbox: tuple[int, int, int, int] | None,
     start_time_s: float,
     source_meta: dict[str, Any],
+    motion_samples: list[tuple[float, np.ndarray]] | None = None,
 ) -> dict[str, Any]:
     duration = float(source_meta.get("duration_s") or 0.0)
     green_max = max((item["green_fraction"] for item in features), default=0.0)
@@ -243,6 +360,11 @@ def _local_context(
     largest_blobs = [item["largest_saturated_blob"] for item in features if item.get("largest_saturated_blob")]
     blob_area_max = max((blob["area_fraction"] for blob in largest_blobs), default=0.0)
 
+    temporal = _temporal_motion_analysis(motion_samples or samples)
+    compact_moving_object = bool(temporal.get("compact_moving_object"))
+    periodic_motion = bool(temporal.get("periodic_motion"))
+    particle_field = bool(temporal.get("particle_field"))
+
     # Heuristic classification.  Each branch records its evidence so the UI
     # and report can explain why a suggestion was made.
     rationales: list[str] = []
@@ -250,6 +372,8 @@ def _local_context(
     domain = "mechanics"
     content_type = "generic_video"
     confidence = 0.35
+    suggested_operation: str | None = None
+    candidates: list[dict[str, Any]] = []
 
     dark_bright_blobs = dark_mean > 0.45 and bright_mean < 0.25 and blob_median >= 1 and blob_median <= 12
     many_blobs = blob_max >= 10 and blob_median >= 6 and dark_mean < 0.75
@@ -261,35 +385,67 @@ def _local_context(
         domain = "biology"
         content_type = "plant_growth_timelapse" if max_frame_diff > 3.0 else "plant_observation"
         confidence = 0.68 if (green_max >= 0.04 and brown_max >= 0.05) else 0.52
+        candidates.append({"mode": "growth", "domain": "biology", "content_type": content_type, "confidence": confidence, "basis": "green/brown tissue and substrate colour fractions"})
         rationales.append(f"green-dominant regions detected (max green fraction {green_max:.3f})")
         if brown_max >= 0.03:
             rationales.append(f"soil/earth-toned substrate detected (max brown fraction {brown_max:.3f})")
+    elif compact_moving_object:
+        selected_mode = "motion"
+        domain = "mechanics"
+        if periodic_motion:
+            content_type = "pendulum_or_oscillator_motion"
+            suggested_operation = "oscillation"
+            confidence = 0.82
+            rationales.append(
+                "a single compact foreground object dominates the temporal difference signal and its centroid reverses direction periodically"
+            )
+            candidates.append({"mode": "motion", "domain": "mechanics", "content_type": content_type, "confidence": confidence, "basis": "compact moving object with periodic trajectory reversals"})
+        else:
+            content_type = "motion_recording"
+            confidence = 0.7
+            rationales.append(
+                "a single compact foreground object dominates the temporal difference signal (only one macroscopic mover, not a particle field)"
+            )
+            candidates.append({"mode": "motion", "domain": "mechanics", "content_type": content_type, "confidence": confidence, "basis": "single compact moving object across sampled frames"})
+        if many_blobs:
+            candidates.append({"mode": "particles", "domain": "physics", "content_type": "particle_or_microscopy_field", "confidence": 0.2, "basis": "static texture has many small blobs, but they do not move as independent particles"})
     elif center_color_shift >= 12.0 and not motion_like:
         selected_mode = "color"
         domain = "chemistry"
         content_type = "colour_change_observation"
         confidence = 0.5
+        candidates.append({"mode": "color", "domain": "chemistry", "content_type": content_type, "confidence": confidence, "basis": "central Lab colour shift without dominant object motion"})
         rationales.append(f"central region colour shifts by Lab ΔE≈{center_color_shift:.1f} across samples")
+    elif particle_field:
+        selected_mode = "particles"
+        domain = "physics"
+        content_type = "particle_or_microscopy_field"
+        confidence = 0.58
+        candidates.append({"mode": "particles", "domain": "physics", "content_type": content_type, "confidence": confidence, "basis": "many independent small moving components and no single dominant macroscopic mover"})
+        rationales.append(f"many independent small moving components (median {temporal.get('median_moving_component_count', 0):.0f}) with no dominant compact object")
     elif dark_bright_blobs:
         selected_mode = "photometry"
         domain = "astronomy"
         content_type = "point_source_or_emission"
-        confidence = 0.45
+        confidence = 0.48
+        candidates.append({"mode": "photometry", "domain": "astronomy", "content_type": content_type, "confidence": confidence, "basis": "dark background with compact bright sources and no dominant moving object"})
         rationales.append("dark background with a small number of bright compact features")
-    elif many_blobs:
-        selected_mode = "particles"
-        domain = "physics"
-        content_type = "particle_or_microscopy_field"
-        confidence = 0.45
-        rationales.append(f"many small high-contrast blobs detected (median {blob_median:.0f} per sample)")
     elif motion_like or largest_blobs:
         selected_mode = "motion"
         domain = "mechanics"
         content_type = "motion_recording"
         confidence = 0.58 if motion_like else 0.42
+        candidates.append({"mode": "motion", "domain": "mechanics", "content_type": content_type, "confidence": confidence, "basis": "compact coloured/bright object with frame-to-frame displacement"})
         rationales.append("compact coloured/bright object with frame-to-frame displacement")
-    if max_frame_diff > 12.0:
-        rationales.append(f"large sampled frame differences (max mean abs diff {max_frame_diff:.1f}); footage may contain multiple clips or time-lapse phases")
+    elif many_blobs and not compact_moving_object:
+        selected_mode = "particles"
+        domain = "physics"
+        content_type = "particle_or_microscopy_field"
+        confidence = 0.3
+        candidates.append({"mode": "particles", "domain": "physics", "content_type": content_type, "confidence": confidence, "basis": "many small static/high-contrast blobs; temporal motion evidence is weak"})
+        rationales.append(f"many small high-contrast blobs detected (median {blob_median:.0f} per sample); temporal mover not detected")
+    if max_frame_diff > 12.0 and not compact_moving_object:
+        rationales.append(f"large sampled frame differences (max mean abs diff {max_frame_diff:.1f}); footage may contain multiple clips, camera motion or time-lapse phases")
         if selected_mode == "motion":
             content_type = "multi_scene_motion_footage"
 
@@ -468,14 +624,23 @@ def _local_context(
             limitations=["substrate material (soil, agar, hydroponic) is not identified"],
         ))
 
+    if not candidates:
+        candidates.append({"mode": selected_mode, "domain": domain, "content_type": content_type, "confidence": confidence, "basis": "; ".join(rationales) or "fallback heuristic"})
+    candidates.sort(key=lambda item: float(item.get("confidence", 0.0)), reverse=True)
+    requires_confirmation = bool(
+        confidence < 0.62 or (len(candidates) > 1 and confidence - float(candidates[1].get("confidence", 0.0)) < 0.12)
+    )
     return {
         "schema_version": CONTEXT_SCHEMA_VERSION,
         "provider": "local_heuristics",
         "content_type": content_type,
         "recommended_domain": domain,
         "suggested_mode": selected_mode,
+        "suggested_operation": suggested_operation,
         "confidence": round(confidence, 3),
         "confidence_label": _confidence_label(confidence),
+        "requires_confirmation": requires_confirmation,
+        "candidates": candidates[:5],
         "summary": "; ".join(rationales) if rationales else "insufficient visual evidence for a specific content type",
         "rationale": rationales,
         "suggested_start_time_s": round(suggested_start_time_s, 3),
@@ -493,12 +658,14 @@ def _local_context(
             "max_frame_mean_abs_diff": round(max_frame_diff, 2),
             "max_changed_pixel_fraction": round(moving_fraction, 4),
             "center_lab_shift": round(center_color_shift, 2),
+            "temporal_motion": temporal,
         },
         "estimates": estimates,
         "source": source_meta,
         "limitations": [
             "context classification and attribute estimates are heuristic suggestions, not validated measurements",
             "estimates are not used automatically as physics parameters or ground truth",
+            "if confidence is not high or candidates are close, confirm the suggested analysis mode before running",
         ],
     }
 
@@ -550,7 +717,7 @@ def _call_vision_api(
             "text": (
                 "You are assisting a scientific observation tool. Analyse the supplied video frames. "
                 "Return ONLY a JSON object with keys: content_type (short string), domain (one of mechanics, biology, chemistry, physics, astronomy, materials, earth, neuroscience, other), "
-                "suggested_mode (one of motion, growth, color, particles, photometry), summary (one sentence), "
+                "suggested_mode (one of motion, growth, color, particles, photometry), suggested_operation (optional, e.g. oscillation), confidence 0..1, summary (one sentence), "
                 "estimates (array of objects with category in object_type, plant_type, material, surface, mass_kg, data_type; label; value optional; unit optional; range optional [low, high]; confidence 0..1; basis; assumptions; limitations). "
                 "Be explicit when a property (especially mass) cannot be determined from video alone. "
                 "Do not fabricate precise physical values; estimates are low-confidence hypotheses only. "
@@ -612,6 +779,11 @@ def _merge_vision_response(local: dict[str, Any], parsed: dict[str, Any], provid
     suggested_mode = parsed.get("suggested_mode")
     if isinstance(suggested_mode, str) and suggested_mode.strip().lower() in _MODE_IDS:
         merged["suggested_mode"] = suggested_mode.strip().lower()
+    suggested_operation = parsed.get("suggested_operation")
+    if isinstance(suggested_operation, str) and suggested_operation.strip():
+        merged["suggested_operation"] = suggested_operation.strip()[:60]
+    elif merged.get("suggested_mode") != local.get("suggested_mode"):
+        merged["suggested_operation"] = None
     summary = parsed.get("summary")
     if isinstance(summary, str) and summary.strip():
         merged["summary"] = summary.strip()[:500]
@@ -678,7 +850,32 @@ def _merge_vision_response(local: dict[str, Any], parsed: dict[str, Any], provid
             existing_keys.add(key)
     merged["estimates"] = combined
     merged["provider"] = provider
-    merged["confidence"] = max(float(local.get("confidence", 0.0)), 0.6) if api_estimates else local.get("confidence", 0.0)
+    merged["classification_source"] = provider
+    parsed_confidence = parsed.get("confidence")
+    try:
+        parsed_confidence = float(parsed_confidence) if parsed_confidence is not None else None
+    except (TypeError, ValueError):
+        parsed_confidence = None
+    if parsed_confidence is not None and not math.isfinite(parsed_confidence):
+        parsed_confidence = None
+    if parsed_confidence is not None and parsed_confidence > 1.0:
+        parsed_confidence = parsed_confidence / 100.0 if parsed_confidence <= 100.0 else None
+    if isinstance(suggested_mode, str) and suggested_mode.strip().lower() in _MODE_IDS:
+        merged["confidence"] = max(0.6, min(1.0, parsed_confidence if parsed_confidence is not None else 0.72))
+        merged["requires_confirmation"] = False
+        merged["candidates"] = [
+            {
+                "mode": merged["suggested_mode"],
+                "domain": merged.get("recommended_domain"),
+                "content_type": merged.get("content_type"),
+                "confidence": merged["confidence"],
+                "basis": "vision-language model interpretation",
+            },
+            *[item for item in (local.get("candidates") or []) if item.get("mode") != merged["suggested_mode"]],
+        ][:5]
+    else:
+        merged["confidence"] = local.get("confidence", 0.0)
+        merged["requires_confirmation"] = local.get("requires_confirmation", True)
     merged["confidence_label"] = _confidence_label(float(merged["confidence"]))
     merged["limitations"] = list(local.get("limitations", [])) + [
         f"supplemented by an optional vision-language provider ({provider}); estimates remain unverified model output",
@@ -719,6 +916,25 @@ def estimate_observation_context(
         frame = _read_frame(capture, time_s)
         if frame is not None:
             samples.append((time_s, frame))
+    motion_samples: list[tuple[float, np.ndarray]] = []
+    if duration_s > 0.0 and fps > 0.0:
+        anchor = min(max(start_time_s, 0.0), max(0.0, duration_s - 1.8))
+        if duration_s > 2.0 and start_time_s <= 0.0:
+            anchor = max(0.0, min(duration_s * 0.35, duration_s - 1.8))
+        stride = max(1, int(round(fps * 0.1)))
+        capture.set(cv2.CAP_PROP_POS_MSEC, anchor * 1000.0)
+        frame_index = 0
+        for index in range(18):
+            target = index * stride
+            while frame_index < target:
+                if not capture.grab():
+                    break
+                frame_index += 1
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                break
+            frame_index += 1
+            motion_samples.append((min(duration_s - 0.001, anchor + target / fps), frame))
     capture.release()
     if not samples:
         raise ValueError(f"video contains no decodable frames: {path}")
@@ -733,7 +949,15 @@ def estimate_observation_context(
         "start_time_s": start_time_s,
         "selected_bbox": list(bbox) if bbox is not None else None,
     }
-    local = _local_context(path, samples, features, bbox=bbox, start_time_s=start_time_s, source_meta=source_meta)
+    local = _local_context(
+        path,
+        samples,
+        features,
+        bbox=bbox,
+        start_time_s=start_time_s,
+        source_meta=source_meta,
+        motion_samples=motion_samples or samples,
+    )
     if use_external_vision is None:
         use_external_vision = _vision_api_configured()
     warnings: list[str] = []

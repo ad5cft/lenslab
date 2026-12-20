@@ -1009,8 +1009,44 @@ export function VideoLab() {
                 <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
                   <Badge variant="outline">{context.recommended_domain}</Badge>
                   <Badge variant="outline">suggests: {context.suggested_mode}</Badge>
+                  {context.suggested_operation ? (
+                    <Badge variant="outline">check: {context.suggested_operation}</Badge>
+                  ) : null}
                   <span className="font-mono text-muted-foreground/80">{context.provider.replace("openai_compatible:", "vision API: ")}</span>
                 </div>
+                {context.suggested_mode === "motion" && context.suggested_operation === "oscillation" ? (
+                  <p className="mt-2 rounded-lg border border-primary/25 bg-primary/5 px-2.5 py-1.5 text-[10px] leading-relaxed text-muted-foreground">
+                    Periodic object motion detected. Motion mode runs the oscillation check automatically and reports period / frequency when a clear cycle is present.
+                  </p>
+                ) : null}
+                {context.requires_confirmation ? (
+                  <div className="mt-2 rounded-lg border border-amber-400/25 bg-amber-400/5 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200/90">
+                    Classification is ambiguous. Confirm the observation type before relying on the suggested mode.
+                  </div>
+                ) : null}
+                {context.candidates && context.candidates.length > 1 ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {context.candidates.slice(0, 3).map((candidate) => (
+                      <button
+                        key={`${candidate.mode}-${candidate.content_type}`}
+                        type="button"
+                        onClick={() => {
+                          setMode(candidate.mode);
+                          clearAnalysis();
+                        }}
+                        className={cn(
+                          "rounded-full border px-2.5 py-1 text-[10px] transition-colors",
+                          candidate.mode === mode
+                            ? "border-primary/50 bg-primary/10 text-primary"
+                            : "border-border/70 text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                        )}
+                        title={candidate.basis}
+                      >
+                        {candidate.mode} · {Math.round(candidate.confidence * 100)}%
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   {context.suggested_mode !== mode ? (
                     <Button size="sm" variant="secondary" onClick={applySuggestedMode}>
@@ -1196,6 +1232,13 @@ export function VideoLab() {
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Badge variant="outline">{result.mode}</Badge>
+                    <a
+                      href={`/knowledge?analysis_id=${encodeURIComponent(result.analysis_id)}`}
+                      className="rounded-md border border-border/70 px-1.5 py-0.5 text-[9px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                      title="Open evidence, derivation DAG and scientific claims"
+                    >
+                      knowledge
+                    </a>
                     <button
                       type="button"
                       onClick={() => downloadResult("json", result)}

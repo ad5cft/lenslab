@@ -135,6 +135,7 @@ def _measurement(
     limitations: list[str] | None = None,
     assumptions: list[str] | None = None,
     parameter_origins: dict[str, str] | None = None,
+    coordinate_frame: str = "image_pixels",
 ) -> dict[str, Any]:
     clean_value = None if value is None or (isinstance(value, float) and not math.isfinite(value)) else value
     if clean_value is None and status != "indeterminate":
@@ -144,6 +145,7 @@ def _measurement(
         "label": label,
         "value": clean_value,
         "unit": unit,
+        "coordinate_frame": coordinate_frame,
         "uncertainty": uncertainty if uncertainty is not None and math.isfinite(uncertainty) else None,
         "note": note,
         "status": status,
@@ -199,6 +201,33 @@ def _unit_context(calibration: dict[str, float] | None) -> tuple[float, str, str
     return meters_per_pixel, "m", "m/s", "m/s²", "m²", "m²/s"
 
 
+def _ensure_video_lab_evidence(result: dict[str, Any]) -> dict[str, Any]:
+    """Attach explicit observation references derived from the track/lightcurve.
+
+    Video Lab measurements and events are computed from the tracked sample
+    series. This builder-level step records those references explicitly so the
+    common-evidence projection never manufactures fallback links.
+    """
+    path_points = result.get("path") or []
+    boxes = result.get("boxes") or []
+    tracks = result.get("tracks") or []
+    observation_ids = [f"obs-{index}" for index in range(max(len(path_points), len(boxes)))]
+    if not observation_ids and isinstance(tracks, list):
+        observation_ids = [
+            f"track-{track_index}-point-{point_index}"
+            for track_index, track in enumerate(tracks)
+            if isinstance(track, dict)
+            for point_index in range(len(track.get("points") or []))
+        ]
+    for measurement in result.get("measurements", []):
+        if isinstance(measurement, dict) and not measurement.get("evidence_ids"):
+            measurement["evidence_ids"] = list(observation_ids)
+    for event in result.get("events", []):
+        if isinstance(event, dict) and not event.get("evidence_ids"):
+            event["evidence_ids"] = list(observation_ids)
+    return result
+
+
 def _attach_context(
     result: dict[str, Any],
     path: Path,
@@ -223,14 +252,14 @@ def _attach_context(
         result.setdefault("warnings", []).append(f"observation context estimate skipped: {error}")
         result["context"] = None
         result["estimates"] = []
-        return attach_common_evidence(result)
+        return attach_common_evidence(_ensure_video_lab_evidence(result))
     result["context"] = context
     result["estimates"] = list(context.get("estimates", []))
     if context.get("warnings"):
         result.setdefault("warnings", []).extend(
             f"context: {warning}" for warning in context["warnings"]
         )
-    return attach_common_evidence(result)
+    return attach_common_evidence(_ensure_video_lab_evidence(result))
 
 
 def _analyze_particles_lab(
@@ -937,13 +966,13 @@ def analyze_video_lab(
                 note="local quadratic derivative of the tracked centre (±2 frames)" if median_speed is None else "smoothed centre velocity",
                 method="local_quadratic_derivative_of_tracked_centre",
                 limitations=["depends on tracker accuracy and frame rate", "peak values are sensitive to single-frame jumps"],
-                parameter_origins={"length_scale": "instrument_calibrated" if calibration else "pixel_space_uncalibrated"},
+                parameter_origins={"length_scale": "instrument_calibrated" if calibration else "unidentifiable"},
             ),
             _measurement(
                 "peak-acceleration", "Peak acceleration", peak_acceleration, acceleration_unit,
                 method="second_local_quadratic_derivative_of_tracked_centre",
                 limitations=["impact/bounce frames can dominate the peak", "pixel-space unless calibrated"],
-                parameter_origins={"length_scale": "instrument_calibrated" if calibration else "pixel_space_uncalibrated"},
+                parameter_origins={"length_scale": "instrument_calibrated" if calibration else "unidentifiable"},
             ),
             _measurement(
                 "peak-momentum", "Peak |momentum|", peak_momentum, momentum_unit,
@@ -1330,7 +1359,7 @@ def analyze_video_lab(
             "mass_assumed": mass_assumed,
             "parameter_origins": {
                 "mass_kg": "user_supplied" if mass is not None else "unidentifiable",
-                "length_scale": "instrument_calibrated" if calibration else "pixel_space_uncalibrated",
+                "length_scale": "instrument_calibrated" if calibration else "unidentifiable",
             },
             "calibration": calibration,
             "length_unit": length_unit,

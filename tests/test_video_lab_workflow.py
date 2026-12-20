@@ -82,6 +82,31 @@ def _write_large_plant(path: Path, *, frames: int = 48, width: int = 240, height
     return True
 
 
+def _write_pendulum_with_texture(path: Path, *, frames: int = 75, width: int = 240, height: int = 180, fps: float = 20.0):
+    import cv2
+    import numpy as np
+
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, (width, height))
+    if not writer.isOpened():
+        return False
+    rng = np.random.default_rng(3)
+    texture_points = [(int(rng.integers(10, width - 10)), int(rng.integers(70, height - 10))) for _ in range(28)]
+    pivot = (width // 2, 24)
+    length = 104.0
+    for index in range(frames):
+        t = index / fps
+        frame = np.full((height, width, 3), (38, 42, 48), dtype=np.uint8)
+        for x, y in texture_points:
+            cv2.circle(frame, (x, y), 2, (205, 205, 205), -1)
+        angle = 0.85 * math.sin(2.0 * math.pi * t / 1.2)
+        cx = int(round(pivot[0] + length * math.sin(angle)))
+        cy = int(round(pivot[1] + length * math.cos(angle)))
+        cv2.line(frame, pivot, (cx, cy), (180, 180, 180), 2)
+        cv2.circle(frame, (cx, cy), 10, (245, 245, 245), -1)
+        writer.write(frame)
+    writer.release()
+    return True
+
 class VideoLabWorkflowTests(unittest.TestCase):
     def test_mass_not_supplied_reports_indeterminate_momentum_and_energy(self):
         try:
@@ -149,6 +174,26 @@ class VideoLabWorkflowTests(unittest.TestCase):
             self.assertEqual(estimate["status"], "estimate_not_measurement")
             self.assertIn(estimate["confidence_label"], ("low", "medium", "high"))
             self.assertLessEqual(estimate["confidence"], 1.0)
+
+    def test_pendulum_with_textured_background_is_not_called_particles(self):
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV/NumPy unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "pendulum.avi"
+            if not _write_pendulum_with_texture(video):
+                self.skipTest("MJPG encoder unavailable")
+            from lenslab_pipeline.vision_context import estimate_observation_context
+
+            context = estimate_observation_context(video, use_external_vision=False)
+        self.assertEqual(context["suggested_mode"], "motion")
+        self.assertEqual(context["recommended_domain"], "mechanics")
+        self.assertEqual(context["content_type"], "pendulum_or_oscillator_motion")
+        self.assertEqual(context["suggested_operation"], "oscillation")
+        self.assertTrue(context["features_summary"]["temporal_motion"]["compact_moving_object"])
+        self.assertTrue(context["features_summary"]["temporal_motion"]["periodic_motion"])
+        self.assertNotEqual(context["content_type"], "particle_or_microscopy_field")
 
     def test_optional_vision_provider_is_merged_but_not_authoritative(self):
         try:
@@ -335,6 +380,83 @@ class VideoLabAsyncApiTests(unittest.TestCase):
         self.assertEqual(bad.status_code, 422)
 
 
+    def test_knowledge_record_derivation_claims_and_challenge_endpoints(self):
+        analysis_id = "knowledge-api-domain"
+        response = self.client.post(
+            "/v1/domains/chemistry/calibration",
+            json={
+                "analysis_id": analysis_id,
+                "input": {
+                    "type": "series",
+                    "x": [0.0, 1.0, 2.0, 3.0],
+                    "y": [0.1, 0.316, 0.532, 0.748],
+                },
+                "parameters": {"absorbance": 0.532},
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        record = self.client.get(f"/v1/knowledge/records/{analysis_id}")
+        self.assertEqual(record.status_code, 200, record.text)
+        body = record.json()
+        self.assertEqual(body["common_evidence"]["source_kind"], "domain_analysis")
+        self.assertEqual(body["common_evidence"]["domain"], "chemistry")
+        self.assertEqual(body["common_evidence"]["modality"], "scalar_series")
+        self.assertTrue(body["claims"])
+        claim = body["claims"][0]
+        for key in ("statement", "evidence_ids", "assumptions", "alternatives", "falsifiers", "validation", "uncertainty"):
+            self.assertIn(key, claim)
+        self.assertTrue(body["derivation"]["nodes"])
+        for node in body["derivation"]["nodes"]:
+            for key in ("inputs", "operation", "algorithm_version", "parameters", "outputs", "software", "uncertainty_transform", "validation"):
+                self.assertIn(key, node)
+        derivation = self.client.get(f"/v1/knowledge/records/{analysis_id}/derivation")
+        self.assertEqual(derivation.status_code, 200, derivation.text)
+        self.assertEqual(derivation.json()["analysis_id"], analysis_id)
+        claims = self.client.get("/v1/claims", params={"analysis_id": analysis_id}).json()["claims"]
+        self.assertTrue(claims)
+        claim_id = claims[0]["id"]
+        challenged = self.client.post(
+            f"/v1/claims/{claim_id}/challenges",
+            json={"reason": "Independent calibration check changed the decay rate", "actor": "reviewer"},
+        )
+        self.assertEqual(challenged.status_code, 201, challenged.text)
+        self.assertEqual(challenged.json()["effective_status"], "challenged")
+        self.assertTrue(challenged.json()["recomputation_required"])
+        invalidation = self.client.post(
+            f"/v1/knowledge/records/{analysis_id}/invalidate",
+            json={"node_id": f"measurement:{analysis_id}:calibration-slope"},
+        )
+        self.assertEqual(invalidation.status_code, 200, invalidation.text)
+        self.assertTrue(invalidation.json()["requires_recomputation"])
+        self.assertIn(claim_id, invalidation.json()["impacted_claim_ids"])
+
+    def test_cross_domain_astronomy_operation_compiles_claim_and_dag(self):
+        response = self.client.post(
+            "/v1/domains/astronomy/periodicity",
+            json={
+                "analysis_id": "cross-domain-astronomy",
+                "input": {
+                    "type": "series",
+                    "x": [i * 0.1 for i in range(120)],
+                    "y": [1.0 + 0.2 * math.sin(2 * math.pi * i * 0.1 / 1.25) for i in range(120)],
+                },
+                "parameters": {
+                    "min_period": 0.4,
+                    "max_period": 5.0,
+                    "frequency_grid": 300,
+                    "bootstrap_samples": 12,
+                    "seed": 5,
+                },
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        record = self.client.get("/v1/knowledge/records/cross-domain-astronomy").json()
+        self.assertEqual(record["common_evidence"]["domain"], "astronomy")
+        self.assertTrue(record["claims"])
+        self.assertTrue(record["derivation"]["nodes"])
+        self.assertTrue(record["derivation"]["validation"]["valid"])
+
+
 class EvidenceSemanticsTests(unittest.TestCase):
     def test_domain_measurements_have_parameter_origins_and_assumptions(self):
         domain = analyze_domain(
@@ -376,6 +498,129 @@ class EvidenceSemanticsTests(unittest.TestCase):
         budget = propagate_error_budget(envelope)
         self.assertEqual(budget["uncertainty_semantics"]["model_uncertainty"], "not_quantified")
         self.assertIn("not a complete physical", budget["uncertainty_semantics"]["interpretation"])
+
+
+    def test_evidence_integrity_rejects_fabricated_and_unresolved_references(self):
+        domain = analyze_domain(
+            "biology",
+            "growth",
+            input_spec={"type": "series", "x": [0, 1, 2, 3, 4], "y": [1.0, 1.2, 1.5, 1.9, 2.4]},
+            analysis_id="integrity-domain",
+        )
+        common = project_common_evidence(domain)
+        self.assertTrue(validate_common_evidence(common))
+        missing = {
+            **common,
+            "measurements": [{**common["measurements"][0], "evidence_ids": []}],
+            "identifiability": {**common["identifiability"], "indeterminate_measurements": []},
+        }
+        with self.assertRaises(ValueError):
+            validate_common_evidence(missing)
+        unresolved = {
+            **common,
+            "measurements": [{**common["measurements"][0], "evidence_ids": ["obs-does-not-exist"]}],
+            "identifiability": {**common["identifiability"], "indeterminate_measurements": []},
+        }
+        with self.assertRaises(ValueError):
+            validate_common_evidence(unresolved)
+        bad_origin = dict(common)
+        bad_origin["parameter_origins"] = {"input_series": "made_up_origin"}
+        with self.assertRaises(ValueError):
+            validate_common_evidence(bad_origin)
+        indeterminate_measurement = {
+            **common["measurements"][0],
+            "status": "indeterminate",
+            "value": None,
+            "uncertainty": None,
+            "uncertainty_semantics": {
+                **common["measurements"][0]["uncertainty_semantics"],
+                "status": "not_applicable_indeterminate",
+            },
+        }
+        indeterminate = {
+            **common,
+            "measurements": [indeterminate_measurement],
+            "identifiability": {**common["identifiability"], "indeterminate_measurements": [indeterminate_measurement["id"]]},
+        }
+        self.assertTrue(validate_common_evidence(indeterminate))
+        bad_indeterminate = {**indeterminate, "measurements": [{**indeterminate["measurements"][0], "value": 5.0}]}
+        with self.assertRaises(ValueError):
+            validate_common_evidence(bad_indeterminate)
+
+    def test_domain_source_calibration_and_modality_are_preserved(self):
+        domain = analyze_domain(
+            "physics",
+            "decay",
+            input_spec={"type": "series", "x": [0, 1, 2, 3, 4], "y": [10, 8, 6.4, 5.2, 4.1]},
+            analysis_id="metadata-domain",
+        )
+        domain["source"] = {"instrument": "spectrometer", "channel": "A"}
+        domain["modality"] = "time_series"
+        domain["calibrations"] = [{"id": "cal-1", "type": "wavelength", "parameters": {"nm_per_px": 0.5}}]
+        common = project_common_evidence(domain)
+        self.assertEqual(common["source"], {"instrument": "spectrometer", "channel": "A"})
+        self.assertEqual(common["modality"], "time_series")
+        self.assertEqual(common["calibrations"][0]["id"], "cal-1")
+        self.assertTrue(validate_common_evidence(common))
+
+    def test_derivation_dag_node_contract_and_invalidation(self):
+        from lenslab_derivation import build_knowledge_artifacts, invalidate_dependents
+
+        domain = analyze_domain(
+            "biology",
+            "growth",
+            input_spec={"type": "series", "x": [0, 1, 2, 3, 4], "y": [1.0, 1.2, 1.5, 1.9, 2.4]},
+            analysis_id="dag-domain",
+        )
+        artifacts = build_knowledge_artifacts(domain)
+        dag = artifacts["derivation"]
+        self.assertEqual(dag["contract"], "lenslab.derivation_dag.v1")
+        self.assertTrue(dag["validation"]["valid"])
+        kinds = {node["kind"] for node in dag["nodes"]}
+        self.assertTrue({"source_asset", "observation", "measurement", "scientific_claim"} <= kinds)
+        measurement = next(node for node in dag["nodes"] if node["kind"] == "measurement")
+        self.assertEqual(measurement["algorithm_version"], "1")
+        self.assertIn("software", measurement)
+        self.assertIn("version", measurement["software"])
+        self.assertIn("uncertainty_transform", measurement)
+        self.assertIn("validation", measurement)
+        impact = invalidate_dependents(dag, measurement["id"])
+        self.assertTrue(impact["requires_recomputation"])
+        self.assertTrue(impact["impacted_claim_ids"])
+        known_nodes = {node["id"] for node in dag["nodes"]}
+        self.assertTrue(all(item in known_nodes for item in impact["impacted_node_ids"]))
+
+    def test_video_lab_claims_include_alternatives_falsifiers_and_indeterminate_mass_claim(self):
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV/NumPy unavailable")
+        from lenslab_derivation import build_knowledge_artifacts
+
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "delay.avi"
+            if not _write_delayed_ball(video):
+                self.skipTest("MJPG encoder unavailable")
+            result = analyze_video_lab(
+                video,
+                (88, 18, 24, 24),
+                mode="motion",
+                start_time_s=0.5,
+                parameters={"processing_max_dim": 200},
+                analysis_id="claims-video",
+            )
+        artifacts = build_knowledge_artifacts(result)
+        claims = {claim["id"]: claim for claim in artifacts["claims"]}
+        self.assertIn("claim-ballistic-consistency", claims)
+        ballistic = claims["claim-ballistic-consistency"]
+        self.assertTrue(ballistic["falsifiers"])
+        self.assertTrue(ballistic["alternatives"])
+        self.assertTrue(ballistic["assumptions"])
+        self.assertTrue(ballistic["validation"])
+        self.assertIn("not proof", ballistic["validity_scope"])
+        self.assertIn("claim-momentum-energy-indeterminate", claims)
+        self.assertEqual(claims["claim-momentum-energy-indeterminate"]["status"], "indeterminate")
+        self.assertTrue(artifacts["derivation"]["validation"]["valid"])
 
 
 if __name__ == "__main__":

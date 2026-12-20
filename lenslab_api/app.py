@@ -109,6 +109,9 @@ from lenslab_analysis import (
 )
 from lenslab_domains import DomainError, analyze_domain, describe_domains
 from lenslab_domains.registry import OPERATIONS
+from lenslab_derivation import DerivationError, build_knowledge_artifacts, invalidate_dependents
+from lenslab_evidence import attach_common_evidence, project_common_evidence, validate_common_evidence
+from lenslab_knowledge import KnowledgeNotFound, KnowledgeStore, KnowledgeStoreError
 from lenslab_video.audio import AudioError, probe_wav, wav_envelope
 from lenslab_video.channels import ChannelError
 
@@ -229,6 +232,7 @@ def create_app(
     *,
     store: JobStore | None = None,
     world_store: WorldStore | None = None,
+    knowledge_store: KnowledgeStore | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -238,6 +242,9 @@ def create_app(
             world_store_instance = getattr(application.state, "world_store", None)
             if world_store_instance is not None:
                 world_store_instance.close()
+            knowledge_store_instance = getattr(application.state, "knowledge_store", None)
+            if knowledge_store_instance is not None:
+                knowledge_store_instance.close()
 
     app = FastAPI(
         title="LensLab API",
@@ -250,6 +257,7 @@ def create_app(
     )
     app.state.store = store or JobStore()
     app.state.world_store = world_store or WorldStore()
+    app.state.knowledge_store = knowledge_store or KnowledgeStore()
     app.state.metrics = {
         "requests_total": 0,
         "requests_by_status": {},
@@ -276,6 +284,18 @@ def create_app(
             statuses = app.state.metrics["requests_by_status"]
             key = str(status_code)
             statuses[key] = int(statuses.get(key, 0)) + 1
+
+    def persist_knowledge_result(result: dict[str, Any], *, metadata: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Best-effort canonical knowledge persistence for a completed analysis."""
+        try:
+            return app.state.knowledge_store.save_result(
+                result,
+                metadata=metadata or {},
+                include_raw_result=False,
+            )
+        except (KnowledgeStoreError, DerivationError, ValueError) as error:
+            logger.warning("knowledge persistence skipped for %s: %s", result.get("analysis_id"), error)
+            return None
 
     def upload_root() -> Path:
         root = data_directory() / "videos"
@@ -2261,6 +2281,7 @@ def create_app(
                 detail={"error": {"code": "video_lab_error", "message": str(error)}},
             ) from error
         increment_metric("video_lab_analyses_total")
+        persist_knowledge_result(result, metadata={"source": "video_lab", "mode": parsed["mode"]})
         return result
 
     @app.post("/v1/lab/jobs", status_code=202)
@@ -2294,6 +2315,7 @@ def create_app(
                 progress=progress,
             )
             increment_metric("video_lab_analyses_total")
+            persist_knowledge_result(result, metadata={"source": "video_lab_job", "mode": parsed["mode"]})
             return {
                 "result": result,
                 "warnings": list(result.get("warnings", [])),
@@ -2357,8 +2379,6 @@ def create_app(
 
     @app.post("/v1/evidence/project")
     def project_evidence_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
-        from lenslab_evidence import project_common_evidence
-
         if not isinstance(payload, dict):
             raise HTTPException(
                 status_code=422,
@@ -2373,6 +2393,156 @@ def create_app(
                 detail={"error": {"code": "evidence_projection_error", "message": str(error)}},
             ) from error
         return projection
+
+    # ------------------------------------------------------------------
+    # Canonical knowledge substrate: evidence, derivation DAG, claims.
+    # ------------------------------------------------------------------
+    def knowledge_or_404(analysis_id: str, *, include_result: bool = False) -> dict[str, Any]:
+        try:
+            return app.state.knowledge_store.get_record(analysis_id, include_result=include_result)
+        except KnowledgeNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "knowledge_not_found", "message": str(error)}},
+            ) from error
+
+    @app.post("/v1/knowledge/records", status_code=201)
+    def save_knowledge_record(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        try:
+            record = app.state.knowledge_store.save_result(
+                result,
+                analysis_id=payload.get("analysis_id"),
+                metadata=metadata,
+                include_raw_result=bool(payload.get("include_raw_result", False)),
+            )
+        except (KnowledgeStoreError, DerivationError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "knowledge_error", "message": str(error)}},
+            ) from error
+        return record
+
+    @app.get("/v1/knowledge/records")
+    def list_knowledge_records(
+        limit: int = 50,
+        offset: int = 0,
+        domain: str | None = None,
+        source_kind: str | None = None,
+    ) -> dict[str, Any]:
+        records = app.state.knowledge_store.list_records(
+            max(1, min(limit, 200)), max(0, offset), domain=domain, source_kind=source_kind
+        )
+        return {"schema_version": 1, "count": len(records), "records": records}
+
+    @app.get("/v1/knowledge/records/{analysis_id}")
+    def get_knowledge_record(analysis_id: str, include_result: bool = False) -> dict[str, Any]:
+        return knowledge_or_404(analysis_id, include_result=include_result)
+
+    @app.delete("/v1/knowledge/records/{analysis_id}")
+    def delete_knowledge_record(analysis_id: str) -> dict[str, Any]:
+        if not app.state.knowledge_store.delete_record(analysis_id):
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "knowledge_not_found", "message": f"unknown knowledge record {analysis_id!r}"}},
+            )
+        return {"deleted": True, "analysis_id": analysis_id}
+
+    @app.get("/v1/knowledge/records/{analysis_id}/derivation")
+    def get_knowledge_derivation(analysis_id: str) -> dict[str, Any]:
+        try:
+            return app.state.knowledge_store.get_derivation(analysis_id)
+        except KnowledgeNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "knowledge_not_found", "message": str(error)}},
+            ) from error
+
+    @app.get("/v1/knowledge/records/{analysis_id}/derivation/nodes/{node_id:path}")
+    def get_knowledge_derivation_node(analysis_id: str, node_id: str) -> dict[str, Any]:
+        try:
+            return app.state.knowledge_store.get_derivation_node(analysis_id, node_id)
+        except KnowledgeNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "knowledge_not_found", "message": str(error)}},
+            ) from error
+
+    @app.post("/v1/knowledge/records/{analysis_id}/invalidate")
+    def invalidate_knowledge_record(analysis_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("node_id"), str):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "node_id is required"}},
+            )
+        try:
+            return app.state.knowledge_store.invalidate_record(analysis_id, payload["node_id"])
+        except KnowledgeNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "knowledge_not_found", "message": str(error)}},
+            ) from error
+        except KnowledgeStoreError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "knowledge_error", "message": str(error)}},
+            ) from error
+
+    @app.get("/v1/claims")
+    def list_claims(
+        limit: int = 100,
+        offset: int = 0,
+        status: str | None = None,
+        domain: str | None = None,
+        analysis_id: str | None = None,
+        challenged: bool | None = None,
+    ) -> dict[str, Any]:
+        claims = app.state.knowledge_store.list_claims(
+            max(1, min(limit, 500)),
+            max(0, offset),
+            status=status,
+            domain=domain,
+            analysis_id=analysis_id,
+            challenged=challenged,
+        )
+        return {"schema_version": 1, "count": len(claims), "claims": claims}
+
+    @app.get("/v1/claims/{claim_id}")
+    def get_claim(claim_id: str) -> dict[str, Any]:
+        try:
+            claim = app.state.knowledge_store.get_claim(claim_id)
+        except KnowledgeNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "claim_not_found", "message": str(error)}},
+            ) from error
+        return claim
+
+    @app.post("/v1/claims/{claim_id}/challenges", status_code=201)
+    def challenge_claim(claim_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        try:
+            return app.state.knowledge_store.challenge_claim(claim_id, payload)
+        except KnowledgeNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "claim_not_found", "message": str(error)}},
+            ) from error
+        except KnowledgeStoreError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "knowledge_error", "message": str(error)}},
+            ) from error
 
     @app.get("/v1/ecosystem")
     def ecosystem_endpoint() -> dict[str, Any]:
@@ -2470,6 +2640,7 @@ def create_app(
                 detail={"error": {"code": "domain_error", "message": str(error)}},
             ) from error
         increment_metric("domain_analyses_total")
+        persist_knowledge_result(result, metadata={"source": "domain_analysis", "domain": domain, "operation": operation})
         return result
 
     app.add_middleware(_ChunkedBodyLimitMiddleware, max_bytes=max_request_bytes)

@@ -465,17 +465,27 @@ def build_domain_result(
     warnings: list[str] | None = None,
     limitations: list[str] | None = None,
     provenance: dict[str, Any] | None = None,
+    source: dict[str, Any] | None = None,
+    calibrations: list[dict[str, Any]] | None = None,
+    modality: str | None = None,
 ) -> dict[str, Any]:
     observations = [
         make_observation(index, x_value, y_value, x_label=x_label, y_label=y_label)
         for index, (x_value, y_value) in enumerate(zip(x, y))
     ]
+    observation_ids = [item["id"] for item in observations]
+    for model in models:
+        if isinstance(model, dict) and not model.get("evidence_ids"):
+            model["evidence_ids"] = list(observation_ids)
     result = {
         "schema_version": 1,
         "result_kind": "domain_analysis",
         "domain": domain,
         "operation": operation,
         "analysis_id": analysis_id,
+        "modality": modality or "scalar_series",
+        "source": source,
+        "calibrations": list(calibrations or []),
         "input_summary": {
             "observation_count": len(observations),
             "x_label": x_label,
