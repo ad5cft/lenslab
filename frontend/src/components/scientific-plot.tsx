@@ -16,14 +16,20 @@ const SERIES_COLORS = [
   "#38bdf8",
 ];
 
+interface HoverEntry {
+  label: string;
+  value: number;
+  unit: string;
+  color: string;
+  px: number;
+  py: number;
+}
+
 interface HoverPoint {
   svgX: number;
-  svgY: number;
-  label: string;
-  x: number;
-  y: number;
+  dataX: number;
   xUnit: string;
-  yUnit: string;
+  entries: HoverEntry[];
 }
 
 function axisValue(value: number): string {
@@ -209,9 +215,50 @@ export function ScientificPlot({
     if (boundsRect.width <= 0 || boundsRect.height <= 0) return;
     const svgX = ((event.clientX - boundsRect.left) / boundsRect.width) * width;
     const svgY = ((event.clientY - boundsRect.top) / boundsRect.height) * height;
+    if (svgX < pad.left - 12 || svgX > width - pad.right + 12 || svgY < pad.top - 12 || svgY > height - pad.bottom + 12) {
+      setHover(null);
+      return;
+    }
+    const fraction = Math.max(0, Math.min(1, (svgX - pad.left) / plotWidth));
+    const transformedX = bounds.xMin + fraction * (bounds.xMax - bounds.xMin);
+    const dataX = xLog ? 10 ** transformedX : transformedX;
+    const timeAxis = /time/i.test(graph.x_label) || graph.x_unit === "s";
+    if (timeAxis) {
+      let tooltipSeries = prepared.filter((series) => series.role !== "fit");
+      if (tooltipSeries.length === 0) tooltipSeries = prepared;
+      const entries: HoverEntry[] = [];
+      for (const series of tooltipSeries) {
+        let nearestPoint: [number, number] | null = null;
+        let bestDx = 36;
+        for (const point of series.points) {
+          const dx = Math.abs(sx(point[0]) - svgX);
+          if (dx < bestDx) {
+            bestDx = dx;
+            nearestPoint = point;
+          }
+        }
+        if (nearestPoint) {
+          entries.push({
+            label: series.label,
+            value: yLog ? 10 ** nearestPoint[1] : nearestPoint[1],
+            unit: series.unit || graph.y_unit,
+            color: series.color,
+            px: sx(nearestPoint[0]),
+            py: sy(nearestPoint[1]),
+          });
+        }
+      }
+      if (entries.length === 0) {
+        setHover(null);
+        return;
+      }
+      entries.sort((a, b) => a.label.localeCompare(b.label));
+      setHover({ svgX, dataX, xUnit: graph.x_unit, entries });
+      return;
+    }
     let nearest: HoverPoint | null = null;
     let bestDistance = 42;
-    prepared.forEach((series) => {
+    for (const series of prepared) {
       for (const [tx, ty] of series.points) {
         const px = sx(tx);
         const py = sy(ty);
@@ -220,16 +267,20 @@ export function ScientificPlot({
           bestDistance = distance;
           nearest = {
             svgX: px,
-            svgY: py,
-            label: series.label,
-            x: xLog ? 10 ** tx : tx,
-            y: yLog ? 10 ** ty : ty,
+            dataX: xLog ? 10 ** tx : tx,
             xUnit: graph.x_unit,
-            yUnit: series.unit || graph.y_unit,
+            entries: [{
+              label: series.label,
+              value: yLog ? 10 ** ty : ty,
+              unit: series.unit || graph.y_unit,
+              color: series.color,
+              px,
+              py,
+            }],
           };
         }
       }
-    });
+    }
     setHover(nearest);
   };
 
@@ -492,24 +543,57 @@ export function ScientificPlot({
 
           {hover ? (
             <g pointerEvents="none">
-              <circle cx={hover.svgX} cy={hover.svgY} r={5} fill="none" stroke="#ffffff" strokeWidth={1.5} opacity={0.85} />
               <line
                 x1={hover.svgX}
                 x2={hover.svgX}
                 y1={pad.top}
                 y2={height - pad.bottom}
-                stroke="rgba(255,255,255,0.18)"
+                stroke="rgba(255,255,255,0.2)"
                 strokeWidth={1}
+                strokeDasharray="3 3"
               />
-              <g transform={`translate(${Math.min(width - 250, Math.max(72, hover.svgX + 12))}, ${Math.max(12, hover.svgY - 52)})`}>
-                <rect width={238} height={46} rx={8} fill="#1d1d22" stroke="rgba(255,255,255,0.12)" />
-                <text x={10} y={17} fontSize={10} fill="rgba(255,255,255,0.75)">
-                  {hover.label}
-                </text>
-                <text x={10} y={34} fontSize={10} fill="rgba(255,255,255,0.5)">
-                  x {axisValue(hover.x)} {hover.xUnit} · y {axisValue(hover.y)} {hover.yUnit}
-                </text>
-              </g>
+              {hover.entries.map((entry) => (
+                <circle
+                  key={`hover-${entry.label}`}
+                  cx={entry.px}
+                  cy={entry.py}
+                  r={4.2}
+                  fill={entry.color}
+                  stroke="#ffffff"
+                  strokeWidth={1.2}
+                />
+              ))}
+              {(() => {
+                const visible = hover.entries.slice(0, 6);
+                const boxHeight = 30 + visible.length * 15;
+                const boxWidth = 246;
+                const boxX = Math.min(width - boxWidth - 8, Math.max(8, hover.svgX + 14));
+                const boxY = Math.max(8, Math.min(height - boxHeight - 8, pad.top + 6));
+                return (
+                  <g transform={`translate(${boxX}, ${boxY})`}>
+                    <rect width={boxWidth} height={boxHeight} rx={8} fill="#1d1d22" stroke="rgba(255,255,255,0.14)" />
+                    <text x={10} y={17} fontSize={10} fill="rgba(255,255,255,0.6)">
+                      {graph.x_label} = {axisValue(hover.dataX)} {hover.xUnit}
+                    </text>
+                    {visible.map((entry, index) => (
+                      <g key={`row-${entry.label}`} transform={`translate(10, ${32 + index * 15})`}>
+                        <circle cx={3} cy={-3} r={2.5} fill={entry.color} />
+                        <text x={11} y={0} fontSize={9.5} fill="rgba(255,255,255,0.78)">
+                          {entry.label.length > 21 ? `${entry.label.slice(0, 20)}…` : entry.label}
+                        </text>
+                        <text x={boxWidth - 12} y={0} fontSize={9.5} fill="rgba(255,255,255,0.92)" textAnchor="end">
+                          {axisValue(entry.value)} {entry.unit}
+                        </text>
+                      </g>
+                    ))}
+                    {hover.entries.length > visible.length ? (
+                      <text x={10} y={boxHeight - 5} fontSize={8} fill="rgba(255,255,255,0.35)">
+                        +{hover.entries.length - visible.length} more series
+                      </text>
+                    ) : null}
+                  </g>
+                );
+              })()}
             </g>
           ) : null}
         </svg>

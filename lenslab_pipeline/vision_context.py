@@ -289,6 +289,7 @@ def _temporal_motion_analysis(samples: list[tuple[float, np.ndarray]]) -> dict[s
     dominant_fills: list[float] = []
     centroids: list[tuple[float, float] | None] = []
     component_counts: list[int] = []
+    frame_dominant: list[dict[str, Any] | None] = []
     for gray in frames:
         diff = np.abs(gray - background)
         threshold = max(18.0, float(np.percentile(diff, 90)) * 0.55)
@@ -321,7 +322,14 @@ def _temporal_motion_analysis(samples: list[tuple[float, np.ndarray]]) -> dict[s
         component_counts.append(small_moving)
         if best is None:
             centroids.append(None)
+            frame_dominant.append(None)
             continue
+        frame_dominant.append({
+            "bbox_norm": list(best["bbox_norm"]),
+            "area": float(best["area"]),
+            "fraction": float(best["fraction"]),
+            "time_s": float(samples[len(centroids)][0]) if len(centroids) < len(samples) else 0.0,
+        })
         dominant_areas.append(best["fraction"])
         dominant_aspects.append(best["aspect"])
         dominant_fills.append(best["fill"])
@@ -358,6 +366,18 @@ def _temporal_motion_analysis(samples: list[tuple[float, np.ndarray]]) -> dict[s
         and median_components >= 8
         and median_area < 0.0002
     )
+    dominant_bbox = None
+    dominant_time = None
+    if compact_object and dominant_areas:
+        representative_area = float(np.median(dominant_areas))
+        candidates = [
+            item for item in frame_dominant
+            if item is not None and float(item["fraction"]) >= 0.4 * representative_area
+        ]
+        if candidates:
+            chosen = min(candidates, key=lambda item: abs(float(item["fraction"]) - representative_area))
+            dominant_bbox = chosen["bbox_norm"]
+            dominant_time = chosen["time_s"]
     return {
         "available": True,
         "sample_count": len(frames),
@@ -374,6 +394,8 @@ def _temporal_motion_analysis(samples: list[tuple[float, np.ndarray]]) -> dict[s
         "periodic_x_range": round(x_range, 3),
         "periodic_y_range": round(y_range, 3),
         "particle_field": bool(particle_field),
+        "dominant_bbox_norm": dominant_bbox,
+        "dominant_time_s": round(float(dominant_time), 3) if dominant_time is not None else None,
     }
 
 
@@ -568,6 +590,21 @@ def _local_context(
         sh = max(3, min(height - sy, int(bh * (1 + 2 * pad) * height)))
         suggested_bbox = [sx, sy, sw, sh]
 
+    if selected_mode == "motion" and compact_moving_object and temporal.get("dominant_bbox_norm"):
+        width = int(source_meta.get("width") or 0)
+        height = int(source_meta.get("height") or 0)
+        if width > 0 and height > 0:
+            bx, by, bw, bh = [float(value) for value in temporal["dominant_bbox_norm"]]
+            pad = 0.2
+            sx = max(0, int((bx - bw * pad) * width))
+            sy = max(0, int((by - bh * pad) * height))
+            sw = max(3, min(width - sx, int(bw * (1 + 2 * pad) * width)))
+            sh = max(3, min(height - sy, int(bh * (1 + 2 * pad) * height)))
+            if sw >= 3 and sh >= 3:
+                suggested_bbox = [sx, sy, sw, sh]
+                if temporal.get("dominant_time_s") is not None:
+                    suggested_start_time_s = float(temporal["dominant_time_s"])
+
     if selected_mode == "growth":
         # Suggest a frame where green plant tissue is actually visible (timelapses
         # often start underground on a seed or on a title card) and a box around it.
@@ -581,8 +618,26 @@ def _local_context(
             ys, xs = np.where(green_mask > 0)
             if xs.size < 50:
                 continue
-            x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
-            pad = max(8, int(0.04 * max(width, height)))
+            # Focus the suggested box on the leafy canopy rather than a thin
+            # stem plus soil column: keep rows with substantial green width.
+            row_counts = green_mask.sum(axis=1).astype(np.float64)
+            max_row_count = float(row_counts.max()) if row_counts.size else 0.0
+            if max_row_count > 0:
+                dense_rows = np.where(row_counts >= max(6.0, 0.22 * max_row_count))[0]
+                if dense_rows.size >= 4:
+                    dense_y0, dense_y1 = int(dense_rows.min()), int(dense_rows.max())
+                    canopy = green_mask[dense_y0:dense_y1 + 1]
+                    canopy_ys, canopy_xs = np.where(canopy > 0)
+                    if canopy_xs.size >= 50:
+                        x0, x1 = int(canopy_xs.min()), int(canopy_xs.max())
+                        y0, y1 = dense_y0 + int(canopy_ys.min()), dense_y0 + int(canopy_ys.max())
+                    else:
+                        x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+                else:
+                    x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+            else:
+                x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+            pad = max(8, int(0.06 * max(width, height)))
             sx = max(0, x0 - pad)
             sy = max(0, y0 - pad)
             sw = min(width - sx, x1 - x0 + 2 * pad)

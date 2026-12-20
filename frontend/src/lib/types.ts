@@ -301,6 +301,48 @@ export interface World3DObjectPoint {
   confidence?: number;
 }
 
+export interface LabArcFit {
+  arc_index: number;
+  start_time_s: number;
+  end_time_s: number;
+  duration_s: number;
+  point_count: number;
+  terminal_bounce_time_s?: number | null;
+  acceleration_y: number;
+  gravity_magnitude: number;
+  acceleration_unit: string;
+  velocity_x_mean: number;
+  speed_unit: string;
+  r_squared_y: number;
+  r_squared_x: number;
+  residual_rms: number;
+  fit_credible?: boolean;
+  [key: string]: unknown;
+}
+
+export interface LabMotionModel {
+  arc_fits?: LabArcFit[];
+  gravity_fit?: {
+    value: number;
+    unit: string;
+    arc_count: number;
+    r_squared_median?: number;
+    method?: string;
+    [key: string]: unknown;
+  } | null;
+  restitution_fit?: {
+    value: number;
+    count: number;
+    [key: string]: unknown;
+  } | null;
+  bounce_times_s?: number[];
+  smoothing?: Record<string, unknown>;
+  outlier_cleaning?: Record<string, unknown>;
+  coordinate_frame?: string;
+  length_unit?: string;
+  [key: string]: unknown;
+}
+
 export interface World3D {
   schema_version: number;
   provider: string;
@@ -328,6 +370,12 @@ export interface World3D {
     points: number[][];
     colors: number[][];
     sampled_from?: number;
+  };
+  surface?: {
+    rows: number;
+    cols: number;
+    points: number[][];
+    colors: number[][];
   };
   object_trajectory?: World3DObjectPoint[];
   accuracy?: Record<string, unknown>;
@@ -373,6 +421,7 @@ export interface VideoLabResult {
   charts: LabChart[];
   graphs?: LabGraph[];
   graph_selection?: LabGraphSelection;
+  motion_model?: LabMotionModel | null;
   world3d?: World3D;
   measurements: LabMeasurement[];
   events: Array<{ id: string; type: string; time_s: number; status: string }>;
@@ -389,6 +438,38 @@ export interface VideoLabResult {
   warnings: string[];
   limitations: string[];
   provenance: Record<string, unknown>;
+  saved_at?: number | null;
+  saved_request?: Record<string, unknown> | null;
+}
+
+export interface SavedAnalysisMeasurement {
+  id: string | null;
+  label: string | null;
+  value: number;
+  unit: string;
+  status: string;
+}
+
+export interface SavedAnalysisSummary {
+  schema_version: number;
+  analysis_id: string;
+  video_id: string | null;
+  mode: LabMode;
+  saved_at: number;
+  filename: string;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  duration_s?: number | null;
+  summary: string;
+  content_type?: string | null;
+  confidence_label?: string | null;
+  confidence?: number | null;
+  graph_profile?: string | null;
+  measurements: SavedAnalysisMeasurement[];
+  graph_count: number;
+  has_3d: boolean;
+  has_thumbnail: boolean;
 }
 
 export interface WorldRecord {

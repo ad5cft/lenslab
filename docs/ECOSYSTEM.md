@@ -1,4 +1,4 @@
-# External ecosystem assessment (24 repositories)
+# External ecosystem assessment (25 repositories)
 
 LensLab's production core stays lightweight: **NumPy + OpenCV + FastAPI (and
 optional SciPy)**. The projects below were inspected (README, repository
@@ -31,6 +31,7 @@ reported by `GET /v1/ecosystem`.
 | [robbyant-research/Map2SLAM](https://github.com/robbyant-research/Map2SLAM) | see repository | Real-time SLAM on LingBot-Map | Optional external command adapter (`LENSLAB_3D_COMMAND` + `result.json` contract). |
 | [naver/mast3r](https://github.com/naver/mast3r) | see repository (metadata NOASSERTION) | Matching-aware dense stereo | Optional external command adapter for dense point maps. |
 | [CUT3R/CUT3R](https://github.com/CUT3R/CUT3R) | see repository (metadata NOASSERTION) | Continuous 3D reconstruction transformer | Optional external command adapter for streaming point maps. |
+| [isl-org/MiDaS](https://github.com/isl-org/MiDaS) | MIT | Monocular relative depth | Optional CPU depth prior (`midas_depth_cpu`) via MiDaS v2.1 Small ONNX + OpenCV DNN; builds a textured 3D scene surface and lifts tracked object pixels in 3D. Model not bundled (`tools/download_depth_model.py`). |
 | [cvat-ai/cvat](https://github.com/cvat-ai/cvat) | MIT | Annotation platform | Optional annotation exchange/ground-truth workflow. |
 
 ## Implemented generalizations
@@ -63,6 +64,11 @@ reported by `GET /v1/ecosystem`.
 - Scientific graphs are computed deterministically by `lenslab_graphs.py`;
   vision models only pick recipe IDs/profiles from a fixed catalog, so the AI
   never fabricates plotted numbers.
+- The MiDaS Small ONNX model (32 MB, `tools/download_depth_model.py`) is an
+  existing-project CPU depth prior; it turns static-camera clips into a
+  textured relative-depth 3D surface instead of flat dots. It remains
+  scale-ambiguous and is clearly labelled `monocular_relative_depth_prior`.
+  Place it at `var/models/midas_v21_small.onnx` or set `LENSLAB_DEPTH_MODEL`.
 - Validation uses real internet data/videos; see
   [`FRONTIER_VALIDATION.md`](FRONTIER_VALIDATION.md) and
   [`REAL_DATA_VALIDATION.md`](REAL_DATA_VALIDATION.md).

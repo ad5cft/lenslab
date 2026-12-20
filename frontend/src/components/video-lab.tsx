@@ -27,9 +27,11 @@ import type {
   LabChart,
   LabContext,
   LabContextEstimate,
+  LabGraph,
   LabMeasurement,
   LabMode,
   LabSeries,
+  SavedAnalysisSummary,
   VideoLabResult,
   VideoRecord,
 } from "@/lib/types";
@@ -53,6 +55,7 @@ interface Point {
 }
 
 const PALETTE = ["#5eead4", "#7dd3fc", "#fbbf24", "#fb7185", "#c4b5fd", "#34d399"];
+const NEWTONIAN_CORE_RECIPES = ["velocity_time", "acceleration_time", "velocity_vs_s", "acceleration_vs_s"];
 
 const MODES: Array<{
   id: LabMode;
@@ -164,6 +167,9 @@ export function VideoLab() {
   const movedRef = React.useRef(false);
   const uploadPromiseRef = React.useRef<Promise<string> | null>(null);
   const uploadGenerationRef = React.useRef(0);
+  const userAdjustedRef = React.useRef(false);
+  const autoAppliedRef = React.useRef<string | null>(null);
+  const deepLinkHandledRef = React.useRef<string | null>(null);
 
   const [file, setFile] = React.useState<File | null>(null);
   const [uploadedVideoId, setUploadedVideoId] = React.useState<string | null>(null);
@@ -188,6 +194,8 @@ export function VideoLab() {
   const [contextError, setContextError] = React.useState<string | null>(null);
   const [activeChart, setActiveChart] = React.useState("");
   const [activeGraphRecipe, setActiveGraphRecipe] = React.useState("");
+  const [autoAppliedNote, setAutoAppliedNote] = React.useState<string | null>(null);
+  const [savedResult, setSavedResult] = React.useState(false);
   const [playing, setPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
   const [duration, setDuration] = React.useState(0);
@@ -232,6 +240,10 @@ export function VideoLab() {
   // Fetch advisory scene context once the video is uploaded and whenever the
   // user finishes drawing a selection.  Estimates remain explicitly advisory.
   React.useEffect(() => {
+    if (result) {
+      setContextLoading(false);
+      return;
+    }
     if (!uploadedVideoId) {
       setContext(null);
       setContextError(null);
@@ -262,14 +274,19 @@ export function VideoLab() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [uploadedVideoId, selection, selectionTime]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploadedVideoId, selection, selectionTime, result?.analysis_id]);
 
   const clearAnalysis = () => {
     setResult(null);
+    setSavedResult(false);
     setError(null);
     setBusyStage(null);
     setBusyProgress(null);
     setJobId(null);
+    if (typeof window !== "undefined" && window.location.search.includes("analysis_id=")) {
+      window.history.replaceState(null, "", "/lab");
+    }
   };
 
   const resetVideo = () => {
@@ -298,6 +315,9 @@ export function VideoLab() {
     setJobId(null);
     setActiveChart("");
     setActiveGraphRecipe("");
+    setAutoAppliedNote(null);
+    autoAppliedRef.current = null;
+    userAdjustedRef.current = false;
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -353,6 +373,9 @@ export function VideoLab() {
     setJobId(null);
     setActiveChart("");
     setActiveGraphRecipe("");
+    setAutoAppliedNote(null);
+    autoAppliedRef.current = null;
+    userAdjustedRef.current = false;
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -375,6 +398,7 @@ export function VideoLab() {
     setSelectionTime(0);
     setDraft(null);
     setResult(null);
+    setSavedResult(false);
     setContext(null);
     setContextError(null);
     setError(null);
@@ -383,29 +407,109 @@ export function VideoLab() {
     setJobId(null);
     setActiveChart("");
     setActiveGraphRecipe("");
+    setAutoAppliedNote(null);
+    autoAppliedRef.current = null;
+    userAdjustedRef.current = false;
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
+    if (typeof window !== "undefined" && window.location.search) {
+      window.history.replaceState(null, "", "/lab");
+    }
   };
 
-  // Deep-link from the sidebar/home recent list: /lab?video_id=...
+  const loadSavedAnalysis = React.useCallback(async (analysisId: string) => {
+    const record = await api<VideoLabResult>(`/v1/lab/analyses/${encodeURIComponent(analysisId)}`);
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    uploadGenerationRef.current += 1;
+    uploadPromiseRef.current = null;
+    autoAppliedRef.current = null;
+    userAdjustedRef.current = true;
+    const videoId = record.video_id;
+    setFile(null);
+    setUploadedVideoId(videoId);
+    setVideoSrc(videoId ? apiUrl(`/v1/videos/${videoId}/file`) : null);
+    setVideoName(record.source?.filename || videoId || record.analysis_id);
+    setNatural(null);
+    const bbox = record.selection?.bbox;
+    if (Array.isArray(bbox) && bbox.length === 4) {
+      setSelection({ x: Number(bbox[0]), y: Number(bbox[1]), w: Number(bbox[2]), h: Number(bbox[3]) });
+    } else {
+      setSelection(null);
+    }
+    setSelectionTime(Number(record.tracking?.start_time_s ?? 0) || 0);
+    setDraft(null);
+    setMode(record.mode ?? "motion");
+    setContext(record.context ?? null);
+    setContextError(null);
+    setContextLoading(false);
+    setError(null);
+    setBusyStage(null);
+    setBusyProgress(null);
+    setJobId(null);
+    setAutoAppliedNote(null);
+    setResult(record);
+    setSavedResult(true);
+    setActiveChart(record.charts?.[0]?.id ?? "");
+    const nextGraphs = record.graphs ?? [];
+    const focusGraph = nextGraphs.find(
+      (graph) => !NEWTONIAN_CORE_RECIPES.includes(graph.recipe_id) && graph.status === "computed",
+    ) ?? nextGraphs[0];
+    setActiveGraphRecipe(focusGraph?.recipe_id ?? "");
+    setPlaying(false);
+    setCurrentTime(Number(record.path?.[0]?.[0] ?? record.tracking?.start_time_s ?? 0) || 0);
+    setDuration(Number(record.source?.duration_s ?? 0) || 0);
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", `/lab?analysis_id=${encodeURIComponent(record.analysis_id)}`);
+    }
+  }, []);
+
+  // Deep-links: /lab?analysis_id=... reopens a saved result without rerunning
+  // anything; /lab?video_id=... resumes the latest saved analysis for a video.
   React.useEffect(() => {
     if (typeof window === "undefined") return;
-    const requested = new URLSearchParams(window.location.search).get("video_id");
-    if (!requested || uploadedVideoId === requested) return;
-    const existing = recentVideos.find((item) => item.video_id === requested);
-    if (existing) {
-      chooseRecent(existing);
-      return;
-    }
+    const params = new URLSearchParams(window.location.search);
+    const requestedAnalysis = params.get("analysis_id");
+    const requestedVideo = params.get("video_id");
+    const key = requestedAnalysis ? `a:${requestedAnalysis}` : requestedVideo ? `v:${requestedVideo}` : null;
+    if (!key || deepLinkHandledRef.current === key) return;
+    deepLinkHandledRef.current = key;
     let cancelled = false;
-    api<{ videos: VideoRecord[] }>("/v1/videos", { query: { limit: 200 } })
-      .then((response) => {
-        if (cancelled) return;
-        const found = (response.videos ?? []).find((item) => item.video_id === requested);
-        if (found) chooseRecent(found);
+    if (requestedAnalysis) {
+      loadSavedAnalysis(requestedAnalysis).catch((caught) => {
+        if (!cancelled) setError(caught instanceof Error ? caught.message : String(caught));
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (requestedVideo) {
+      const existing = recentVideos.find((item) => item.video_id === requestedVideo);
+      api<{ analyses: SavedAnalysisSummary[] }>("/v1/lab/analyses", {
+        query: { video_id: requestedVideo, limit: 1 },
       })
-      .catch(() => undefined);
+        .then(async (response) => {
+          if (cancelled) return;
+          const latest = response.analyses?.[0];
+          if (latest) {
+            await loadSavedAnalysis(latest.analysis_id);
+            return;
+          }
+          if (existing) {
+            chooseRecent(existing);
+            return;
+          }
+          const vids = await api<{ videos: VideoRecord[] }>("/v1/videos", { query: { limit: 200 } });
+          const found = (vids.videos ?? []).find((item) => item.video_id === requestedVideo);
+          if (found && !cancelled) chooseRecent(found);
+        })
+        .catch((caught) => {
+          if (!cancelled) setError(caught instanceof Error ? caught.message : String(caught));
+        });
+    }
     return () => {
       cancelled = true;
     };
@@ -424,6 +528,7 @@ export function VideoLab() {
   };
 
   const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    userAdjustedRef.current = true;
     const point = naturalPoint(event);
     if (!point) return;
     startRef.current = point;
@@ -636,6 +741,7 @@ export function VideoLab() {
 
   const applySuggestedMode = () => {
     if (!context) return;
+    userAdjustedRef.current = true;
     if (context.suggested_mode !== mode) {
       setMode(context.suggested_mode);
       clearAnalysis();
@@ -644,6 +750,7 @@ export function VideoLab() {
 
   const applySuggestedSelection = () => {
     if (!context || !videoRef.current) return;
+    userAdjustedRef.current = true;
     const bbox = context.suggested_bbox;
     const time = context.suggested_start_time_s ?? 0;
     if (context.suggested_mode !== mode) {
@@ -670,6 +777,47 @@ export function VideoLab() {
     setMassKg(String(Number(midpoint.toFixed(3))));
     if (result) clearAnalysis();
   };
+
+  // Automatically apply a confident, non-ambiguous context suggestion once per
+  // uploaded video when the user has not drawn a selection yet. This keeps a
+  // live-demo upload to two clicks (drop video -> Analyze) while the box and
+  // mode remain fully editable.
+  React.useEffect(() => {
+    if (!context || !natural || !uploadedVideoId || !videoRef.current) return;
+    if (result || busyStage || selection || userAdjustedRef.current) return;
+    if (context.requires_confirmation || context.confidence < 0.55) return;
+    const bbox = context.suggested_bbox;
+    if (!Array.isArray(bbox) || bbox.length !== 4) return;
+    const key = `${uploadedVideoId}:${context.suggested_mode}:${context.content_type}:${JSON.stringify(bbox)}:${context.suggested_start_time_s}`;
+    if (autoAppliedRef.current === key) return;
+    const next = clampRect(
+      { x: Number(bbox[0]), y: Number(bbox[1]), w: Number(bbox[2]), h: Number(bbox[3]) },
+      natural.width,
+      natural.height,
+    );
+    if (!Number.isFinite(next.w) || !Number.isFinite(next.h) || next.w < 4 || next.h < 4) return;
+    autoAppliedRef.current = key;
+    const time = Number(context.suggested_start_time_s ?? 0);
+    const safeTime = Number.isFinite(time) && time >= 0 ? time : 0;
+    setMode(context.suggested_mode);
+    setSelection(next);
+    setSelectionTime(safeTime);
+    if (safeTime > 0 && videoRef.current) {
+      videoRef.current.currentTime = safeTime;
+      setCurrentTime(safeTime);
+    }
+    setResult(null);
+    setError(null);
+    setBusyStage(null);
+    setBusyProgress(null);
+    setJobId(null);
+    setActiveChart("");
+    setActiveGraphRecipe("");
+    setAutoAppliedNote(
+      `Suggestion applied: ${context.suggested_mode} · ${context.content_type.replace(/_/g, " ")} ` +
+      `(${Math.round(context.confidence * 100)}% context confidence). Adjust the box if needed, then press Analyze.`,
+    );
+  }, [context, natural, uploadedVideoId, result, busyStage, selection]);
 
   const analyze = async () => {
     if (!natural || !videoSrc) return;
@@ -728,9 +876,18 @@ export function VideoLab() {
       }
       const response = await api<VideoLabResult>(`/v1/lab/jobs/${created.id}/result`);
       setResult(response);
+      setSavedResult(true);
+      if (typeof window !== "undefined") {
+        window.history.replaceState(null, "", `/lab?analysis_id=${encodeURIComponent(response.analysis_id)}`);
+        window.dispatchEvent(new Event("lenslab:analyses-updated"));
+      }
       if (response.context) setContext(response.context);
       setActiveChart(response.charts[0]?.id ?? "");
-      setActiveGraphRecipe(response.graphs?.[0]?.recipe_id ?? "");
+      const nextGraphs = response.graphs ?? [];
+      const focusGraph = nextGraphs.find(
+        (graph) => !NEWTONIAN_CORE_RECIPES.includes(graph.recipe_id) && graph.status === "computed",
+      ) ?? nextGraphs[0];
+      setActiveGraphRecipe(focusGraph?.recipe_id ?? "");
       setBusyStage(null);
       setBusyProgress(null);
       const startTime = response.path[0]?.[0] ?? selectionTime;
@@ -798,22 +955,45 @@ export function VideoLab() {
     return chartDefinition.markers.map((x) => ({ x }));
   }, [chartDefinition]);
 
-  const activeGraph = React.useMemo(() => {
-    if (!result?.graphs || result.graphs.length === 0) return null;
-    return result.graphs.find((graph) => graph.recipe_id === activeGraphRecipe) ?? result.graphs[0];
-  }, [result, activeGraphRecipe]);
+  const graphList = React.useMemo(() => result?.graphs ?? [], [result]);
 
-  const graphSeek = React.useMemo(() => {
-    if (!activeGraph) return undefined;
-    const timeAxis = activeGraph.x_unit === "s" && activeGraph.x_label.toLowerCase().includes("time");
-    if (!timeAxis || activeGraph.status !== "computed") return undefined;
+  const featuredGraphs = React.useMemo(() => {
+    if (!result || graphList.length === 0) return [];
+    if (result.mode === "motion") {
+      return NEWTONIAN_CORE_RECIPES
+        .map((recipeId) => graphList.find((graph) => graph.recipe_id === recipeId && graph.status === "computed"))
+        .filter((graph): graph is LabGraph => Boolean(graph));
+    }
+    return graphList.filter((graph) => graph.status === "computed" && graph.recommended).slice(0, 4);
+  }, [result, graphList]);
+
+  const otherGraphs = React.useMemo(
+    () => graphList.filter((graph) => !featuredGraphs.some((featured) => featured.recipe_id === graph.recipe_id)),
+    [graphList, featuredGraphs],
+  );
+
+  const activeGraph = React.useMemo(() => {
+    if (otherGraphs.length === 0) return null;
+    return (
+      otherGraphs.find((graph) => graph.recipe_id === activeGraphRecipe) ??
+      otherGraphs.find((graph) => graph.status === "computed") ??
+      otherGraphs[0]
+    );
+  }, [otherGraphs, activeGraphRecipe]);
+
+  const seekForGraph = React.useCallback((graph: LabGraph | null) => {
+    if (!graph) return undefined;
+    const timeAxis = graph.x_unit === "s" && graph.x_label.toLowerCase().includes("time");
+    if (!timeAxis || graph.status !== "computed") return undefined;
     return (x: number) => {
       const video = videoRef.current;
       const next = Math.max(0, Math.min(duration || x, x));
       if (video) video.currentTime = next;
       setCurrentTime(next);
     };
-  }, [activeGraph, duration]);
+  }, [duration]);
+
+  const graphSeek = React.useMemo(() => seekForGraph(activeGraph), [activeGraph, seekForGraph]);
 
   const selectedMode = MODES.find((item) => item.id === mode) ?? MODES[0];
   const SelectedModeIcon = selectedMode.icon;
@@ -856,6 +1036,13 @@ export function VideoLab() {
     URL.revokeObjectURL(url);
   };
 
+  const motionModel = result?.motion_model ?? null;
+  const credibleArcs = (motionModel?.arc_fits ?? []).filter((arc) => arc.fit_credible !== false);
+  const oscillationResult = result?.domain_results?.physics_oscillation as
+    | { models?: Array<Record<string, unknown>> }
+    | undefined;
+  const oscillationModel = oscillationResult?.models?.[0];
+
   return (
     <div className="mx-auto w-full max-w-6xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -864,7 +1051,14 @@ export function VideoLab() {
             <Film className="size-4.5" />
           </div>
           <div>
-            <h1 className="text-xl font-semibold tracking-tight text-white">Video Lab</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-semibold tracking-tight text-white">Video Lab</h1>
+              {savedResult && result ? (
+                <span className="rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-emerald-300">
+                  Saved
+                </span>
+              ) : null}
+            </div>
             <p className="text-[11px] text-white/40">Upload · select · measure · graph · reconstruct</p>
           </div>
         </div>
@@ -942,10 +1136,30 @@ export function VideoLab() {
         </div>
       ) : null}
 
+      {autoAppliedNote ? (
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-[#7db4ff]/25 bg-[#7db4ff]/[0.06] px-4 py-2.5 text-xs leading-relaxed text-[#b7d0ff]">
+          <span className="inline-flex items-start gap-2">
+            <Sparkles className="mt-0.5 size-3.5 shrink-0" />
+            {autoAppliedNote}
+          </span>
+          <button
+            type="button"
+            onClick={() => setAutoAppliedNote(null)}
+            className="shrink-0 opacity-60 transition-opacity hover:opacity-100"
+            aria-label="Dismiss suggestion note"
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
       {videoSrc ? (
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.75fr)]">
           <div className="space-y-3">
-            <div className="overflow-hidden rounded-2xl border bg-black/80 shadow-2xl shadow-black/30">
+            <div
+              className="mx-auto w-full overflow-hidden rounded-2xl border bg-black/80 shadow-2xl shadow-black/30"
+              style={natural ? { maxWidth: `calc(50vh * ${natural.width} / ${natural.height})` } : undefined}
+            >
               <div
                 className="relative w-full bg-black"
                 style={natural ? { aspectRatio: `${natural.width} / ${natural.height}` } : { minHeight: 320 }}
@@ -1110,6 +1324,7 @@ export function VideoLab() {
                         key={`${candidate.mode}-${candidate.content_type}`}
                         type="button"
                         onClick={() => {
+                          userAdjustedRef.current = true;
                           setMode(candidate.mode);
                           clearAnalysis();
                         }}
@@ -1211,6 +1426,7 @@ export function VideoLab() {
                       key={item.id}
                       type="button"
                       onClick={() => {
+                        userAdjustedRef.current = true;
                         setMode(item.id);
                         clearAnalysis();
                       }}
@@ -1395,7 +1611,7 @@ export function VideoLab() {
         </div>
       ) : null}
 
-      {result && (result.graphs?.length ?? 0) > 0 ? (
+      {result && graphList.length > 0 ? (
         <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
           <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -1416,44 +1632,85 @@ export function VideoLab() {
                 ) : null}
               </div>
               <p className="mt-1 text-[10px] text-white/35">
-                The AI picks recipe families; every plotted value is computed locally from the tracked series. Click a time-axis graph to seek the video.
+                The AI selects recipe families; every plotted value is computed locally on CPU from the tracked series and ballistic fits. Click a time-axis graph to seek the video.
               </p>
             </div>
             <span className="text-[10px] text-white/35">
               {result.source.width}×{result.source.height} · {result.source.fps ? formatNumber(result.source.fps, 2) : "—"} fps
             </span>
           </div>
-          <div className="mb-3 flex flex-wrap gap-1.5">
-            {(result.graphs ?? []).map((graph) => (
-              <button
-                key={graph.recipe_id}
-                type="button"
-                onClick={() => setActiveGraphRecipe(graph.recipe_id)}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] transition-colors",
-                  activeGraph?.recipe_id === graph.recipe_id
-                    ? "border-[#7db4ff]/45 bg-[#7db4ff]/10 text-[#b7d0ff]"
-                    : graph.status === "indeterminate"
-                      ? "border-transparent text-white/30 hover:bg-white/[0.04] hover:text-white/55"
-                      : "border-transparent text-white/50 hover:bg-white/[0.04] hover:text-white/85",
-                )}
-                title={graph.title}
-              >
-                {graph.recommended ? <span className="size-1.5 rounded-full bg-[#7db4ff]" /> : null}
-                {graph.short_label}
-                {graph.status === "indeterminate" ? <span className="text-[9px] opacity-60">n/a</span> : null}
-              </button>
-            ))}
-          </div>
-          {activeGraph ? <ScientificPlot graph={activeGraph} height={330} onSeek={graphSeek} /> : null}
-          <details className="mt-2 text-[10px] text-white/35">
-            <summary className="cursor-pointer select-none hover:text-white/60">All graph recipes &amp; why mass-dependent plots may be indeterminate</summary>
+
+          {featuredGraphs.length > 0 ? (
+            <div>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[10px] font-medium uppercase tracking-[0.16em] text-white/35">
+                  {result.mode === "motion" ? "Core Newtonian kinematics · v–t · a–t · v–s · a–s" : "Recommended graphs"}
+                </div>
+                <div className="text-[10px] text-white/30">{featuredGraphs.length} computed locally</div>
+              </div>
+              <div className={cn("grid gap-3", featuredGraphs.length > 1 && "lg:grid-cols-2")}>
+                {featuredGraphs.map((graph) => (
+                  <ScientificPlot
+                    key={graph.recipe_id}
+                    graph={graph}
+                    height={result.mode === "motion" ? 270 : 285}
+                    onSeek={seekForGraph(graph)}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {otherGraphs.length > 0 ? (
+            <div className={cn(featuredGraphs.length > 0 && "mt-4")}>
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[10px] font-medium uppercase tracking-[0.16em] text-white/35">
+                  More scientific graphs
+                </div>
+                <span className="text-[10px] text-white/30">
+                  {result.mode === "motion" ? "position, phase portrait, energy/momentum, fit residuals & oscillation" : "additional recipes"}
+                </span>
+              </div>
+              <div className="mb-3 flex flex-wrap gap-1.5">
+                {otherGraphs.map((graph) => (
+                  <button
+                    key={graph.recipe_id}
+                    type="button"
+                    onClick={() => setActiveGraphRecipe(graph.recipe_id)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] transition-colors",
+                      activeGraph?.recipe_id === graph.recipe_id
+                        ? "border-[#7db4ff]/45 bg-[#7db4ff]/10 text-[#b7d0ff]"
+                        : graph.status === "indeterminate"
+                          ? "border-transparent text-white/30 hover:bg-white/[0.04] hover:text-white/55"
+                          : "border-transparent text-white/50 hover:bg-white/[0.04] hover:text-white/85",
+                    )}
+                    title={graph.title}
+                  >
+                    {graph.recommended ? <span className="size-1.5 rounded-full bg-[#7db4ff]" /> : null}
+                    {graph.short_label}
+                    {graph.status === "indeterminate" ? <span className="text-[9px] opacity-60">n/a</span> : null}
+                  </button>
+                ))}
+              </div>
+              {activeGraph ? <ScientificPlot graph={activeGraph} height={330} onSeek={graphSeek} /> : null}
+            </div>
+          ) : null}
+
+          <details className="mt-3 text-[10px] text-white/35">
+            <summary className="cursor-pointer select-none hover:text-white/60">
+              All graph recipes &amp; why mass-dependent plots may be indeterminate
+            </summary>
             <div className="mt-2 grid gap-1 sm:grid-cols-2">
-              {(result.graphs ?? []).map((graph) => (
+              {graphList.map((graph) => (
                 <button
                   key={`all-${graph.recipe_id}`}
                   type="button"
-                  onClick={() => setActiveGraphRecipe(graph.recipe_id)}
+                  onClick={() => {
+                    if (!featuredGraphs.some((featured) => featured.recipe_id === graph.recipe_id)) {
+                      setActiveGraphRecipe(graph.recipe_id);
+                    }
+                  }}
                   className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-1.5 text-left text-[10px] text-white/45 transition-colors hover:text-white/80"
                 >
                   <span>{graph.title}</span>
@@ -1510,6 +1767,136 @@ export function VideoLab() {
               }
             />
           ) : null}
+        </div>
+      ) : null}
+
+      {motionModel ? (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex size-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
+                  <Activity className="size-3.5" />
+                </div>
+                <h2 className="text-sm font-semibold tracking-tight text-white/90">Newtonian physics model</h2>
+                <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[9px] text-white/45">
+                  {motionModel.coordinate_frame === "planar_calibrated" ? "calibrated planar frame" : "image pixel frame"}
+                </span>
+                {motionModel.gravity_fit ? (
+                  <span className="rounded-full border border-emerald-400/20 bg-emerald-400/10 px-2 py-0.5 text-[9px] text-emerald-200">
+                    free-flight fits credible
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-1 text-[10px] leading-relaxed text-white/35">
+                Per-arc ballistic fits model each free-flight segment as y(t) = y₀ + v_y0·t + ½a_y t² (image y increases downward); velocity is the local quadratic derivative with fit windows clamped at impacts.
+              </p>
+            </div>
+            {typeof motionModel.smoothing?.algorithm_version === "string" ? (
+              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[9px] text-white/35">
+                {String(motionModel.smoothing.algorithm_version)}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
+              <div className="text-[10px] uppercase tracking-wide text-white/35">Fitted |a| (free flight)</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-white/90">
+                {motionModel.gravity_fit?.value !== undefined
+                  ? formatNumber(motionModel.gravity_fit.value, Math.abs(motionModel.gravity_fit.value) >= 100 ? 1 : 3)
+                  : "—"}
+              </div>
+              <div className="mt-0.5 text-[10px] text-white/40">
+                {String(motionModel.gravity_fit?.unit ?? motionModel.acceleration_unit ?? "px/s²")}
+                {motionModel.gravity_fit?.r_squared_median !== undefined
+                  ? ` · median R² ${formatNumber(motionModel.gravity_fit.r_squared_median, 3)}`
+                  : ""}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
+              <div className="text-[10px] uppercase tracking-wide text-white/35">Credible free-flight arcs</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-white/90">
+                {motionModel.gravity_fit?.arc_count ?? credibleArcs.length}
+              </div>
+              <div className="mt-0.5 text-[10px] text-white/40">
+                {motionModel.bounce_times_s?.length ?? 0} impact candidates detected
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
+              <div className="text-[10px] uppercase tracking-wide text-white/35">Restitution (fit)</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-white/90">
+                {motionModel.restitution_fit?.value !== undefined
+                  ? formatNumber(motionModel.restitution_fit.value, 3)
+                  : "—"}
+              </div>
+              <div className="mt-0.5 text-[10px] text-white/40">
+                {motionModel.restitution_fit?.count
+                  ? `post/pre vertical speed · ${motionModel.restitution_fit.count} impact(s)`
+                  : "requires two credible arcs around an impact"}
+              </div>
+            </div>
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
+              <div className="text-[10px] uppercase tracking-wide text-white/35">Track cleaning &amp; smoothing</div>
+              <div className="mt-1 text-sm font-medium tabular-nums text-white/85">
+                {Number(motionModel.outlier_cleaning?.repaired_count ?? 0)} spike(s) repaired
+              </div>
+              <div className="mt-0.5 text-[10px] leading-relaxed text-white/40">
+                v window {String(motionModel.smoothing?.velocity_window_samples ?? "—")} samples · a window{" "}
+                {String(motionModel.smoothing?.acceleration_window_samples ?? "—")} samples
+              </div>
+            </div>
+          </div>
+
+          {credibleArcs.length > 0 ? (
+            <div className="mt-3 overflow-x-auto rounded-xl border border-white/[0.06] bg-[#101013]">
+              <table className="w-full min-w-[620px] text-left text-[11px]">
+                <thead className="border-b border-white/[0.06] text-[9px] uppercase tracking-wider text-white/35">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Arc</th>
+                    <th className="px-3 py-2 font-medium">Flight window</th>
+                    <th className="px-3 py-2 font-medium">|a_y| fit</th>
+                    <th className="px-3 py-2 font-medium">R²</th>
+                    <th className="px-3 py-2 font-medium">Horizontal v</th>
+                    <th className="px-3 py-2 font-medium">Residual RMS</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {credibleArcs.slice(0, 10).map((arc) => (
+                    <tr key={arc.arc_index} className="border-b border-white/[0.04] last:border-0">
+                      <td className="px-3 py-2 font-mono text-white/60">#{arc.arc_index}</td>
+                      <td className="px-3 py-2 font-mono text-white/55">
+                        {arc.start_time_s.toFixed(2)}–{arc.end_time_s.toFixed(2)} s
+                      </td>
+                      <td className="px-3 py-2 font-mono text-white/85">
+                        {formatNumber(arc.gravity_magnitude, 1)} {arc.acceleration_unit}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-emerald-300/80">{formatNumber(arc.r_squared_y, 3)}</td>
+                      <td className="px-3 py-2 font-mono text-white/55">
+                        {formatNumber(arc.velocity_x_mean, 1)} {arc.speed_unit}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-white/45">
+                        {formatNumber(arc.residual_rms, 2)} {motionModel.length_unit ?? ""}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : oscillationModel ? (
+            <div className="mt-3 rounded-xl border border-white/[0.06] bg-[#101013] px-3 py-2.5 text-[11px] text-white/55">
+              Periodic/oscillatory motion detected — ballistic arc fitting was suppressed. Dominant sinusoid period{" "}
+              {oscillationModel.period !== undefined ? `${formatNumber(Number(oscillationModel.period), 3)} s` : "unresolved"}
+              {oscillationModel.r_squared !== undefined
+                ? ` · fit R² ${formatNumber(Number(oscillationModel.r_squared), 3)}`
+                : ""}
+              .
+            </div>
+          ) : (
+            <div className="mt-3 rounded-xl border border-dashed border-white/[0.07] bg-white/[0.02] px-3 py-2.5 text-[11px] text-white/40">
+              No credible free-flight arc was resolved yet. For a bouncing ball, record a clip with at least one visible impact and free flight; for an oscillator, the periodic sinusoid model is used instead.
+            </div>
+          )}
         </div>
       ) : null}
 

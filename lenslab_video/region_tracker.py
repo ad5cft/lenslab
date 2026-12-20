@@ -595,6 +595,24 @@ def track_selected_region(
                 )
                 if color_component is not None and color_component["area"] > max_frame_area * 0.65:
                     color_component = None
+                if color_component is not None and mode == "motion":
+                    # Reject thin, elongated or wildly resized colour components
+                    # (e.g. a floor edge or shadow line) that can otherwise win
+                    # by long extent during fast motion.
+                    cbx, cby, cbw, cbh = color_component["bbox"]
+                    ref_short = max(1.0, float(min(previous_bbox[2], previous_bbox[3])))
+                    ref_long = max(1.0, float(max(previous_bbox[2], previous_bbox[3])))
+                    aspect = float(cbw) / max(1.0, float(cbh))
+                    ref_aspect = float(previous_bbox[2]) / max(1.0, float(previous_bbox[3]))
+                    thin = min(cbw, cbh) < 0.22 * ref_short
+                    oversized = max(cbw, cbh) > 2.8 * ref_long
+                    distorted = aspect > max(4.5, 3.2 * ref_aspect) or aspect < min(0.22, 0.32 * ref_aspect)
+                    touches_edge = (
+                        (cbx <= search_left + 1 and cbw > 0.8 * max(1, search_right - search_left))
+                        or (cby <= search_top + 1 and cbh > 0.8 * max(1, search_bottom - search_top))
+                    )
+                    if thin or oversized or distorted or touches_edge:
+                        color_component = None
             color_valid = color_component is not None
 
         if mode in ("growth", "color") and not color_valid:

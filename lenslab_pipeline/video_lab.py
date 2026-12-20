@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,14 @@ from .vision_context import estimate_observation_context
 from lenslab_3d import reconstruct_video_world3d
 from lenslab_evidence import attach_common_evidence
 from lenslab_graphs import build_video_lab_graphs, local_graph_selection
+from lenslab_kinematics import (
+    KINEMATICS_ALGORITHM_VERSION,
+    clean_track_outliers,
+    compute_arc_fits,
+    detect_bounces,
+    merge_bounce_times,
+    smooth_kinematics,
+)
 
 from .pipeline import _analyze_track, _validate_calibration
 
@@ -195,6 +204,103 @@ def _count_video_frames(path: Path) -> int:
         count += 1
     capture.release()
     return count
+
+
+def format_number_g(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(number):
+        return "—"
+    return f"{number:.4g}"
+
+
+def _fit_logistic_growth(
+    times: np.ndarray,
+    areas: np.ndarray,
+    *,
+    area_unit: str = "px²",
+) -> dict[str, Any] | None:
+    """Fit a logistic S-curve A(t)=K/(1+exp(-r(t-t_mid))) when SciPy is present.
+
+    Plant timelapses commonly saturate; an exponential-only model can hide a
+    clean sigmoid. This optional fit is reported alongside the exponential
+    model and is never substituted silently for it.
+    """
+    times = np.asarray(times, dtype=np.float64)
+    areas = np.asarray(areas, dtype=np.float64)
+    if len(times) < 8 or len(times) != len(areas) or float(np.max(areas)) <= 0.0:
+        return None
+    try:
+        from scipy.optimize import curve_fit
+    except Exception:  # noqa: BLE001 - SciPy is optional
+        return None
+    t0 = float(times[0])
+    span = max(1e-6, float(times[-1] - times[0]))
+    t_rel = times - t0
+    positive = areas[areas > 0]
+    if positive.size < 8:
+        return None
+    y_max = float(np.max(areas))
+    y_min = float(np.min(areas))
+    if y_max <= y_min * 1.05:
+        return None
+    half_target = 0.5 * (y_min + y_max)
+    half_candidates = np.where(areas >= half_target)[0]
+    t_mid0 = float(t_rel[half_candidates[0]]) if half_candidates.size else 0.5 * span
+    r0 = max(1e-4, 5.0 / span)
+
+    def model(t: np.ndarray, capacity: float, rate: float, midpoint: float) -> np.ndarray:
+        exponent = np.clip(-rate * (t - midpoint), -60.0, 60.0)
+        return capacity / (1.0 + np.exp(exponent))
+
+    try:
+        parameters, _ = curve_fit(
+            model,
+            t_rel,
+            areas,
+            p0=[y_max * 1.12, r0, t_mid0],
+            bounds=(
+                [y_max * 0.8, 1e-5, -2.0 * span],
+                [y_max * 8.0, 1e3, 3.0 * span],
+            ),
+            maxfev=20000,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    capacity, rate, midpoint_rel = [float(value) for value in parameters]
+    predicted = model(t_rel, capacity, rate, midpoint_rel)
+    residual = areas - predicted
+    sst = float(np.sum((areas - float(np.mean(areas))) ** 2))
+    r_squared = 1.0 - float(np.sum(residual ** 2)) / sst if sst > 1e-12 else 0.0
+    if not math.isfinite(r_squared):
+        return None
+    dense_t = np.linspace(0.0, span, 60)
+    dense_pred = model(dense_t, capacity, rate, midpoint_rel)
+    dense_rate = rate * dense_pred * (1.0 - dense_pred / capacity)
+    return {
+        "model": "logistic_growth",
+        "equation": f"A(t) = K / (1 + exp(-r (t - t_mid))), K={capacity:.6g} {area_unit}, r={rate:.6g} 1/s",
+        "carrying_capacity": round(capacity, 6),
+        "carrying_capacity_unit": area_unit,
+        "growth_rate_r": round(rate, 8),
+        "inflection_time_s": round(t0 + midpoint_rel, 6),
+        "max_growth_rate": round(rate * capacity / 4.0, 6),
+        "max_growth_rate_unit": f"{area_unit}/s",
+        "r_squared": round(r_squared, 6),
+        "residual_rms": round(float(np.sqrt(np.mean(residual ** 2))), 6),
+        "observation_count": int(len(times)),
+        "fit_points": [
+            [round(float(t0 + t), 6), round(float(value), 6)]
+            for t, value in zip(dense_t.tolist(), dense_pred.tolist())
+        ],
+        "rate_fit_points": [
+            [round(float(t0 + t), 6), round(float(value), 6)]
+            for t, value in zip(dense_t.tolist(), dense_rate.tolist())
+        ],
+        "provenance": {"fit": "scipy_curve_fit_unweighted_least_squares_logistic"},
+    }
 
 
 def _unit_context(calibration: dict[str, float] | None) -> tuple[float, str, str, str, str, str]:
@@ -950,14 +1056,78 @@ def analyze_video_lab(
         ])
 
     if mode == "motion":
-        vx = _derivative_series(times, xs)
-        vy = _derivative_series(times, ys)
-        ax = _second_derivative_series(times, xs)
-        ay = _second_derivative_series(times, ys)
+        cleaned_x, cleaned_y, outlier_info = clean_track_outliers(times, xs, ys)
+        if outlier_info.get("repaired_count", 0) > 0:
+            repaired_indices = set(outlier_info.get("repaired_indices", []))
+            xs, ys = cleaned_x, cleaned_y
+            samples = [
+                replace(sample, x_px=float(xs[index]), y_px=float(ys[index]))
+                if index in repaired_indices else sample
+                for index, sample in enumerate(samples)
+            ]
+            warnings.append(
+                f"repaired {outlier_info['repaired_count']} isolated tracker spike(s) before kinematic fitting"
+            )
+        # Run the mechanics kernel first for arc/bounce hypotheses and the
+        # evidence-linked envelope.
+        tracking_result = track.to_tracking_result()
+        envelope, arcs, derived = _analyze_track(
+            tracking_result,
+            source_id=path.name,
+            analysis_id=analysis_id,
+            calibration=calibration,
+            segment_arcs=True,
+            use_rust=use_rust,
+        )
+        extra["mechanics_envelope"] = envelope
+
+        # Detect oscillatory motion before ballistic fitting so a pendulum is
+        # never forced into free-fall/bounce interpretations.
+        strong_oscillation = False
+        best_oscillation: dict[str, Any] | None = None
+        best_r2 = -1.0
+        best_axis: str | None = None
+        try:
+            for axis_name, coordinate in (("x", xs * length_scale), ("y", ys * length_scale)):
+                if len(times) < 8:
+                    continue
+                oscillation = analyze_domain(
+                    "physics", "oscillation",
+                    input_spec={"type": "series", "x": times.tolist(), "y": coordinate.tolist()},
+                    parameters={"x_label": "s", "y_label": length_unit, "confidence_level": 0.95},
+                    analysis_id=f"{analysis_id}-osc-{axis_name}",
+                )
+                model = (oscillation.get("models") or [{}])[0]
+                r2 = model.get("r_squared")
+                if r2 is not None and float(r2) > best_r2:
+                    best_r2 = float(r2)
+                    best_oscillation = oscillation
+                    best_axis = axis_name
+            if best_oscillation is not None and best_r2 >= 0.6:
+                strong_oscillation = True
+        except DomainError as error:
+            warnings.append(f"oscillation check skipped: {error}")
+
+        kernel_bounces = list(derived.get("bounce_times_s") or [])
+        if strong_oscillation:
+            trajectory_bounces: list[float] = []
+            bounce_times: list[float] = []
+        else:
+            trajectory_bounces = detect_bounces(times, ys)
+            bounce_times = merge_bounce_times(trajectory_bounces, kernel_bounces)
+
+        # Time-aware Savitzky-Golay-like derivatives. Fit windows are clamped
+        # at impact times so a bounce velocity jump is not smoothed away.
+        kinematics = smooth_kinematics(
+            times, xs, ys,
+            break_times=[] if strong_oscillation else bounce_times,
+        )
+        vx = kinematics["vx"]
+        vy = kinematics["vy"]
+        ax = kinematics["ax"]
+        ay = kinematics["ay"]
         speed = np.hypot(vx, vy)
         acceleration = np.hypot(ax, ay)
-        # Local quadratic derivatives can amplify a single noisy frame; keep
-        # the chart but also summarise robustly (peak and median).
         speed_display = speed * length_scale
         acceleration_display = acceleration * length_scale
         has_mass = mass is not None
@@ -986,51 +1156,80 @@ def analyze_video_lab(
                 _series("momentum_y", "Vertical momentum", momentum_unit, times, momentum_y),
                 _series("kinetic_energy", "Kinetic energy", energy_unit, times, kinetic_energy),
             ])
-        # Run the existing mechanics kernel for bounce hypotheses, gravity,
-        # restitution and an evidence-linked envelope.
-        tracking_result = track.to_tracking_result()
-        envelope, arcs, derived = _analyze_track(
-            tracking_result,
-            source_id=path.name,
-            analysis_id=analysis_id,
-            calibration=calibration,
-            segment_arcs=True,
-            use_rust=use_rust,
-        )
-        extra["mechanics_envelope"] = envelope
-        bounce_times = list(derived.get("bounce_times_s") or [])
-        for bounce_index, bounce_time in enumerate(bounce_times):
+
+        for bounce_index, bounce_time in enumerate(bounce_times if not strong_oscillation else []):
             events.append({
                 "id": f"bounce-{bounce_index + 1}",
                 "type": "bounce",
                 "time_s": float(bounce_time),
-                "status": "estimated",
+                "status": "provisional",
             })
+
+        if not strong_oscillation and len(times) >= 6:
+            physics_model = compute_arc_fits(
+                times, xs, ys, bounce_times,
+                length_scale=length_scale,
+                length_unit=length_unit,
+                speed_unit=speed_unit,
+                acceleration_unit=acceleration_unit,
+            )
+        else:
+            physics_model = {
+                "arc_fits": [],
+                "gravity_fit": None,
+                "restitution_fit": None,
+                "bounce_times_s": [],
+            }
+        motion_model: dict[str, Any] = {
+            **physics_model,
+            "outlier_cleaning": outlier_info,
+            "smoothing": kinematics["metadata"],
+            "coordinate_frame": "planar_calibrated" if calibration is not None else "image_pixels",
+            "length_unit": length_unit,
+            "speed_unit": speed_unit,
+            "acceleration_unit": acceleration_unit,
+            "algorithm_version": "lenslab_kinematics.v1",
+        }
+        extra["motion_model"] = motion_model
+
         peak_speed = float(np.max(speed_display)) if speed_display.size else None
         peak_acceleration = float(np.max(acceleration_display)) if acceleration_display.size else None
         peak_momentum = float(np.max(momentum)) if (has_mass and momentum.size) else None
         peak_energy = float(np.max(kinetic_energy)) if (has_mass and kinetic_energy.size) else None
         median_speed = float(np.median(speed_display)) if speed_display.size else None
         mass_origins = {"mass_kg": "user_supplied" if has_mass else "unidentifiable"}
+        smoothing_note = (
+            f"time-aware local quadratic smoothing "
+            f"(v window {kinematics['metadata']['velocity_window_samples']} samples, "
+            f"a window {kinematics['metadata']['acceleration_window_samples']} samples)"
+        )
         measurements.extend([
             _measurement(
                 "peak-speed", "Peak speed", peak_speed, speed_unit,
-                note="local quadratic derivative of the tracked centre (±2 frames)" if median_speed is None else "smoothed centre velocity",
-                method="local_quadratic_derivative_of_tracked_centre",
-                limitations=["depends on tracker accuracy and frame rate", "peak values are sensitive to single-frame jumps"],
+                note=smoothing_note,
+                method="segmented_local_quadratic_derivative_of_tracked_centre",
+                limitations=[
+                    "depends on tracker accuracy and frame rate",
+                    "peak values are sensitive to residual tracking jitter",
+                ],
                 parameter_origins={"length_scale": "instrument_calibrated" if calibration else "unidentifiable"},
             ),
             _measurement(
                 "peak-acceleration", "Peak acceleration", peak_acceleration, acceleration_unit,
-                method="second_local_quadratic_derivative_of_tracked_centre",
-                limitations=["impact/bounce frames can dominate the peak", "pixel-space unless calibrated"],
+                note=smoothing_note,
+                method="segmented_local_quadratic_second_derivative",
+                limitations=[
+                    "impact/bounce frames can dominate the peak",
+                    "free-flight arc acceleration fits are more robust than this instantaneous peak",
+                    "pixel-space unless calibrated",
+                ],
                 parameter_origins={"length_scale": "instrument_calibrated" if calibration else "unidentifiable"},
             ),
             _measurement(
                 "peak-momentum", "Peak |momentum|", peak_momentum, momentum_unit,
                 note=(f"mass = {mass:g} kg supplied by user; vector series p_x,p_y included" if has_mass
                       else "mass not supplied: momentum p = m v is indeterminate"),
-                method="mass_times_local_quadratic_velocity" if has_mass else "not_computed_missing_mass",
+                method="mass_times_smoothed_velocity" if has_mass else "not_computed_missing_mass",
                 status="estimated" if has_mass else "indeterminate",
                 limitations=["momentum requires a known constant mass m; without it the quantity is indeterminate",
                              "direction is preserved in momentum_x/momentum_y series when computed"],
@@ -1051,34 +1250,62 @@ def analyze_video_lab(
         if not has_mass:
             warnings.append("mass not supplied; momentum, impulse and kinetic energy were not fabricated and are reported as indeterminate")
             limitations.append("mass is a required external parameter for momentum/energy; no default mass was assumed")
+
         confirmed = int(derived.get("confirmed_bounce_count") or 0)
         provisional = int(derived.get("provisional_bounce_count") or 0)
+        gravity_fit = physics_model.get("gravity_fit")
         gravity_px = derived.get("gravity_px_s2_median")
-        if gravity_px is not None:
+        if gravity_fit is not None and gravity_fit.get("value") is not None:
+            measurements.append(_measurement(
+                "gravity", "Gravity (free-flight fit)", float(gravity_fit["value"]), acceleration_unit,
+                note=(
+                    f"{gravity_fit['arc_count']} free-flight arc(s); duration-weighted median; "
+                    f"median quadratic R² {gravity_fit['r_squared_median']:.3f}; "
+                    "image y is downward (magnitude reported)"
+                ),
+                method="per_arc_ballistic_quadratic_fit_weighted_median",
+                limitations=[
+                    "requires visible free-flight arcs unaffected by hands/occlusion",
+                    "not a calibrated physical constant unless spatial scale is entered",
+                ],
+            ))
+        elif gravity_px is not None and not strong_oscillation:
             gravity_value = float(gravity_px) * (meters_per_pixel if meters_per_pixel is not None else 1.0)
             measurements.append(_measurement(
                 "gravity", "Gravity (fit)", gravity_value, acceleration_unit,
-                note="median per-arc ballistic acceleration",
+                note="median per-arc ballistic acceleration (kernel fallback)",
                 method="per_arc_ballistic_quadratic_fit",
                 limitations=["requires visible free-flight arcs", "not a calibrated physical constant unless scale is entered"],
             ))
-        if confirmed + provisional > 0:
+        if confirmed + provisional > 0 or bounce_times:
+            bounce_count_value = len(bounce_times) if bounce_times else confirmed + provisional
             measurements.append(_measurement(
-                "bounce-count", "Bounces", confirmed + provisional, "events",
-                note=f"{confirmed} confirmed · {provisional} provisional",
-                method="kernel_arc_bounce_detection",
-                limitations=["bounce events are statistical event hypotheses, not ground truth"],
+                "bounce-count", "Impact candidates", bounce_count_value, "events",
+                note=(
+                    f"{len(bounce_times)} detected trajectory/kernel impacts"
+                    + (f" ({confirmed} kernel-confirmed, {provisional} provisional)" if confirmed + provisional else "")
+                ),
+                method="trajectory_maxima_and_kernel_arc_hypotheses",
+                limitations=["impact events are statistical event candidates, not ground truth contact times"],
             ))
-        restitution = derived.get("coefficient_of_restitution_median")
-        if restitution is not None:
+        restitution_fit = physics_model.get("restitution_fit")
+        restitution_kernel = derived.get("coefficient_of_restitution_median")
+        if restitution_fit is not None and restitution_fit.get("value") is not None:
             measurements.append(_measurement(
-                "restitution", "Restitution", float(restitution), "ratio",
-                note="post-impact / pre-impact vertical speed",
+                "restitution", "Restitution (fit)", float(restitution_fit["value"]), "ratio",
+                note=f"post/pre-impact fitted vertical speed ratio over {restitution_fit['count']} impact(s)",
+                method="fitted_pre_post_impact_vertical_speed_ratio",
+                limitations=["derived from fitted arcs in the clip; sensitive to impact timing and few bounces"],
+            ))
+        elif restitution_kernel is not None:
+            measurements.append(_measurement(
+                "restitution", "Restitution", float(restitution_kernel), "ratio",
+                note="post-impact / pre-impact vertical speed (kernel estimate)",
                 method="local_pre_post_impact_vertical_speed_ratio",
                 limitations=["derived from bounces in the clip; noisy with few bounces"],
             ))
         vertical_change = derived.get("vertical_velocity_change_px_s_median")
-        if vertical_change is not None and confirmed + provisional > 0:
+        if vertical_change is not None and (confirmed + provisional > 0 or bounce_times):
             if has_mass:
                 impulse = mass * abs(float(vertical_change)) * length_scale
                 measurements.append(_measurement(
@@ -1100,52 +1327,25 @@ def analyze_video_lab(
                 ))
         measurements.append(_measurement(
             "median-speed", "Median speed", median_speed, speed_unit,
-            method="local_quadratic_derivative_of_tracked_centre",
+            note=smoothing_note,
+            method="segmented_local_quadratic_derivative_of_tracked_centre",
             limitations=["descriptive summary over the observed clip"],
         ))
-        # Optional oscillatory-mode check (useful for pendulums/springs instead
-        # of projectiles). Only report when a single sinusoid explains enough
-        # variance on at least one axis.
-        strong_oscillation = False
-        try:
-            best_oscillation = None
-            best_r2 = -1.0
-            best_axis = None
-            for axis_name, coordinate in (("x", xs * length_scale), ("y", ys * length_scale)):
-                if len(times) < 8:
-                    continue
-                oscillation = analyze_domain(
-                    "physics", "oscillation",
-                    input_spec={"type": "series", "x": times.tolist(), "y": coordinate.tolist()},
-                    parameters={"x_label": "s", "y_label": length_unit, "confidence_level": 0.95},
-                    analysis_id=f"{analysis_id}-osc-{axis_name}",
-                )
-                model = (oscillation.get("models") or [{}])[0]
-                r2 = model.get("r_squared")
-                if r2 is not None and float(r2) > best_r2:
-                    best_r2 = float(r2)
-                    best_oscillation = oscillation
-                    best_axis = axis_name
-            if best_oscillation is not None and best_r2 >= 0.6:
-                strong_oscillation = True
-                best_oscillation["axis"] = best_axis
-                domain_results["physics_oscillation"] = best_oscillation
-                osc_measured = {item["id"]: item for item in best_oscillation.get("measurements", [])}
-                period = osc_measured.get("oscillation-period", {})
-                if period.get("value") is not None:
-                    period_unc = period.get("uncertainty")
-                    measurements.append(_measurement(
-                        "oscillation-period", "Oscillation period", float(period["value"][0]), "s",
-                        uncertainty=float(period_unc[0]) if period_unc else None,
-                        note=f"{best_axis}-axis sinusoid fit R² {best_r2:.2f}",
-                        method="golden_section_sinusoid_periodogram",
-                        limitations=["single dominant sinusoid model", "not reported when R² < 0.6"],
-                    ))
-        except DomainError as error:
-            warnings.append(f"oscillation check skipped: {error}")
-        if strong_oscillation:
-            # A pendulum/oscillator also produces velocity reversals; do not
-            # present its constrained path as free-fall gravity or bounces.
+
+        if strong_oscillation and best_oscillation is not None:
+            best_oscillation["axis"] = best_axis or "y"
+            domain_results["physics_oscillation"] = best_oscillation
+            osc_measured = {item["id"]: item for item in best_oscillation.get("measurements", [])}
+            period = osc_measured.get("oscillation-period", {})
+            if period.get("value") is not None:
+                period_unc = period.get("uncertainty")
+                measurements.append(_measurement(
+                    "oscillation-period", "Oscillation period", float(period["value"][0]), "s",
+                    uncertainty=float(period_unc[0]) if period_unc else None,
+                    note=f"{best_oscillation['axis']}-axis sinusoid fit R² {best_r2:.2f}",
+                    method="golden_section_sinusoid_periodogram",
+                    limitations=["single dominant sinusoid model", "not reported when R² < 0.6"],
+                ))
             drop_ids = {"gravity", "bounce-count", "restitution", "impulse"}
             measurements = [item for item in measurements if item["id"] not in drop_ids]
             events = [item for item in events if item.get("type") != "bounce"]
@@ -1157,8 +1357,8 @@ def analyze_video_lab(
         charts.extend([
             _chart("speed", "Speed", speed_unit, ["speed"], markers=chart_bounce_times),
             _chart("acceleration", "Acceleration", acceleration_unit, ["acceleration"], markers=chart_bounce_times),
-            _chart("velocity", "Velocity components", speed_unit, ["velocity_x", "velocity_y"]),
-            _chart("position", "Position", length_unit, ["position_x", "position_y"]),
+            _chart("velocity", "Velocity components", speed_unit, ["velocity_x", "velocity_y"], markers=chart_bounce_times),
+            _chart("position", "Position", length_unit, ["position_x", "position_y"], markers=chart_bounce_times),
         ])
         if has_mass:
             charts.extend([
@@ -1167,7 +1367,8 @@ def analyze_video_lab(
             ])
         limitations.extend([
             "the object is followed in image pixels; without a scale calibration, speed and acceleration are pixel-space quantities",
-            "bounce classification uses the single-candidate kernel per arc; apexes can be mistaken for impacts on periodic footage",
+            "velocity and acceleration use local quadratic smoothing over time-aware windows; impact frames are not instantaneous force measurements",
+            "ballistic arc fits assume constant acceleration during free flight and exclude impact samples between arcs",
         ])
     elif mode == "growth":
         base_series()
@@ -1236,6 +1437,40 @@ def analyze_video_lab(
             warnings.extend(str(item) for item in growth_result.get("warnings", []))
         except DomainError as error:
             warnings.append(f"biology growth fit skipped: {error}")
+        logistic = _fit_logistic_growth(times, areas, area_unit=area_unit)
+        if logistic is not None:
+            extra["growth_model"] = logistic
+            exp_measurements = {item["id"]: item for item in measurements}
+            exp_r2 = None
+            if exp_measurements.get("growth-r2", {}).get("value") is not None:
+                exp_r2 = float(exp_measurements["growth-r2"]["value"])
+            measurements.extend([
+                _measurement(
+                    "logistic-r2", "Logistic fit R²", float(logistic["r_squared"]), "ratio",
+                    note=(
+                        f"S-curve K={format_number_g(logistic['carrying_capacity'])} {area_unit}"
+                        + (f"; exponential R² {exp_r2:.3f}" if exp_r2 is not None else "")
+                    ),
+                    method="unweighted_nonlinear_least_squares_logistic_growth",
+                    limitations=["logistic curve assumes a single sigmoid phase and constant carrying capacity"],
+                ),
+                _measurement(
+                    "logistic-capacity", "Carrying capacity K", float(logistic["carrying_capacity"]), area_unit,
+                    method="unweighted_nonlinear_least_squares_logistic_growth",
+                    limitations=["empirical asymptote of segmented area; not a biological yield measurement"],
+                ),
+                _measurement(
+                    "logistic-max-rate", "Max growth rate (logistic)", float(logistic["max_growth_rate"]), f"{area_unit}/s",
+                    note=f"inflection at t ≈ {logistic['inflection_time_s']:.2f} s (r·K/4)",
+                    method="unweighted_nonlinear_least_squares_logistic_growth",
+                    limitations=["derived from logistic curve; sensitive to sparse points near inflection"],
+                ),
+            ])
+            if exp_r2 is not None and exp_r2 < 0.8 and float(logistic["r_squared"]) > exp_r2 + 0.08:
+                warnings.append(
+                    f"exponential log-linear fit R² is low ({exp_r2:.2f}); logistic S-curve explains the area series better "
+                    f"(R² {logistic['r_squared']:.2f})"
+                )
         # Linear area rate is a useful non-exponential summary.
         try:
             linear = ols_linear(times.tolist(), areas.tolist(), confidence_level=0.95)
@@ -1261,7 +1496,7 @@ def analyze_video_lab(
         limitations.extend([
             "growth rate refers to segmented pixel area, which is proportional to projected size only for a top-down or flat leaf",
             "colour segmentation assumes stable illumination and contrast between the object and its surround",
-            "the exponential growth model is valid only during an exponential phase; inspect the R² and residuals",
+            "the exponential growth model is valid only during an exponential phase; compare with the logistic S-curve fit and inspect both R² values",
         ])
     else:  # color
         base_series()
@@ -1404,6 +1639,8 @@ def analyze_video_lab(
         "path": path_payload,
         "boxes": boxes_payload,
         "domain_results": domain_results,
+        "motion_model": extra.get("motion_model"),
+        "growth_model": extra.get("growth_model"),
         "warnings": warnings,
         "limitations": limitations,
         "provenance": {

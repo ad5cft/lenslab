@@ -45,6 +45,7 @@ GRAPH_PROFILES: dict[str, dict[str, Any]] = {
             "specific_kinetic_energy_time",
             "energy_time",
             "momentum_time",
+            "kinematics_fit_residuals",
         ],
     },
     "oscillator_mechanics": {
@@ -215,6 +216,16 @@ GRAPH_RECIPES: dict[str, dict[str, Any]] = {
         "x_unit": "s",
         "y_label": "momentum",
         "description": "Momentum components and magnitude versus time; requires a user-supplied mass.",
+    },
+    "kinematics_fit_residuals": {
+        "title": "Ballistic fit residuals",
+        "short_label": "fit residual",
+        "profile": "newtonian_mechanics",
+        "kind": "line",
+        "x_label": "time",
+        "x_unit": "s",
+        "y_label": "y residual",
+        "description": "Residuals of per-arc quadratic ballistic fits in y(t); random scatter near zero supports constant acceleration.",
     },
     "oscillation_fit": {
         "title": "Oscillation fit",
@@ -714,15 +725,49 @@ def _length_unit(result: dict[str, Any]) -> str:
 
 def _markers_from_events(result: dict[str, Any]) -> list[dict[str, Any]]:
     markers: list[dict[str, Any]] = []
+    counters: dict[str, int] = {}
     for event in result.get("events") or []:
         if not isinstance(event, dict):
             continue
         time_value = _finite_number(event.get("time_s"))
         if time_value is None:
             continue
-        label = str(event.get("type") or "event").replace("_", " ")
+        event_type = str(event.get("type") or "event").replace("_", " ")
+        counters[event_type] = counters.get(event_type, 0) + 1
+        label = f"{event_type} {counters[event_type]}"
         markers.append({"x": time_value, "label": label})
     return markers
+
+
+def _motion_model_info(result: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    model = result.get("motion_model")
+    if not isinstance(model, dict):
+        return [], [], None
+    arcs = [arc for arc in (model.get("arc_fits") or []) if isinstance(arc, dict)]
+    overlay_arcs = [
+        arc for arc in arcs
+        if float(arc.get("r_squared_y", 0.0) or 0.0) >= 0.75
+        and float(arc.get("duration_s", 0.0) or 0.0) >= 0.12
+    ][:3]
+    gravity = model.get("gravity_fit") if isinstance(model.get("gravity_fit"), dict) else None
+    return arcs, overlay_arcs, gravity
+
+
+def _gravity_note(gravity: dict[str, Any] | None) -> list[str]:
+    if not gravity or gravity.get("value") is None:
+        return []
+    try:
+        value = float(gravity["value"])
+        arc_count = int(gravity.get("arc_count") or 0)
+        r2 = gravity.get("r_squared_median")
+    except (TypeError, ValueError):
+        return []
+    text = (
+        f"free-flight arc fits: |a| = {value:.4g} {gravity.get('unit', '')} from {arc_count} arc(s)"
+        + (f"; median quadratic R² = {float(r2):.3f}" if r2 is not None else "")
+        + " (image y downward; magnitude reported)"
+    )
+    return [text]
 
 
 def _marker_positions_on_axis(
@@ -767,8 +812,10 @@ def _motion_graphs(
         return str(item.get("unit") or fallback) if item else fallback
 
     time_markers = _markers_from_events(result)
+    fit_arcs_all, fit_arcs, gravity_fit = _motion_model_info(result)
+    gravity_notes = _gravity_note(gravity_fit)
     common_limitations = [
-        "derivatives are local quadratic fits of the tracked image centre (±2 samples) and amplify tracker noise",
+        "velocity/acceleration use time-aware local quadratic smoothing with fit windows clamped at detected impacts",
         "pixel-space units are not physical units without a length calibration",
     ]
 
@@ -777,12 +824,24 @@ def _motion_graphs(
         _series_entry("position_x", "x position", unit_of("position_x", length_unit), _time_points(series_map.get("position_x"))),
         _series_entry("position_y", "y position", unit_of("position_y", length_unit), _time_points(series_map.get("position_y"))),
     ]
+    position_series_full = list(position_series)
+    for arc in fit_arcs:
+        fit_points = arc.get("position_fit_points") or []
+        if fit_points:
+            position_series_full.append(_series_entry(
+                f"position_y_arc_{arc.get('arc_index')}",
+                f"arc {arc.get('arc_index')} ballistic fit",
+                length_unit,
+                fit_points,
+                role="fit",
+            ))
     add("position_time", _make_graph(
         "position_time",
-        series=position_series,
+        series=position_series_full,
         markers=time_markers,
         y_unit=length_unit,
         selected_by=selected_by,
+        notes=gravity_notes,
         limitations=["image y increases downward unless a calibration flips the axis"],
     ))
 
@@ -792,12 +851,24 @@ def _motion_graphs(
         _series_entry("velocity_y", "v_y", unit_of("velocity_y", speed_unit), _time_points(series_map.get("velocity_y"))),
         _series_entry("speed", "speed |v|", unit_of("speed", speed_unit), _time_points(series_map.get("speed"))),
     ]
+    velocity_series_full = list(velocity_series)
+    for arc in fit_arcs:
+        fit_points = arc.get("velocity_fit_points") or []
+        if fit_points:
+            velocity_series_full.append(_series_entry(
+                f"velocity_y_arc_{arc.get('arc_index')}",
+                f"arc {arc.get('arc_index')} linear v_y fit",
+                speed_unit,
+                fit_points,
+                role="fit",
+            ))
     add("velocity_time", _make_graph(
         "velocity_time",
-        series=velocity_series,
+        series=velocity_series_full,
         markers=time_markers,
         y_unit=speed_unit,
         selected_by=selected_by,
+        notes=gravity_notes,
         limitations=common_limitations,
     ))
 
@@ -807,12 +878,26 @@ def _motion_graphs(
         _series_entry("acceleration_y", "a_y", unit_of("acceleration_y", acceleration_unit), _time_points(series_map.get("acceleration_y"))),
         _series_entry("acceleration", "acceleration |a|", unit_of("acceleration", acceleration_unit), _time_points(series_map.get("acceleration"))),
     ]
+    acceleration_series_full = list(acceleration_series)
+    for arc in fit_arcs:
+        fit_points = arc.get("velocity_fit_points") or []
+        if fit_points and arc.get("start_time_s") is not None and arc.get("end_time_s") is not None:
+            a_y_fit = _finite_number(arc.get("acceleration_y"))
+            if a_y_fit is not None:
+                acceleration_series_full.append(_series_entry(
+                    f"acceleration_y_arc_{arc.get('arc_index')}",
+                    f"arc {arc.get('arc_index')} constant a_y fit",
+                    acceleration_unit,
+                    [[arc["start_time_s"], a_y_fit], [arc["end_time_s"], a_y_fit]],
+                    role="fit",
+                ))
     add("acceleration_time", _make_graph(
         "acceleration_time",
-        series=acceleration_series,
+        series=acceleration_series_full,
         markers=time_markers,
         y_unit=acceleration_unit,
         selected_by=selected_by,
+        notes=gravity_notes,
         limitations=common_limitations,
     ))
 
@@ -880,6 +965,49 @@ def _motion_graphs(
             *common_limitations,
         ],
     )
+
+    if gravity_notes:
+        graphs["velocity_vs_s"]["notes"] = list(dict.fromkeys([*graphs["velocity_vs_s"]["notes"], *gravity_notes]))
+        graphs["acceleration_vs_s"]["notes"] = list(dict.fromkeys([*graphs["acceleration_vs_s"]["notes"], *gravity_notes]))
+
+    # Residuals of the per-arc ballistic fits (fit quality diagnostic).
+    residual_series = []
+    for arc in fit_arcs_all:
+        residual_points = arc.get("residual_points") or []
+        if residual_points and float(arc.get("r_squared_y", 0.0) or 0.0) >= 0.75:
+            residual_series.append(_series_entry(
+                f"residual_arc_{arc.get('arc_index')}",
+                f"arc {arc.get('arc_index')} residual (RMS {arc.get('residual_rms')} {length_unit})",
+                length_unit,
+                residual_points,
+                role="data",
+            ))
+    if residual_series:
+        add("kinematics_fit_residuals", _make_graph(
+            "kinematics_fit_residuals",
+            series=residual_series,
+            x_label="time",
+            x_unit="s",
+            y_label="y residual",
+            y_unit=length_unit,
+            selected_by=selected_by,
+            notes=[
+                *gravity_notes,
+                "residual = tracked y − fitted quadratic y(t) on each free-flight arc; random zero-centred scatter supports constant acceleration",
+            ],
+            limitations=[
+                "systematic curved residuals indicate hidden impacts, occlusion, lens distortion or tracker drift",
+                "integer-pixel tracked centroids can quantise residuals at high frame rates",
+            ],
+        ))
+        graphs["kinematics_fit_residuals"]["recommended"] = selected("kinematics_fit_residuals")
+    elif selected("kinematics_fit_residuals"):
+        graphs["kinematics_fit_residuals"] = _indeterminate_graph(
+            "kinematics_fit_residuals",
+            "no credible free-flight arcs were resolved for residual analysis",
+            selected_by=selected_by,
+            recommended=True,
+        )
 
     # Cumulative path length graphs (speed vs path length, acceleration vs path length)
     position_x_points = _clean_points((series_map.get("position_x") or {}).get("points"))
@@ -1080,13 +1208,37 @@ def _growth_graphs(
     growth_rate = _finite_number(model.get("growth_rate"))
     ln_initial = _finite_number(model.get("ln_initial_signal"))
     r_squared = _finite_number(model.get("r_squared"))
+    logistic = result.get("growth_model") if isinstance(result.get("growth_model"), dict) else None
+    logistic_r2 = _finite_number(logistic.get("r_squared")) if logistic else None
+    logistic_points = logistic.get("fit_points") if logistic and isinstance(logistic.get("fit_points"), list) else []
+    logistic_rate_points = logistic.get("rate_fit_points") if logistic and isinstance(logistic.get("rate_fit_points"), list) else []
+    use_logistic = bool(logistic and logistic_points and logistic_r2 is not None and (r_squared is None or logistic_r2 > r_squared + 0.02))
 
     growth_series = [_series_entry("area", "segmented area", area_unit, area_points)]
     notes: list[str] = []
-    if growth_rate is not None and ln_initial is not None and area_points:
+    if use_logistic and logistic:
+        growth_series.append(_series_entry(
+            "logistic_fit",
+            f"logistic S-curve fit (K={logistic.get('carrying_capacity')} {area_unit})",
+            area_unit,
+            logistic_points,
+            role="fit",
+        ))
+        notes.append(
+            f"logistic fit A(t)=K/(1+exp(-r(t-t_mid))): K={logistic.get('carrying_capacity')} {area_unit}, "
+            f"r={logistic.get('growth_rate_r')} 1/s, inflection t≈{logistic.get('inflection_time_s')} s"
+            + (f"; logistic R² {logistic_r2:.3f}" if logistic_r2 is not None else "")
+            + (f" vs exponential log-linear R² {r_squared:.3f}" if r_squared is not None else "")
+        )
+    elif growth_rate is not None and ln_initial is not None and area_points:
         fit_points = [[t, math.exp(ln_initial + growth_rate * t)] for t, _y in area_points]
         growth_series.append(_series_entry("growth_fit", "exponential fit", area_unit, fit_points, role="fit"))
         notes.append(f"exponential fit ln(A) = {ln_initial:.4g} + {growth_rate:.4g}·t" + (f" (R² {r_squared:.3f})" if r_squared is not None else ""))
+    if logistic and logistic_r2 is not None and use_logistic:
+        notes.append(
+            f"exponential log-linear fit R² {r_squared:.3f}; logistic S-curve R² {logistic_r2:.3f} — saturation/lag captured by logistic model"
+            if r_squared is not None else f"logistic S-curve R² {logistic_r2:.3f}"
+        )
     add("growth_curve", _make_graph(
         "growth_curve",
         series=growth_series,
@@ -1094,7 +1246,10 @@ def _growth_graphs(
         y_unit=area_unit,
         selected_by=selected_by,
         notes=notes,
-        limitations=["area is segmented pixel/colour area, not calibrated biomass; exponential model only valid in exponential phase"],
+        limitations=[
+            "area is segmented pixel/colour area, not calibrated biomass",
+            "exponential model is valid only during exponential phase; compare logistic vs exponential R² and residuals",
+        ],
     ))
 
     if area_points:
@@ -1102,13 +1257,19 @@ def _growth_graphs(
         values = np.asarray([p[1] for p in area_points], dtype=np.float64)
         derivative = _derivative(times, values)
         rate_unit = f"{area_unit}/s"
+        rate_series = [_series_entry("area_rate", "dA/dt (local derivative)", rate_unit, [[t, v] for t, v in zip(times.tolist(), derivative.tolist())])]
+        rate_notes: list[str] = []
+        if use_logistic and logistic_rate_points:
+            rate_series.append(_series_entry("logistic_rate_fit", "logistic dA/dt = r·A(1-A/K)", rate_unit, logistic_rate_points, role="fit"))
+            rate_notes.append(f"logistic maximum growth rate r·K/4 ≈ {logistic.get('max_growth_rate')} {rate_unit} at inflection t≈{logistic.get('inflection_time_s')} s")
         add("growth_rate_time", _make_graph(
             "growth_rate_time",
-            series=[_series_entry("area_rate", "dA/dt", rate_unit, [[t, v] for t, v in zip(times.tolist(), derivative.tolist())])],
+            series=rate_series,
             y_label="area rate",
             y_unit=rate_unit,
             selected_by=selected_by,
-            limitations=["numerical derivative amplifies segmentation jitter"],
+            notes=rate_notes,
+            limitations=["numerical derivative amplifies segmentation jitter; logistic rate curve is a model overlay"],
         ))
         positive = [(t, a) for t, a in area_points if a > 0]
         if len(positive) >= 2:
@@ -1122,14 +1283,17 @@ def _growth_graphs(
                     [[t, ln_initial + growth_rate * t] for t, _y in log_points],
                     role="fit",
                 ))
+            log_notes = []
+            if use_logistic:
+                log_notes.append("log-linear fit is shown for reference; logistic S-curve better describes the saturating area series")
             add("log_growth_time", _make_graph(
                 "log_growth_time",
                 series=log_series,
                 y_label="log area",
                 y_unit=f"ln({area_unit})",
                 selected_by=selected_by,
-                notes=notes,
-                limitations=["requires positive area values; zero/negative segmented areas are omitted"],
+                notes=log_notes,
+                limitations=["requires positive area values; zero/negative segmented areas are omitted", "log view stretches saturation; inspect the linear growth curve for full range"],
             ))
     add("area_time", _make_graph(
         "area_time",

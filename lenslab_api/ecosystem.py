@@ -244,6 +244,16 @@ ECOSYSTEM: list[dict[str, Any]] = [
         "modules": ["cut3r"],
     },
     {
+        "id": "midas",
+        "name": "MiDaS (Intel ISL)",
+        "url": "https://github.com/isl-org/MiDaS",
+        "license": "MIT",
+        "category": "monocular depth",
+        "role": "Single-view relative depth estimation (MiDaS v2.1 Small ONNX via OpenCV DNN).",
+        "integration": "CPU depth prior for 3D scene surface construction; model at var/models/midas_v21_small.onnx or LENSLAB_DEPTH_MODEL (tools/download_depth_model.py)",
+        "modules": [],
+    },
+    {
         "id": "cvat",
         "name": "CVAT",
         "url": "https://github.com/cvat-ai/cvat",

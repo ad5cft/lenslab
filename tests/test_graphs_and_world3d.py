@@ -390,14 +390,210 @@ class GraphCatalogTests(unittest.TestCase):
         self.assertTrue(any("ln(" in graph["title"] for graph in decay_graphs))
 
 
-class World3DTests(unittest.TestCase):
-    def test_static_camera_is_labelled_bearing_only_and_not_metric(self):
+class KinematicsAccuracyTests(unittest.TestCase):
+    def test_ballistic_arc_fits_recover_known_gravity(self):
+        from lenslab_kinematics import compute_arc_fits, detect_bounces, smooth_kinematics
+
+        dt = 0.01
+        times = np.arange(0.0, 2.6, dt)
+        gravity = 1000.0
+        floor = 160.0
+        ys: list[float] = []
+        xs: list[float] = []
+        bounce_truth: list[float] = []
+        y = 20.0
+        vy = 0.0
+        x = 30.0
+        vx = 80.0
+        for t in times:
+            ys.append(y)
+            xs.append(x)
+            y_next = y + vy * dt + 0.5 * gravity * dt * dt
+            vy_next = vy + gravity * dt
+            if y_next >= floor:
+                # Reflect velocity at the floor with restitution 0.8.
+                penetration = y_next - floor
+                y_next = floor - penetration * 0.8
+                vy_next = -0.8 * vy_next
+                bounce_truth.append(float(t + dt))
+            y, vy = y_next, vy_next
+            x += vx * dt
+        times_arr = np.asarray(times)
+        ys_arr = np.asarray(ys)
+        xs_arr = np.asarray(xs)
+        self.assertGreaterEqual(len(bounce_truth), 2)
+        detected = detect_bounces(times_arr, ys_arr, min_prominence_fraction=0.01, min_separation_s=0.15)
+        self.assertGreaterEqual(len(detected), 2)
+        arcs = compute_arc_fits(times_arr, xs_arr, ys_arr, detected)
+        self.assertTrue(arcs["gravity_fit"])
+        self.assertAlmostEqual(arcs["gravity_fit"]["value"], gravity, delta=0.08 * gravity)
+        self.assertGreaterEqual(arcs["gravity_fit"]["r_squared_median"], 0.98)
+        self.assertGreaterEqual(len(arcs["arc_fits"]), 2)
+        first = arcs["arc_fits"][0]
+        self.assertTrue(first["position_fit_points"])
+        self.assertTrue(first["velocity_fit_points"])
+        self.assertTrue(first["residual_points"])
+        self.assertLess(first["residual_rms"], 3.0)
+        kinematics = smooth_kinematics(times_arr, xs_arr, ys_arr, break_times=detected)
+        # Before the first detected bounce, free-flight acceleration should be g.
+        pre_bounce = np.abs(times_arr - detected[0]) > 0.08
+        pre_bounce &= times_arr > 0.1
+        acceleration_samples = kinematics["ay"][pre_bounce & (times_arr < detected[0])]
+        self.assertAlmostEqual(float(np.median(acceleration_samples)), gravity, delta=0.12 * gravity)
+        self.assertGreater(len(kinematics["metadata"]["break_times_s"]), 0)
+
+    def test_outlier_cleaner_repairs_isolated_spike_without_touching_real_turn(self):
+        from lenslab_kinematics import clean_track_outliers
+
+        times = np.arange(0.0, 2.0, 0.01)
+        ys = 100.0 - 200.0 * (times - 0.6) ** 2
+        xs = 50.0 + 40.0 * times
+        ys_corrupt = ys.copy()
+        ys_corrupt[120] += 60.0
+        cleaned_x, cleaned_y, info = clean_track_outliers(times, xs, ys_corrupt)
+        self.assertEqual(info["repaired_count"], 1)
+        self.assertIn(120, info["repaired_indices"])
+        self.assertLess(abs(cleaned_y[120] - ys[120]), 2.0)
+        peak_index = int(np.argmin(ys))  # smooth real turning point
+        self.assertFalse(info["repaired_indices"] and peak_index in info["repaired_indices"])
+
+
+class DemoAccuracyTests(unittest.TestCase):
+    def test_logistic_growth_curve_is_preferred_when_it_explains_saturation(self):
+        from lenslab_pipeline.video_lab import _fit_logistic_growth
+
+        times = np.linspace(0.0, 6.0, 40)
+        capacity = 5000.0
+        rate = 1.2
+        areas = capacity / (1.0 + np.exp(-rate * (times - 3.0)))
+        model = _fit_logistic_growth(times, areas, area_unit="px²")
+        self.assertIsNotNone(model)
+        assert model is not None
+        self.assertEqual(model["model"], "logistic_growth")
+        self.assertGreater(model["r_squared"], 0.99)
+        self.assertAlmostEqual(model["carrying_capacity"], capacity, delta=0.05 * capacity)
+        self.assertAlmostEqual(model["inflection_time_s"], 3.0, delta=0.1)
+        series = [
+            {"id": "area", "label": "Area", "unit": "px²", "points": [[float(t), float(a)] for t, a in zip(times, areas)]},
+            {"id": "width", "label": "Width", "unit": "px", "points": [[float(t), 10.0] for t in times]},
+            {"id": "height", "label": "Height", "unit": "px", "points": [[float(t), 10.0] for t in times]},
+        ]
+        result = {
+            "mode": "growth",
+            "series": series,
+            "provenance": {"length_unit": "px"},
+            "domain_results": {
+                "biology_growth": {"models": [{"growth_rate": 0.2, "ln_initial_signal": 5.0, "r_squared": 0.60}]}
+            },
+            "growth_model": model,
+        }
+        graphs = {graph["recipe_id"]: graph for graph in build_video_lab_graphs(result)}
+        growth = graphs["growth_curve"]
+        self.assertTrue(any(series["id"] == "logistic_fit" and series["role"] == "fit" for series in growth["series"]))
+        self.assertTrue(any("logistic" in note.lower() for note in growth["notes"]))
+        rate_graph = graphs["growth_rate_time"]
+        self.assertTrue(any(series["role"] == "fit" for series in rate_graph["series"]))
+
+    def test_live_style_bouncing_ball_yields_fit_overlays_and_depth_scene(self):
         try:
             import cv2  # noqa: F401
         except ImportError:
             self.skipTest("OpenCV/NumPy unavailable")
+        from lenslab_depth import depth_model_available
+        from lenslab_pipeline.video_lab import analyze_video_lab
+
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "live_ball.mp4"
+            width, height, fps = 420, 240, 40.0
+            frames = int(fps * 2.4)
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+            if not writer.isOpened():
+                self.skipTest("MP4V encoder unavailable")
+            rng = np.random.default_rng(11)
+            background = np.zeros((height, width, 3), np.uint8)
+            for y in range(height):
+                shade = y / height
+                background[y, :] = (int(55 + 25 * shade), int(62 + 22 * shade), int(70 + 20 * shade))
+            floor_y = int(height * 0.78)
+            for y in range(floor_y, height):
+                shade = (y - floor_y) / max(1, height - floor_y)
+                background[y, :] = (int(30 + 40 * shade), int(40 + 45 * shade), int(55 + 55 * shade))
+            for _ in range(90):
+                x = int(rng.integers(0, width))
+                y = int(rng.integers(0, floor_y - 4))
+                cv2.circle(background, (x, y), int(rng.integers(1, 4)), tuple(int(c) for c in rng.integers(25, 110, 3)), -1)
+            gravity = 1200.0
+            floor = floor_y - 14
+            x = 100.0
+            y = 55.0
+            vx = 70.0
+            vy = 0.0
+            radius = 11
+            dt = 1.0 / fps
+            for _ in range(frames):
+                vy += gravity * dt
+                x += vx * dt
+                y += vy * dt
+                if y >= floor:
+                    y = floor
+                    vy = -0.75 * vy
+                frame = background.copy()
+                cv2.circle(frame, (int(round(x)), int(round(y))), radius, (40, 90, 240), -1)
+                cv2.circle(frame, (int(round(x - 3)), int(round(y - 3))), int(radius * 0.4), (125, 185, 255), -1)
+                cv2.circle(frame, (int(round(x)), int(round(y))), radius, (20, 40, 120), 2)
+                noise = rng.normal(0, 1.0, frame.shape).astype(np.int16)
+                writer.write(np.clip(frame.astype(np.int16) + noise, 0, 255).astype(np.uint8))
+            writer.release()
+            result = analyze_video_lab(
+                video,
+                (int(x - 20) if False else 70, 25, 60, 60),
+                mode="motion",
+                analysis_id="live-ball-accuracy",
+                parameters={"processing_max_dim": 320},
+            )
+        motion = result.get("motion_model") or {}
+        self.assertTrue(motion.get("gravity_fit"), "free-flight gravity fit should be present")
+        self.assertAlmostEqual(float(motion["gravity_fit"]["value"]), 1200.0, delta=0.18 * 1200.0)
+        self.assertGreaterEqual(len(motion.get("arc_fits") or []), 2)
+        credible = [arc for arc in motion["arc_fits"] if arc.get("fit_credible", True)]
+        self.assertGreaterEqual(len(credible), 2)
+        self.assertTrue(all(arc["r_squared_y"] > 0.9 for arc in credible[:2]))
+        self.assertTrue(any(arc.get("position_fit_points") for arc in credible))
+        self.assertTrue(any(arc.get("residual_points") for arc in credible))
+        graphs = {graph["recipe_id"]: graph for graph in result.get("graphs") or []}
+        for recipe in ("velocity_time", "acceleration_time", "velocity_vs_s", "acceleration_vs_s"):
+            self.assertEqual(graphs[recipe]["status"], "computed")
+        self.assertTrue(any(series["role"] == "fit" for series in graphs["velocity_time"]["series"]))
+        self.assertTrue(any(series["role"] == "fit" for series in graphs["position_time"]["series"]))
+        self.assertTrue(any(series["role"] == "fit" for series in graphs["acceleration_time"]["series"]))
+        if "kinematics_fit_residuals" in graphs:
+            self.assertEqual(graphs["kinematics_fit_residuals"]["status"], "computed")
+            self.assertTrue(any(series["id"].startswith("residual_arc_") for series in graphs["kinematics_fit_residuals"]["series"]))
+        world3d = result.get("world3d") or {}
+        if depth_model_available():
+            self.assertEqual(world3d.get("provider"), "midas_depth_cpu")
+            self.assertEqual(world3d.get("status"), "depth_estimated")
+            surface = world3d.get("surface") or {}
+            self.assertGreater(surface.get("rows", 0), 8)
+            self.assertGreater(surface.get("cols", 0), 8)
+            self.assertGreater(len(world3d.get("object_trajectory") or []), 20)
+            self.assertTrue(all(item.get("position") is not None for item in world3d["object_trajectory"][:10]))
+        else:
+            self.assertIn(world3d.get("provider"), {"opencv_sfm", "midas_depth_cpu"})
+        self.assertFalse(world3d.get("world_frame", {}).get("scale_calibrated", False))
+
+
+class World3DTests(unittest.TestCase):
+    def test_monocular_depth_backend_builds_textured_surface_when_model_available(self):
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV/NumPy unavailable")
+        from lenslab_depth import depth_model_available
         from lenslab_3d import reconstruct_video_world3d
 
+        if not depth_model_available():
+            self.skipTest("MiDaS ONNX model not present (run tools/download_depth_model.py)")
         with tempfile.TemporaryDirectory() as directory:
             video = Path(directory) / "static.avi"
             if not _static_camera_video(video):
@@ -409,6 +605,37 @@ class World3DTests(unittest.TestCase):
                     {"timestamp_s": 0.7, "u": 0.6, "v": 0.5, "normalized": True},
                 ],
             )
+        self.assertEqual(payload["provider"], "midas_depth_cpu")
+        self.assertEqual(payload["status"], "depth_estimated")
+        self.assertFalse(payload["world_frame"]["scale_calibrated"])
+        self.assertEqual(payload["accuracy"]["depth_status"], "monocular_relative_depth_prior")
+        surface = payload.get("surface") or {}
+        self.assertGreater(surface.get("rows", 0), 4)
+        self.assertGreater(surface.get("cols", 0), 4)
+        self.assertGreater(len(surface.get("points", [])), 100)
+        self.assertEqual(len(payload["object_trajectory"]), 2)
+        self.assertTrue(all(item["status"] == "monocular_depth_prior_at_tracked_pixel" for item in payload["object_trajectory"]))
+        self.assertTrue(any("monocular" in item for item in payload["limitations"]))
+
+    def test_static_camera_is_labelled_bearing_only_and_not_metric(self):
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV/NumPy unavailable")
+        from lenslab_3d import reconstruct_video_world3d
+
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "static.avi"
+            if not _static_camera_video(video):
+                self.skipTest("MJPG encoder unavailable")
+            with mock.patch.dict(os.environ, {"LENSLAB_DEPTH_ENABLED": "0"}, clear=False):
+                payload = reconstruct_video_world3d(
+                    video,
+                    observations=[
+                        {"timestamp_s": 0.2, "u": 0.4, "v": 0.5, "normalized": True},
+                        {"timestamp_s": 0.7, "u": 0.6, "v": 0.5, "normalized": True},
+                    ],
+                )
         self.assertEqual(payload["provider"], "opencv_sfm")
         self.assertEqual(payload["status"], "static_camera_bearing_only")
         self.assertFalse(payload["world_frame"]["scale_calibrated"])
@@ -499,6 +726,7 @@ class World3DTests(unittest.TestCase):
                 "LINGBOT_MAP_PYTHON": "",
                 "LINGBOT_MAP_MODEL": "",
                 "LENSLAB_3D_FALLBACK_OPENCV": "1",
+                "LENSLAB_DEPTH_ENABLED": "0",
             }
             with mock.patch.dict(os.environ, env, clear=False):
                 payload = reconstruct_video_world3d(video)

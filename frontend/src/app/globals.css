@@ -134,3 +134,33 @@
     scrollbar-color: color-mix(in oklch, var(--muted-foreground) 35%, transparent) transparent;
   }
 }
+
+@keyframes ll-fade-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes ll-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+@layer utilities {
+  .animate-fade-up { animation: ll-fade-up 0.55s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .stagger-1 { animation-delay: 60ms; }
+  .stagger-2 { animation-delay: 120ms; }
+  .stagger-3 { animation-delay: 180ms; }
+  .stagger-4 { animation-delay: 240ms; }
+  .stagger-5 { animation-delay: 300ms; }
+  .shimmer {
+    background: linear-gradient(90deg, rgba(255,255,255,0.03) 25%, rgba(255,255,255,0.09) 50%, rgba(255,255,255,0.03) 75%);
+    background-size: 200% 100%;
+    animation: ll-shimmer 1.6s linear infinite;
+  }
+  .card-lift {
+    transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.35s ease, border-color 0.25s ease, background-color 0.25s ease, opacity 0.25s ease;
+  }
+  .card-lift:hover { transform: translateY(-3px); }
+  @media (prefers-reduced-motion: reduce) {
+    .animate-fade-up, .shimmer { animation: none !important; }
+    .card-lift:hover { transform: none; }
+  }
+}

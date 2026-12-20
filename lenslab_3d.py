@@ -39,6 +39,15 @@ from typing import Any
 import cv2
 import numpy as np
 
+from lenslab_depth import (
+    DEPTH_ALGORITHM_VERSION,
+    depth_backend_info,
+    depth_model_available,
+    estimate_inverse_depth,
+    find_depth_model,
+    inverse_depth_to_distance,
+)
+
 WORLD3D_SCHEMA_VERSION = 1
 WORLD3D_ALGORITHM_VERSION = "lenslab_3d.v1"
 DEFAULT_KEYFRAMES = 10
@@ -342,6 +351,336 @@ def _static_bearing_reconstruction(
     }
 
 
+def _sample_bilinear(array: np.ndarray, u: float, v: float) -> float | None:
+    """Bilinear sample a 2D map at continuous pixel coordinates."""
+    if array.ndim != 2 or array.size == 0:
+        return None
+    height, width = array.shape[:2]
+    x = max(0.0, min(width - 1.0, float(u)))
+    y = max(0.0, min(height - 1.0, float(v)))
+    x0 = int(math.floor(x))
+    y0 = int(math.floor(y))
+    x1 = min(width - 1, x0 + 1)
+    y1 = min(height - 1, y0 + 1)
+    fx = x - x0
+    fy = y - y0
+    value = (
+        float(array[y0, x0]) * (1 - fx) * (1 - fy)
+        + float(array[y0, x1]) * fx * (1 - fy)
+        + float(array[y1, x0]) * (1 - fx) * fy
+        + float(array[y1, x1]) * fx * fy
+    )
+    return value if math.isfinite(value) else None
+
+
+def _sample_bilinear_color(image: np.ndarray, u: float, v: float) -> list[int]:
+    height, width = image.shape[:2]
+    x = int(max(0, min(width - 1, round(float(u)))))
+    y = int(max(0, min(height - 1, round(float(v)))))
+    blue, green, red = [int(c) for c in image[y, x]]
+    return [red, green, blue]
+
+
+def _smooth_sequence(values: np.ndarray, window: int = 5) -> np.ndarray:
+    count = len(values)
+    if count < 3 or window <= 1:
+        return values
+    half = min(window // 2, max(1, (count - 1) // 2))
+    result = np.empty_like(values)
+    for index in range(count):
+        low = max(0, index - half)
+        high = min(count, index + half + 1)
+        result[index] = float(np.mean(values[low:high]))
+    return result
+
+
+def _depth_scene_reconstruction(
+    video_path: Path,
+    times: list[float],
+    observations: list[dict[str, Any]],
+    *,
+    source_meta: dict[str, Any] | None = None,
+    max_points: int = DEFAULT_CLOUD_POINTS,
+) -> dict[str, Any] | None:
+    """Build a textured 3D scene surface from a monocular depth prior.
+
+    MiDaS (via OpenCV DNN) produces a relative inverse-depth map per sampled
+    keyframe.  For a static camera we take the temporal median of depth and
+    colour (which suppresses the moving tracked object/hand), lift the image
+    grid to 3D and project the tracked 2D trajectory through the same depth
+    maps.  Scale is arbitrary and explicitly labelled as a learned prior.
+    """
+    model_path = find_depth_model()
+    if model_path is None:
+        return None
+    started = time.perf_counter()
+    try:
+        keyframes = int(os.environ.get("LENSLAB_DEPTH_KEYFRAMES", "6"))
+    except ValueError:
+        keyframes = 6
+    keyframes = max(2, min(12, keyframes))
+    try:
+        max_dim = int(os.environ.get("LENSLAB_DEPTH_MAX_DIM", "512"))
+    except ValueError:
+        max_dim = 512
+    max_dim = max(192, min(960, max_dim))
+    if not times:
+        return None
+    sample_times = sorted({round(float(value), 6) for value in times})
+    if len(sample_times) > keyframes:
+        indexes = np.linspace(0, len(sample_times) - 1, keyframes).round().astype(int)
+        sample_times = [sample_times[int(index)] for index in sorted(set(indexes))]
+    frames = _sample_video_frames(video_path, sample_times, max_dim=max_dim)
+    if not frames:
+        return None
+    depth_maps: list[np.ndarray] = []
+    color_frames: list[np.ndarray] = []
+    frame_shapes: list[tuple[int, int]] = []
+    for frame in frames:
+        inverse = estimate_inverse_depth(frame["bgr"])
+        if inverse is None:
+            continue
+        distance = inverse_depth_to_distance(inverse)
+        depth_maps.append(distance.astype(np.float32))
+        color_frames.append(frame["bgr"])
+        frame_shapes.append((frame["height"], frame["width"]))
+    if not depth_maps:
+        return None
+    # All sampled frames share the video aspect ratio; align shapes defensively.
+    target_h, target_w = frame_shapes[0]
+    aligned_depth: list[np.ndarray] = []
+    aligned_color: list[np.ndarray] = []
+    for distance, bgr in zip(depth_maps, color_frames):
+        if distance.shape[:2] != (target_h, target_w):
+            distance = cv2.resize(distance, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            bgr = cv2.resize(bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        aligned_depth.append(distance)
+        aligned_color.append(bgr)
+    depth_stack = np.stack(aligned_depth, axis=0)
+    color_stack = np.stack(aligned_color, axis=0)
+    median_depth = np.median(depth_stack, axis=0).astype(np.float32)
+    median_bgr = np.median(color_stack, axis=0).astype(np.uint8)
+    # Put the scene at a comfortable arbitrary depth range; scale is arbitrary.
+    positive = median_depth[median_depth > 1e-6]
+    median_value = float(np.median(positive)) if positive.size else 1.0
+    global_scale = 3.0 / max(median_value, 1e-6)
+    median_depth = median_depth * global_scale
+    aligned_depth = [item * global_scale for item in aligned_depth]
+    depth_ceiling = float(np.percentile(median_depth, 99.5)) if median_depth.size else 10.0
+    depth_ceiling = max(depth_ceiling, 0.5)
+    intrinsics = _make_intrinsics(target_w, target_h)
+    fx, fy = intrinsics["fx"], intrinsics["fy"]
+    cx, cy = intrinsics["cx"], intrinsics["cy"]
+
+    # Grid surface (quads in the viewer) — far richer than a sparse dot cloud.
+    aspect = target_w / max(1.0, float(target_h))
+    target_cells = 1100
+    cols = int(max(18, min(64, round(math.sqrt(target_cells * aspect)))))
+    rows = int(max(16, min(56, round(target_cells / cols))))
+    surface_points: list[list[float]] = []
+    surface_colors: list[list[int]] = []
+    for row in range(rows):
+        v = (row + 0.5) / rows * target_h
+        for col in range(cols):
+            u = (col + 0.5) / cols * target_w
+            z = _sample_bilinear(median_depth, u, v)
+            if z is None or z <= 1e-6:
+                z = depth_ceiling
+            z = max(0.05, min(depth_ceiling * 1.2, z))
+            x = (u - cx) / fx * z
+            y = (v - cy) / fy * z
+            surface_points.append([round(float(x), 6), round(float(y), 6), round(float(z), 6)])
+            surface_colors.append(_sample_bilinear_color(median_bgr, u, v))
+
+    # Object 3D trajectory: lift tracked pixels using the interpolated depth of
+    # the nearest keyframes (depth maps share the same static camera).
+    object_trajectory: list[dict[str, Any]] = []
+    raw_positions: list[list[float]] = []
+    obs_times: list[float] = []
+    frame_times = [float(frame["timestamp_s"]) for frame in frames]
+    for item in observations[:DEFAULT_OBSERVATION_POINTS]:
+        timestamp = _finite_round(item.get("timestamp_s"))
+        u_orig = _finite_round(item.get("u"))
+        v_orig = _finite_round(item.get("v"))
+        if timestamp is None or u_orig is None or v_orig is None:
+            continue
+        # Normalized observations are fractions of the source frame; raw pixel
+        # observations are converted using source_meta dimensions if given.
+        if item.get("normalized"):
+            u_norm = float(u_orig)
+            v_norm = float(v_orig)
+        else:
+            width_src = float((source_meta or {}).get("width") or target_w)
+            height_src = float((source_meta or {}).get("height") or target_h)
+            u_norm = float(u_orig) / max(1.0, width_src)
+            v_norm = float(v_orig) / max(1.0, height_src)
+        # Interpolate depth maps between neighbouring keyframe times when
+        # possible to reduce temporal stepping of the depth prior.
+        order = np.argsort(frame_times)
+        sorted_times = [frame_times[int(index)] for index in order]
+        if timestamp <= sorted_times[0]:
+            lower = upper = int(order[0])
+            weight = 0.0
+        elif timestamp >= sorted_times[-1]:
+            lower = upper = int(order[-1])
+            weight = 0.0
+        else:
+            upper_pos = int(np.searchsorted(sorted_times, timestamp))
+            lower_pos = upper_pos - 1
+            lower = int(order[lower_pos])
+            upper = int(order[upper_pos])
+            span = max(1e-9, sorted_times[upper_pos] - sorted_times[lower_pos])
+            weight = (timestamp - sorted_times[lower_pos]) / span
+        u = u_norm * target_w
+        v = v_norm * target_h
+        z_lower = _sample_bilinear(aligned_depth[lower], u, v)
+        z_upper = _sample_bilinear(aligned_depth[upper], u, v)
+        z_values = [value for value in (z_lower, z_upper) if value is not None and value > 1e-6]
+        if not z_values:
+            continue
+        z = float(np.mean(z_values)) if len(z_values) == 2 else float(z_values[0])
+        z = max(0.05, min(depth_ceiling * 1.5, z))
+        x = (u - cx) / fx * z
+        y = (v - cy) / fy * z
+        raw_positions.append([float(x), float(y), float(z)])
+        obs_times.append(float(timestamp))
+    if raw_positions:
+        positions_array = np.asarray(raw_positions, dtype=np.float64)
+        window = max(3, min(9, len(positions_array) // 6 * 2 + 1))
+        if window % 2 == 0:
+            window += 1
+        for axis in range(3):
+            positions_array[:, axis] = _smooth_sequence(positions_array[:, axis], window=window)
+        for timestamp, position in zip(obs_times, positions_array):
+            object_trajectory.append({
+                "timestamp_s": round(float(timestamp), 6),
+                "position": [round(float(value), 6) for value in position],
+                "status": "monocular_depth_prior_at_tracked_pixel",
+            })
+        depth_range = [float(np.min(positions_array[:, 2])), float(np.max(positions_array[:, 2]))]
+    else:
+        depth_range = None
+
+    # Point cloud mirrors the surface grid subset for compatibility with the
+    # sparse viewer/API contract.
+    stride = max(1, int(math.ceil(len(surface_points) / max(120, max_points))))
+    cloud_points = surface_points[::stride]
+    cloud_colors = surface_colors[::stride]
+    provider = "midas_depth_cpu"
+    warnings = [
+        "3D depth comes from a single-view monocular depth prior (MiDaS ONNX on CPU), not a metric depth sensor",
+    ]
+    if not object_trajectory:
+        warnings.append("no tracked object observations were available to lift into 3D")
+    return {
+        "schema_version": WORLD3D_SCHEMA_VERSION,
+        "provider": provider,
+        "status": "depth_estimated" if object_trajectory else "depth_scene_only",
+        "world_frame": {
+            "scale": "arbitrary",
+            "units": "relative_monocular_depth_units",
+            "scale_calibrated": False,
+            "up_to_scale": True,
+            "depth_recoverable": True,
+            "depth_status": "monocular_relative_depth_prior",
+            "note": (
+                "3D scene built from a MiDaS monocular depth prior (CPU). Relative depth ordering and "
+                "shape are informative; absolute scale and metric depth are not measured."
+            ),
+        },
+        "camera": {
+            "model": "static_pinhole_with_monocular_depth_prior",
+            "intrinsics": intrinsics,
+            "poses": [{
+                "frame_index": 0,
+                "timestamp_s": 0.0,
+                "position": [0.0, 0.0, 0.0],
+                "rotation_w2c": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }],
+            "trajectory": [[0.0, 0.0, 0.0]],
+        },
+        "point_cloud": {
+            "count": len(cloud_points),
+            "points": cloud_points,
+            "colors": cloud_colors,
+            "sampled_from": len(surface_points),
+        },
+        "surface": {
+            "rows": rows,
+            "cols": cols,
+            "points": surface_points,
+            "colors": surface_colors,
+        },
+        "object_trajectory": object_trajectory,
+        "accuracy": {
+            "keyframes": len(depth_maps),
+            "camera_poses": 1,
+            "scale_calibrated": False,
+            "depth_status": "monocular_relative_depth_prior",
+            "reprojection_error_px_median": None,
+            "object_depth_range": [round(value, 4) for value in depth_range] if depth_range else None,
+        },
+        "warnings": warnings,
+        "limitations": [
+            "monocular depth is a learned relative-depth prior; scale is arbitrary and metric depth is not identifiable without calibration",
+            "depth ordering can be wrong for reflective/transparent objects, thin structures, or severe occlusions",
+            "static-camera temporal median suppresses the moving object, so the object's 3D path is lifted from the per-keyframe depth maps rather than from the median surface",
+        ],
+        "provenance": {
+            "module": "lenslab_3d",
+            "backend": "midas_depth",
+            "depth_provider": provider,
+            "algorithm_version": WORLD3D_ALGORITHM_VERSION,
+            "depth_algorithm_version": DEPTH_ALGORITHM_VERSION,
+            "heavy_lifting_project": "Intel ISL MiDaS v2.1 Small ONNX via OpenCV DNN",
+            "model_path": str(model_path),
+            "parameters": {
+                "keyframes": len(frames),
+                "max_dim": max_dim,
+                "depth_input_size": os.environ.get("LENSLAB_DEPTH_INPUT_SIZE", "256"),
+                "surface_rows": rows,
+                "surface_cols": cols,
+                "global_depth_scale": round(global_scale, 6),
+            },
+        },
+        "timing_s": round(time.perf_counter() - started, 3),
+    }
+
+
+def _depth_or_bearing_reconstruction(
+    video_path: Path,
+    frames: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    *,
+    source_meta: dict[str, Any] | None = None,
+    max_points: int = DEFAULT_CLOUD_POINTS,
+    warning: str | None = None,
+) -> dict[str, Any]:
+    if depth_model_available():
+        effective_source_meta = source_meta or {
+            "width": frames[0].get("original_width") if frames else None,
+            "height": frames[0].get("original_height") if frames else None,
+        }
+        depth_payload = None
+        try:
+            depth_payload = _depth_scene_reconstruction(
+                video_path,
+                [float(frame["timestamp_s"]) for frame in frames],
+                observations,
+                source_meta=effective_source_meta,
+                max_points=max_points,
+            )
+        except Exception:  # noqa: BLE001 - depth is optional; fall through honestly
+            depth_payload = None
+        if depth_payload is not None:
+            if warning:
+                depth_payload.setdefault("warnings", []).insert(0, warning)
+            return depth_payload
+    return _static_bearing_reconstruction(
+        video_path, frames, observations, max_points=max_points, warning=warning
+    )
+
+
 def _opencv_sfm_reconstruct(
     video_path: Path,
     observations: list[dict[str, Any]] | None = None,
@@ -436,7 +775,10 @@ def _opencv_sfm_reconstruct(
     median_displacement = float(np.median(displacements)) if displacements else 0.0
     enough_matches = sum(1 for info in matches_info if len(info["pts1"]) >= 12)
     if enough_matches == 0 or median_displacement < 0.004 * scene_diagonal:
-        result = _static_bearing_reconstruction(video_path, frames, normalized_observations, max_points=max_points)
+        result = _depth_or_bearing_reconstruction(
+            video_path, frames, normalized_observations,
+            source_meta=source_meta, max_points=max_points,
+        )
         result["timing_s"] = round(time.perf_counter() - started, 3)
         result["provenance"]["parameters"].update({
             "keyframes": len(frames),
@@ -512,9 +854,15 @@ def _opencv_sfm_reconstruct(
     ] if valid_poses else []
     baseline = float(np.linalg.norm(camera_centers[-1] - camera_centers[0])) if len(camera_centers) >= 2 else 0.0
     if len(valid_poses) < 2 or baseline < 1e-6:
-        result = _static_bearing_reconstruction(video_path, frames, normalized_observations, max_points=max_points)
+        result = _depth_or_bearing_reconstruction(
+            video_path,
+            frames,
+            normalized_observations,
+            source_meta=source_meta,
+            max_points=max_points,
+            warning="feature matches existed but camera baseline was degenerate; using monocular depth prior or bearing-only fallback",
+        )
         result["timing_s"] = round(time.perf_counter() - started, 3)
-        result["warnings"].append("feature matches existed but camera baseline was degenerate; depth remains unidentifiable")
         return result
 
     # Triangulate matched features into a sparse point cloud.
@@ -618,12 +966,13 @@ def _opencv_sfm_reconstruct(
             reprojection_errors.append(float(error))
 
     if len(cloud_points) < 8:
-        result = _static_bearing_reconstruction(
+        result = _depth_or_bearing_reconstruction(
             video_path,
             frames,
             normalized_observations,
+            source_meta=source_meta,
             max_points=max_points,
-            warning="multi-view triangulation produced too few reliable scene points; falling back to bearing-only view",
+            warning="multi-view triangulation produced too few reliable scene points; falling back to depth prior or bearing-only view",
         )
         result["timing_s"] = round(time.perf_counter() - started, 3)
         return result
@@ -1097,6 +1446,8 @@ def _run_external_command(
 
 def _describe_backend(backend_id: str) -> dict[str, Any]:
     lingbot = _lingbot_configured()
+    if backend_id == "midas_depth":
+        return depth_backend_info()
     return {
         "lingbot-map": {
             "available": lingbot,
@@ -1128,6 +1479,7 @@ def world3d_capabilities() -> dict[str, Any]:
         "backends": {
             "lingbot-map": _describe_backend("lingbot-map"),
             "external": _describe_backend("external"),
+            "midas_depth": _describe_backend("midas_depth"),
             "opencv_sfm": _describe_backend("opencv_sfm"),
         },
     }
@@ -1135,6 +1487,8 @@ def world3d_capabilities() -> dict[str, Any]:
 
 def _requested_backend() -> str:
     raw = (os.environ.get("LENSLAB_3D_BACKEND", "auto").strip() or "auto").lower()
+    if raw in ("midas", "midas-depth", "midas_depth", "depth", "monocular-depth", "depth-prior"):
+        return "midas_depth"
     if raw in ("opencv", "opencv_sfm", "opencv-sfm", "builtin", "auto"):
         if raw != "auto":
             return "opencv_sfm"
@@ -1183,6 +1537,41 @@ def reconstruct_video_world3d(
             progress({"stage": "reconstructing_3d", "backend": backend})
         except Exception:
             pass
+
+    if backend == "midas_depth":
+        started = time.perf_counter()
+        if depth_model_available():
+            try:
+                times = [0.0]
+                if source_meta and float(source_meta.get("duration_s") or 0.0) > 0.0:
+                    duration = float(source_meta["duration_s"])
+                    try:
+                        desired = max(2, min(12, int(os.environ.get("LENSLAB_DEPTH_KEYFRAMES", "6"))))
+                    except ValueError:
+                        desired = 6
+                    times = [round(duration * (index + 0.5) / desired, 6) for index in range(desired)]
+                depth_payload = _depth_scene_reconstruction(
+                    path, times, observations_payload, source_meta=source_meta
+                )
+                if depth_payload is not None:
+                    depth_payload["requested_provider"] = "midas_depth"
+                    depth_payload["fallback_used"] = False
+                    return depth_payload
+            except Exception as error:  # noqa: BLE001
+                provider_error = str(error)[:400]
+            else:
+                provider_error = "depth model failed to produce a reconstruction"
+        else:
+            provider_error = "depth ONNX model was not found"
+        fallback = _opencv_sfm_reconstruct(path, observations_payload, source_meta=source_meta)
+        fallback["requested_provider"] = "midas_depth"
+        fallback["fallback_used"] = True
+        fallback["provider_error"] = provider_error
+        fallback.setdefault("warnings", []).insert(
+            0,
+            f"configured 3D backend 'midas_depth' unavailable ({provider_error[:160]}); used fallback",
+        )
+        return fallback
 
     if backend in ("lingbot-map", "external") or backend in _EXTERNAL_BACKENDS.values():
         started = time.perf_counter()

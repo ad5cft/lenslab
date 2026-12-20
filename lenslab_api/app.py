@@ -86,6 +86,7 @@ from .config import (
 )
 from .corrections import CorrectionError, apply_correction
 from .jobs import JobError, JobRecord, JobStore, analyze_request, start_job_thread
+from . import lab_store
 from .kernel import KernelError, find_kernel_binary, parse_csv
 from .routes import VideoLookupError, load_video_record as load_video_record_from_disk, resolve_video_path
 from .service import _validate_calibration, execute_analysis, optional_number, summarize_result
@@ -293,9 +294,43 @@ def create_app(
                 metadata=metadata or {},
                 include_raw_result=False,
             )
-        except (KnowledgeStoreError, DerivationError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - knowledge persistence is best-effort
             logger.warning("knowledge persistence skipped for %s: %s", result.get("analysis_id"), error)
             return None
+
+    def persist_lab_result(result: dict[str, Any], parsed: dict[str, Any] | None = None) -> None:
+        """Save the full Video Lab result so reopening history never re-runs AI/tracking."""
+        try:
+            request_payload = {
+                "mode": (parsed or {}).get("mode", result.get("mode")),
+                "bbox": list((parsed or {}).get("bbox") or []),
+                "mass_kg": (parsed or {}).get("mass_kg"),
+                "start_time_s": (parsed or {}).get("start_time_s", 0.0),
+                "calibration": (parsed or {}).get("calibration"),
+                "parameters": (parsed or {}).get("parameters") or {},
+            }
+            lab_store.save_analysis(result, request=request_payload)
+        except Exception as error:  # noqa: BLE001 - persistence must not fail a live analysis
+            logger.warning("video lab result persistence skipped for %s: %s", result.get("analysis_id"), error)
+
+    def resolve_lab_thumbnail(analysis_id: str) -> Path | None:
+        cached = lab_store.thumbnail_path(analysis_id)
+        if cached.exists() and cached.stat().st_size > 0:
+            return cached
+        record = lab_store.load_analysis(analysis_id)
+        if not record:
+            return None
+        video_id = record.get("video_id")
+        if not video_id:
+            return None
+        result = load_video_record(str(video_id))
+        if result is None:
+            return None
+        try:
+            video_path = resolve_video_path(result, data_directory())
+        except VideoLookupError:
+            return None
+        return lab_store.generate_thumbnail(video_path, analysis_id)
 
     def upload_root() -> Path:
         root = data_directory() / "videos"
@@ -1326,6 +1361,29 @@ def create_app(
             content_disposition_type="inline",
         )
 
+    @app.get("/v1/videos/{video_id}/thumbnail")
+    def get_video_thumbnail(video_id: str) -> FileResponse:
+        record = load_video_record(video_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "video_not_found", "message": f"unknown video_id {video_id}"}},
+            )
+        try:
+            path = resolve_video_path(record, data_directory())
+        except VideoLookupError as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "video_not_found", "message": str(error)}},
+            ) from error
+        thumb = lab_store.generate_thumbnail(path, f"video-{video_id}")
+        if thumb is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "thumbnail_unavailable", "message": "thumbnail could not be generated"}},
+            )
+        return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+
     @app.delete("/v1/videos/{video_id}")
     def delete_video(video_id: str) -> dict[str, Any]:
         record = load_video_record(video_id)
@@ -2243,6 +2301,16 @@ def create_app(
             )
         use_external_raw = source.get("use_external_vision", payload.get("use_external_vision"))
         use_external_vision = None if use_external_raw is None else bool(use_external_raw)
+        cache_key = lab_store.context_cache_key(
+            video_id=str(video_id),
+            video_path=video_path,
+            bbox=bbox,
+            start_time_s=start_time_s,
+            use_external_vision=use_external_vision,
+        )
+        cached = lab_store.load_cached_context(cache_key)
+        if cached is not None:
+            return {"video_id": str(video_id), "context": cached, "cached": True}
         try:
             context = estimate_observation_context(
                 video_path,
@@ -2255,7 +2323,8 @@ def create_app(
                 status_code=422,
                 detail={"error": {"code": "video_context_error", "message": str(error)}},
             ) from error
-        return {"video_id": str(video_id), "context": context}
+        lab_store.save_cached_context(cache_key, context)
+        return {"video_id": str(video_id), "context": context, "cached": False}
 
     @app.post("/v1/lab/analyze")
     def video_lab_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
@@ -2282,6 +2351,7 @@ def create_app(
             ) from error
         increment_metric("video_lab_analyses_total")
         persist_knowledge_result(result, metadata={"source": "video_lab", "mode": parsed["mode"]})
+        persist_lab_result(result, parsed)
         return result
 
     @app.post("/v1/lab/jobs", status_code=202)
@@ -2316,6 +2386,7 @@ def create_app(
             )
             increment_metric("video_lab_analyses_total")
             persist_knowledge_result(result, metadata={"source": "video_lab_job", "mode": parsed["mode"]})
+            persist_lab_result(result, parsed)
             return {
                 "result": result,
                 "warnings": list(result.get("warnings", [])),
@@ -2376,6 +2447,51 @@ def create_app(
             )
         app.state.store.delete(job_id)
         return {"deleted": True, "job_id": job_id}
+
+    @app.get("/v1/lab/analyses")
+    def list_saved_lab_analyses(
+        limit: int = 50,
+        offset: int = 0,
+        video_id: str | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        offset = max(0, offset)
+        items = lab_store.list_analyses(limit=limit, offset=offset, video_id=video_id, mode=mode)
+        return {"schema_version": 1, "count": len(items), "analyses": items}
+
+    @app.get("/v1/lab/analyses/{analysis_id}")
+    def get_saved_lab_analysis(analysis_id: str) -> dict[str, Any]:
+        record = lab_store.load_analysis(analysis_id)
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "analysis_not_found", "message": f"unknown saved analysis {analysis_id}"}},
+            )
+        return record
+
+    @app.delete("/v1/lab/analyses/{analysis_id}")
+    def delete_saved_lab_analysis(analysis_id: str) -> dict[str, Any]:
+        if not lab_store.delete_analysis(analysis_id):
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "analysis_not_found", "message": f"unknown saved analysis {analysis_id}"}},
+            )
+        try:
+            lab_store.thumbnail_path(analysis_id).unlink(missing_ok=True)
+        except ValueError:
+            pass
+        return {"deleted": True, "analysis_id": analysis_id}
+
+    @app.get("/v1/lab/analyses/{analysis_id}/thumbnail")
+    def get_saved_lab_analysis_thumbnail(analysis_id: str) -> FileResponse:
+        thumb = resolve_lab_thumbnail(analysis_id)
+        if thumb is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "thumbnail_unavailable", "message": f"no thumbnail for analysis {analysis_id}"}},
+            )
+        return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
 
     @app.post("/v1/evidence/project")
     def project_evidence_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
