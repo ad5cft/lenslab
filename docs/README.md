@@ -19,4 +19,4 @@
 - [Ecosystem assessment](ECOSYSTEM.md) — 19 external science/vision repositories, licenses, roles, optional integration paths.
 - [Frontier validation](FRONTIER_VALIDATION.md) — real internet videos/data stress tests across growth, colour, oscillation, particle diffusion and astronomy.
 
-These documents describe intended direction. They do not imply that components have already been implemented.
+Each document distinguishes implemented/tested components, implemented-with-limitations components, experimental/advisory features, and planned work. See [Architecture](ARCHITECTURE.md) for the current implementation status; historical concept notes do not override the code and tests.

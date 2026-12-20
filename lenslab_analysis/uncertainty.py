@@ -190,6 +190,18 @@ def propagate_error_budget(
         "schema_version": 1,
         "report_kind": "error_budget",
         "analysis_id": envelope.get("analysis_id"),
+        "uncertainty_semantics": {
+            "combined_half_width": "first-order quadrature combination of residual-statistical and explicitly supplied systematic components at the requested coverage level",
+            "not_included": [
+                "model misspecification uncertainty",
+                "structural uncertainty (identity swaps, occlusion, missing physics)",
+                "cross-axis covariance unless supplied through the input components",
+                "calibration/observation uncertainty not explicitly passed as parameters",
+            ],
+            "interpretation": "the combined half-width is not a complete physical measurement uncertainty, and statistical residuals are not total measurement error",
+            "model_uncertainty": "not_quantified",
+            "structural_uncertainty": "not_quantified",
+        },
         "inputs": {
             "calibration_relative_uncertainty": calibration,
             "timing_uncertainty_s": timing_sigma,

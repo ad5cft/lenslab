@@ -26,7 +26,7 @@ logger = logging.getLogger("lenslab.jobs")
 
 JOB_SCHEMA_VERSION = 1
 JOB_STATUSES = ("queued", "running", "succeeded", "failed")
-JOB_KINDS = ("analysis", "pipeline")
+JOB_KINDS = ("analysis", "pipeline", "video_lab")
 
 
 class JobError(RuntimeError):

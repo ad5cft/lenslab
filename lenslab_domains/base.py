@@ -390,6 +390,8 @@ def make_measurement(
     uncertainty: list[float] | None = None,
     uncertainty_status: dict[str, Any] | None = None,
     limitations: list[str] | None = None,
+    assumptions: list[str] | None = None,
+    parameter_origins: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if status == "indeterminate" and value is not None:
         raise DomainError(f"indeterminate measurement {measurement_id!r} must have value null")
@@ -439,6 +441,10 @@ def make_measurement(
         "limitations": list(limitations or [
             "domain estimate depends on the stated model and input assumptions",
         ]),
+        "assumptions": list(assumptions or []),
+        "parameter_origins": dict(parameter_origins or {
+            "model_parameters": "estimated_from_observations",
+        }),
         "uncertainty_status": uncertainty_status,
     }
 
@@ -494,6 +500,8 @@ def build_domain_result(
         },
     }
     validate_domain_result(result)
+    from lenslab_evidence import attach_common_evidence
+    attach_common_evidence(result)
     return result
 
 
@@ -594,6 +602,20 @@ def validate_domain_result(result: Any) -> bool:
             raise DomainError(f"indeterminate measurement {measurement_id!r} must have null value")
         if not isinstance(item.get("limitations"), list) or not item["limitations"]:
             raise DomainError(f"measurement {measurement_id!r} requires limitations")
+        if "parameter_origins" in item:
+            origins = item.get("parameter_origins")
+            if not isinstance(origins, dict):
+                raise DomainError(f"measurement {measurement_id!r} parameter_origins must be an object")
+            allowed_origins = {
+                "observed", "user_supplied", "instrument_calibrated",
+                "estimated_from_observations", "inferred_under_model",
+                "assumed", "unidentifiable",
+            }
+            for key, origin in origins.items():
+                if not isinstance(key, str) or origin not in allowed_origins:
+                    raise DomainError(f"measurement {measurement_id!r} has invalid parameter origin {origin!r}")
+        if "assumptions" in item and not isinstance(item.get("assumptions"), list):
+            raise DomainError(f"measurement {measurement_id!r} assumptions must be a list")
     for event in result.get("events", []):
         if not isinstance(event, dict):
             raise DomainError("event must be an object")

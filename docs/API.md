@@ -728,3 +728,8 @@ The MOG2 motion providers accept `tracking: {"compensate_camera": true,
 background subtraction for small camera pans; rotation, zoom, and parallax are
 not corrected, invalid borders are masked, and coordinates are reported in the
 stabilized first-frame image plane with a warning.
+### Video Lab context and evidence projection
+
+- `POST /v1/lab/jobs` / `GET /v1/lab/jobs/{id}` / `GET /v1/lab/jobs/{id}/result` — asynchronous Video Lab analysis with progress stages (`tracking`, `inferring`, `estimating_context`, `complete`). Supports `start_time_s` (selection frame), `processing_max_dim`, `stop_after_missing_s` and `max_frames` parameters.
+- `POST /v1/lab/context` — advisory observation context/estimates (local heuristics plus optional OpenAI-compatible vision provider via `LENSLAB_VISION_API_URL`, `LENSLAB_VISION_API_KEY`, `LENSLAB_VISION_MODEL`). Estimates are labelled `estimate_not_measurement`.
+- `POST /v1/evidence/project` — project a v3 envelope, domain analysis or Video Lab result into `lenslab.common_evidence.v1`.

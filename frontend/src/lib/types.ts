@@ -189,6 +189,43 @@ export interface LabMeasurement {
   limitations: string[];
 }
 
+export interface LabContextEstimate {
+  id: string;
+  category: string;
+  label: string;
+  value: number | string | null;
+  unit: string | null;
+  range: number[] | null;
+  confidence: number;
+  confidence_label: string;
+  status: string;
+  identifiable: boolean;
+  basis: string;
+  assumptions: string[];
+  limitations: string[];
+  method: string;
+}
+
+export interface LabContext {
+  schema_version: number;
+  provider: string;
+  content_type: string;
+  recommended_domain: string;
+  suggested_mode: LabMode;
+  confidence: number;
+  confidence_label: string;
+  summary: string;
+  rationale: string[];
+  suggested_start_time_s: number;
+  suggested_bbox: number[] | null;
+  analysis_time_s: number;
+  selection_features: Record<string, unknown>;
+  features_summary: Record<string, unknown>;
+  estimates: LabContextEstimate[];
+  warnings: string[];
+  limitations: string[];
+}
+
 export interface VideoLabResult {
   schema_version: number;
   result_kind: string;
@@ -212,10 +249,15 @@ export interface VideoLabResult {
     tracked_frame_count: number;
     sampled_frame_count?: number;
     frame_stride?: number;
+    start_time_s?: number;
+    stop_reason?: string;
+    processing_max_dim?: number;
     coverage: number;
     warnings: string[];
     sources: string[];
   };
+  context?: LabContext | null;
+  estimates?: LabContextEstimate[];
   series: LabSeries[];
   charts: LabChart[];
   measurements: LabMeasurement[];

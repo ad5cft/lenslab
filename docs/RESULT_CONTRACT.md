@@ -41,6 +41,10 @@ A perception score is provider-specific. For the current OpenCV template matcher
 - Events are hypotheses, not asserted ground truth. Confidence, when present, needs an explicit basis and must not be interpreted as calibrated probability unless validated as such.
 - Derived measurements, relationships, and events cite evidence. Consumers should resolve these references and preserve source provenance.
 
+## Cross-domain common evidence projection
+
+The v3 wire contract above is unchanged. Alongside it, `lenslab_evidence.py` defines `lenslab.common_evidence.v1`, a non-destructive projection shared by v3 envelopes, `domain_analysis` results and `video_lab` results (also available at `POST /v1/evidence/project`). It carries parameter origins, uncertainty semantics distinguishing statistical intervals from calibration/model/structural uncertainty and identifiability, and a common evidence/model/event/calibration shape. Python-produced domain and Video Lab results embed this projection under `common_evidence`.
+
 ## Evolution rules
 
 - v1 is immutable; v2 added explicit perception-score provenance to observations; v3 adds uncertainty, event status, and the validated decoder.

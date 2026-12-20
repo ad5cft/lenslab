@@ -1,6 +1,13 @@
 # LensLab: System Architecture
 
-This document describes a target architecture, not a claim that these components already exist. The repository is currently a minimal starting point. Build the architecture incrementally and keep each boundary testable.
+This document describes LensLab's architecture and clearly separates what is implemented and tested from what remains planned or experimental. LensLab is no longer a minimal starting point: it has a working video ingestion/tracking path, a deterministic Rust/Python mechanics kernel, versioned results, a SQLite world store, scientific domain modules, and a FastAPI + Next.js interface.
+
+## Current implementation status
+
+- **Implemented and tested:** video upload and metadata probing; user-selected region tracking (template, colour segmentation, optical flow, bright blob, motion, optional SAM 2); Rust v3 mechanics result envelope and world-model validation; ASGI API with synchronous and asynchronous jobs; Video Lab modes `motion`, `growth`, `color`, `particles`, `photometry`; scientific domain operations for biology, physics, chemistry, astronomy, materials, earth and neuroscience; uncertainty/error-budget and model-comparison utilities; cross-modal/channel alignment and prospective experiment advice; SQLite world-state store with revisions and corrections; real-data and frontier validation scripts.
+- **Implemented with explicit limitations:** monocular 3D reconstruction and general camera pose are not implemented (planar scale calibration only); some domain operations cover a narrow, documented slice (for example astronomy periodicity, not FITS/WCS/source extraction); perception providers are classical CPU heuristics by default with optional external providers.
+- **Experimental/advisory:** observation context classification and AI/heuristic attribute estimates (plant/object/material/mass priors) are advisory suggestions only and are never used silently as measurements or physics parameters.
+- **Planned:** broader scientific file adapters (FITS, spectra, calibrated instruments), learned perception/tracking providers, multi-view reconstruction, durable distributed job queues, and deeper domain models.
 
 ## System flow
 
@@ -26,7 +33,7 @@ A result may be revised as perception improves or a user corrects an observation
 
 ### 1. Observation adapters
 
-The first working batch adapter accepts upstream tracked 2D points as CSV and preserves source IDs and timestamps. It does not ingest raw video. The next adapter should decode a supported video and extract frames/timestamps while retaining source identity and relevant metadata. Later adapters may support still images, audio, sensor time series, documents, 3D data, and simulation outputs.
+The video adapter decodes uploaded video with OpenCV/FFmpeg, preserves source identity, timestamps, metadata and warnings, and emits image-space observations. A CSV tracked-points adapter and audio-envelope adapter also exist. Later adapters may support still images, scientific image formats, spectra, FITS, sensor time series, documents, 3D data, and simulation outputs.
 
 Each adapter should normalize transport and metadata without pretending all modalities are equivalent. Preserve modality-specific information and timestamps.
 
@@ -48,7 +55,7 @@ The representation must distinguish:
 - a relationship or event with its own evidence and confidence;
 - unknown or competing hypotheses.
 
-The SQLite world store (`LENSLAB_DATA_DIR/worlds.sqlite3`) persists result envelopes as immutable revisions and supports observation/calibration/entity corrections, competing hypotheses, entity resolution, and filtered queries (see [API.md](API.md), [WORLD_STATE.md](WORLD_STATE.md)). The `lenslab_domains` package extends the same evidence discipline beyond video to chemistry, biology, physics, astronomy, materials, earth, and neuroscience scalar/series data (see [DOMAINS.md](DOMAINS.md)). The minimal reference console in `frontend/` exercises the API without coupling the backend to a UI framework.
+The SQLite world store (`LENSLAB_DATA_DIR/worlds.sqlite3`) persists result envelopes as immutable revisions and supports observation/calibration/entity corrections, competing hypotheses, entity resolution, and filtered queries (see [API.md](API.md), [WORLD_STATE.md](WORLD_STATE.md)). The `lenslab_domains` package extends the same evidence discipline beyond video to chemistry, biology, physics, astronomy, materials, earth, and neuroscience scalar/series data (see [DOMAINS.md](DOMAINS.md)). The Next.js console in `frontend/` exposes an interactive Video Lab workstation (selection, scrubbing, async job progress, synchronized overlays and charts) plus the API/scientific workbench without coupling the backend to a UI framework.
 
 Avoid designing a universal ontology before validating real use cases. Begin with the entities, tracks, events, and measurements required by the first mechanics workflow; extend through versioned schemas. The Rust kernel now includes a minimal `WorldModel` with entities, relationships, event hypotheses, observations, calibration records, and measurements. Its validator checks IDs, observation validity, evidence/entity references, non-empty support for measurements/relationships/events, event/evidence temporal overlap, intervals, and confidence metadata. This is structural/evidence-link validation only; it does not establish semantic or physical truth, and the structs are not yet a versioned serialized API schema.
 
@@ -61,6 +68,10 @@ Keep the boundary narrow: versioned input/output records, explicit errors, repro
 ### 5. Domain inference modules
 
 Modules apply domain-specific constraints and models. The first module is classical mechanics for a moving object and a possible bounce. It may fit candidate trajectories, estimate motion, and test whether an event hypothesis is consistent with observations. Do not force unrelated domains into one physics model.
+
+### 5.1 Common evidence and provenance substrate
+
+The v3 mechanics `world_model`, the v1 `domain_analysis` envelope, and the `video_lab` result retain domain-specific mathematical representations, but all project into one shared evidence-and-provenance contract in `lenslab_evidence.py` (`lenslab.common_evidence.v1`). The projection normalises observations/evidence references, measurements with value/unit/status/method/evidence, uncertainty semantics (statistical vs calibration/model/structural/identifiability), parameter origins (`observed`, `user_supplied`, `instrument_calibrated`, `estimated_from_observations`, `inferred_under_model`, `assumed`, `unidentifiable`), models, events, calibrations, assumptions, limitations, warnings and provenance. Python-produced domain and Video Lab results embed `common_evidence`; any supported result can be projected on demand via `lenslab_evidence.project_common_evidence` or `POST /v1/evidence/project`. This unifies evidence semantics without forcing every domain into a Euclidean 3D scene graph.
 
 ### 6. Verification and provenance
 

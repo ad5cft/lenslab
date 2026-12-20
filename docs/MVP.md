@@ -110,16 +110,26 @@ each object is a separate single-track analysis and each object envelope names i
 - Evidence references, methods, assumptions, uncertainty status, and limitations.
 - Clear distinction between observed, estimated, calibrated, and indeterminate quantities.
 
-## Out of scope for the first milestone
+## Current status beyond the first milestone
 
-- General-purpose 3D reconstruction from arbitrary monocular footage.
-- Guaranteed physical force, mass, or collision-property recovery.
-- Universal video understanding or a universal ontology.
-- Multiple unrelated scientific domains.
-- Custom training of a foundation perception model.
-- Proprietary hardware or claims that ordinary video replaces all instruments.
+The first milestone above is implemented and tested. The repository now also includes:
 
-These are not rejected as long-term research directions; they are not prerequisites for proving this first slice.
+- **Video Lab** (`/v1/lab/analyze`, async `/v1/lab/jobs`, and the interactive frontend): user selection with scrubbing/`start_time_s`, downscaled CPU tracking, early target-loss and scene-cut stopping, and `motion`, `growth`, `color`, `particles`, and `photometry` modes. Typical clips return measured results in seconds; a 38 s bouncing-ball segment processes in ~16 s on CPU.
+- **Advisory context estimates** (`POST /v1/lab/context`, embedded in Video Lab results): local heuristic scene/object/material/plant classification plus optional OpenAI-compatible vision-provider estimates. All estimates are labelled `estimate_not_measurement` with confidence/basis/assumptions/limitations and are never silently used as physics parameters. Mass is never defaulted: without user-supplied mass, momentum, impulse and kinetic energy are reported as indeterminate.
+- **Scientific domain modules** (`lenslab_domains`, `/v1/domains/...`): narrow but validated operations across biology, physics, chemistry, astronomy, materials, earth and neuroscience, unified with the v3 mechanics envelope through the shared `lenslab.common_evidence.v1` projection (`lenslab_evidence.py`).
+- **Validation:** real-data and synthetic validation scripts/reports under `lenslab_eval/` and `docs/` cover tracking errors, growth, chemistry, oscillation, particle diffusion, astronomy periodicity and frontier data.
+
+## Still out of scope
+
+- General-purpose 3D reconstruction from arbitrary monocular footage or camera pose estimation.
+- Guaranteed physical force, mass, or collision-property recovery from video alone.
+- Universal video understanding or a universal ontology; context classification is heuristic/advisory.
+- Chemical identification/species identification from RGB video; those require independent evidence.
+- Broad modality support (FITS/WCS, spectra, calibrated instruments) beyond the narrow documented domain slices.
+- Custom training of foundation perception models or durable distributed job infrastructure.
+- Claims that ordinary video replaces physical instruments or calibrated measurement.
+
+These remain future directions, not prerequisites for the implemented slice.
 
 ## Acceptance criteria
 

@@ -75,6 +75,7 @@ def extract_aperture_photometry(
     bbox: tuple[int, int, int, int],
     *,
     ring_margin: int | None = None,
+    start_time_s: float = 0.0,
 ) -> PhotometryResult:
     """Extract a background-subtracted aperture light curve from a video."""
     capture = cv2.VideoCapture(str(video_path))
@@ -84,6 +85,11 @@ def extract_aperture_photometry(
     fps = float(capture.get(cv2.CAP_PROP_FPS))
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if not math.isfinite(start_time_s) or start_time_s < 0.0:
+        capture.release()
+        raise TrackingError("start_time_s must be a non-negative finite number")
+    if start_time_s > 0.0:
+        capture.set(cv2.CAP_PROP_POS_MSEC, start_time_s * 1000.0)
     ok, first = capture.read()
     if not ok or first is None:
         capture.release()

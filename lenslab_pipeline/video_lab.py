@@ -25,6 +25,9 @@ from lenslab_domains import DomainError, analyze_domain
 from lenslab_domains.statistics import StatisticsError, ols_linear
 from lenslab_video import extract_aperture_photometry, track_particles, track_selected_region
 
+from .vision_context import estimate_observation_context
+from lenslab_evidence import attach_common_evidence
+
 from .pipeline import _analyze_track, _validate_calibration
 
 VALID_LAB_MODES = ("motion", "growth", "color", "particles", "photometry")
@@ -130,17 +133,24 @@ def _measurement(
     status: str = "estimated",
     method: str = "video_lab",
     limitations: list[str] | None = None,
+    assumptions: list[str] | None = None,
+    parameter_origins: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    clean_value = None if value is None or (isinstance(value, float) and not math.isfinite(value)) else value
+    if clean_value is None and status != "indeterminate":
+        status = "indeterminate"
     return {
         "id": measurement_id,
         "label": label,
-        "value": None if value is None or (isinstance(value, float) and not math.isfinite(value)) else value,
+        "value": clean_value,
         "unit": unit,
         "uncertainty": uncertainty if uncertainty is not None and math.isfinite(uncertainty) else None,
         "note": note,
         "status": status,
         "method": method,
         "limitations": limitations or [],
+        "assumptions": list(assumptions or []),
+        "parameter_origins": dict(parameter_origins or {}),
     }
 
 
@@ -165,8 +175,8 @@ def _trim_points(samples: list[Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray
 
 
 def _mean_measurements(measurements: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    "Drop measurements that could not be identified while preserving the rest."
-    return [item for item in measurements if item.get("value") is not None]
+    "Keep numeric measurements and explicit indeterminate results; drop unlabelled empty slots."
+    return [item for item in measurements if item.get("value") is not None or item.get("status") == "indeterminate"]
 
 
 def _count_video_frames(path: Path) -> int:
@@ -189,6 +199,40 @@ def _unit_context(calibration: dict[str, float] | None) -> tuple[float, str, str
     return meters_per_pixel, "m", "m/s", "m/s²", "m²", "m²/s"
 
 
+def _attach_context(
+    result: dict[str, Any],
+    path: Path,
+    *,
+    bbox: tuple[int, int, int, int] | None,
+    start_time_s: float,
+    progress: Any | None = None,
+) -> dict[str, Any]:
+    """Attach non-authoritative observation context and AI/heuristic estimates."""
+    if progress is not None:
+        try:
+            progress({"stage": "estimating_context", "mode": result.get("mode", "video")})
+        except Exception:
+            pass
+    try:
+        context = estimate_observation_context(
+            path,
+            bbox=bbox,
+            start_time_s=start_time_s,
+        )
+    except Exception as error:  # noqa: BLE001 - context is advisory and must not fail measurements
+        result.setdefault("warnings", []).append(f"observation context estimate skipped: {error}")
+        result["context"] = None
+        result["estimates"] = []
+        return attach_common_evidence(result)
+    result["context"] = context
+    result["estimates"] = list(context.get("estimates", []))
+    if context.get("warnings"):
+        result.setdefault("warnings", []).extend(
+            f"context: {warning}" for warning in context["warnings"]
+        )
+    return attach_common_evidence(result)
+
+
 def _analyze_particles_lab(
     path: Path,
     *,
@@ -197,8 +241,16 @@ def _analyze_particles_lab(
     video_id: str | None,
     calibration: dict[str, float] | None,
     parameters: dict[str, Any] | None,
+    progress: Any | None = None,
 ) -> dict[str, Any]:
     params = dict(parameters or {})
+    def notify(stage: str, **extra: Any) -> None:
+        if progress is not None:
+            try:
+                progress({"stage": stage, "mode": "particles", **extra})
+            except Exception:
+                pass
+    notify("detecting", detail="detecting blobs across frames")
     length_scale, length_unit, speed_unit, _, area_unit, diffusion_unit = _unit_context(calibration)
     try:
         max_distance = (
@@ -222,6 +274,7 @@ def _analyze_particles_lab(
     except ValueError as error:
         raise ValueError(f"invalid particle tracking parameter: {error}") from error
 
+    notify("inferring", tracks=len(multi.tracks))
     tracks_payload: list[dict[str, Any]] = []
     track_speeds: list[float] = []
     track_drifts: list[float] = []
@@ -470,6 +523,7 @@ def _analyze_particles_lab(
             "note": "inspired by scikit-image blob detection and trackpy MSD workflows; implemented with numpy/opencv for CPU portability",
         },
     }
+    notify("complete", tracks=len(tracks_payload))
     return _finite(result)
 
 
@@ -481,11 +535,20 @@ def _analyze_photometry_lab(
     video_id: str | None,
     calibration: dict[str, float] | None,
     parameters: dict[str, Any] | None,
+    start_time_s: float = 0.0,
+    progress: Any | None = None,
 ) -> dict[str, Any]:
     params = dict(parameters or {})
     ring_raw = params.get("ring_margin")
     ring_margin = None if ring_raw is None else int(ring_raw)
-    photometry = extract_aperture_photometry(path, tuple(int(v) for v in bbox), ring_margin=ring_margin)
+    if progress is not None:
+        try:
+            progress({"stage": "measuring_lightcurve", "mode": "photometry"})
+        except Exception:
+            pass
+    photometry = extract_aperture_photometry(
+        path, tuple(int(v) for v in bbox), ring_margin=ring_margin, start_time_s=start_time_s
+    )
     samples = list(photometry.samples)
     times = np.asarray([sample.timestamp_s for sample in samples], dtype=np.float64)
     flux = np.asarray([sample.flux for sample in samples], dtype=np.float64)
@@ -531,6 +594,11 @@ def _analyze_photometry_lab(
         ),
     ]
     domain_results: dict[str, Any] = {}
+    if progress is not None:
+        try:
+            progress({"stage": "inferring", "mode": "photometry"})
+        except Exception:
+            pass
     if len(times) >= 8 and np.std(flux) > 0.0:
         try:
             periodicity = analyze_domain(
@@ -644,6 +712,11 @@ def _analyze_photometry_lab(
             "aperture_background": "surrounding annulus",
         },
     }
+    if progress is not None:
+        try:
+            progress({"stage": "complete", "mode": "photometry"})
+        except Exception:
+            pass
     return _finite(result)
 
 
@@ -657,7 +730,9 @@ def analyze_video_lab(
     calibration: dict[str, float] | None = None,
     mass_kg: float | None = None,
     parameters: dict[str, Any] | None = None,
+    start_time_s: float = 0.0,
     use_rust: bool = True,
+    progress: Any | None = None,
 ) -> dict[str, Any]:
     """Track a selected region and compute mode-specific science.
 
@@ -671,8 +746,8 @@ def analyze_video_lab(
         raise ValueError(f"mode must be one of {', '.join(VALID_LAB_MODES)}")
     calibration = _validate_calibration(calibration)
     if mass_kg is None:
-        mass = 1.0
-        mass_assumed = True
+        mass: float | None = None
+        mass_assumed = False
     else:
         mass = float(mass_kg)
         if not math.isfinite(mass) or mass <= 0.0:
@@ -684,23 +759,27 @@ def analyze_video_lab(
     if bbox is not None:
         roi = tuple(int(v) for v in bbox)
     if mode == "particles":
-        return _analyze_particles_lab(
+        result = _analyze_particles_lab(
             path, roi=roi, analysis_id=analysis_id, video_id=video_id,
-            calibration=calibration, parameters=parameters,
+            calibration=calibration, parameters=parameters, progress=progress,
         )
+        return _attach_context(result, path, bbox=roi, start_time_s=start_time_s, progress=progress)
     if roi is None:
         raise ValueError(f"bbox is required for mode {mode!r}")
     if mode == "photometry":
-        return _analyze_photometry_lab(
+        result = _analyze_photometry_lab(
             path, bbox=roi, analysis_id=analysis_id, video_id=video_id,
             calibration=calibration, parameters=parameters,
+            start_time_s=start_time_s, progress=progress,
         )
+        return _attach_context(result, path, bbox=roi, start_time_s=start_time_s, progress=progress)
     bbox = roi
     params = dict(parameters or {})
     stride_raw = params.get("frame_stride")
     if stride_raw is None and mode in ("growth", "color"):
         total_frames = _count_video_frames(path)
-        max_frames_raw = params.get("max_frames", 300)
+        default_max_frames = 120 if mode == "color" else 180
+        max_frames_raw = params.get("max_frames", default_max_frames)
         try:
             max_frames = int(max_frames_raw)
         except (TypeError, ValueError) as error:
@@ -717,8 +796,40 @@ def analyze_video_lab(
             raise ValueError("frame_stride must be an integer") from error
         if stride < 1:
             raise ValueError("frame_stride must be a positive integer")
-    track = track_selected_region(path, tuple(int(v) for v in bbox), mode=mode, frame_stride=stride)
+    try:
+        processing_max_dim = int(params.get("processing_max_dim", 400))
+    except (TypeError, ValueError) as error:
+        raise ValueError("processing_max_dim must be an integer") from error
+    try:
+        stop_after_missing_s = float(params.get("stop_after_missing_s", 1.25))
+    except (TypeError, ValueError) as error:
+        raise ValueError("stop_after_missing_s must be a number") from error
+    if not math.isfinite(start_time_s) or start_time_s < 0.0:
+        raise ValueError("start_time_s must be a non-negative finite number")
+    if progress is not None:
+        try:
+            progress({"stage": "tracking", "mode": mode, "frame_stride": stride})
+        except Exception:
+            pass
+    track = track_selected_region(
+        path,
+        tuple(int(v) for v in bbox),
+        mode=mode,
+        frame_stride=stride,
+        start_time_s=start_time_s,
+        processing_max_dim=processing_max_dim,
+        stop_after_missing_s=stop_after_missing_s,
+        progress=progress,
+    )
     params["frame_stride"] = stride
+    params["start_time_s"] = start_time_s
+    params["stop_after_missing_s"] = stop_after_missing_s
+    params["processing_max_dim"] = processing_max_dim
+    if progress is not None:
+        try:
+            progress({"stage": "inferring", "mode": mode, "tracked_frames": len(track.samples)})
+        except Exception:
+            pass
     samples = list(track.samples)
     times, xs, ys = _trim_points(samples)
     if len(times) < 2:
@@ -768,12 +879,16 @@ def analyze_video_lab(
         # the chart but also summarise robustly (peak and median).
         speed_display = speed * length_scale
         acceleration_display = acceleration * length_scale
-        momentum = mass * speed_display
-        momentum_x = mass * vx * length_scale
-        momentum_y = mass * vy * length_scale
-        kinetic_energy = 0.5 * mass * speed_display ** 2
+        has_mass = mass is not None
         energy_unit = "J" if meters_per_pixel is not None else f"kg·{length_unit}²/s²"
         momentum_unit = f"kg·{speed_unit}"
+        if has_mass:
+            momentum = mass * speed_display
+            momentum_x = mass * vx * length_scale
+            momentum_y = mass * vy * length_scale
+            kinetic_energy = 0.5 * mass * speed_display ** 2
+        else:
+            momentum = momentum_x = momentum_y = kinetic_energy = np.full_like(speed_display, np.nan)
         base_series()
         series.extend([
             _series("speed", "Speed", speed_unit, times, speed_display),
@@ -782,11 +897,14 @@ def analyze_video_lab(
             _series("acceleration", "Acceleration magnitude", acceleration_unit, times, acceleration_display),
             _series("acceleration_x", "Horizontal acceleration", acceleration_unit, times, ax * length_scale),
             _series("acceleration_y", "Vertical acceleration", acceleration_unit, times, ay * length_scale),
-            _series("momentum", "Momentum magnitude", momentum_unit, times, momentum),
-            _series("momentum_x", "Horizontal momentum", momentum_unit, times, momentum_x),
-            _series("momentum_y", "Vertical momentum", momentum_unit, times, momentum_y),
-            _series("kinetic_energy", "Kinetic energy", energy_unit, times, kinetic_energy),
         ])
+        if has_mass:
+            series.extend([
+                _series("momentum", "Momentum magnitude", momentum_unit, times, momentum),
+                _series("momentum_x", "Horizontal momentum", momentum_unit, times, momentum_x),
+                _series("momentum_y", "Vertical momentum", momentum_unit, times, momentum_y),
+                _series("kinetic_energy", "Kinetic energy", energy_unit, times, kinetic_energy),
+            ])
         # Run the existing mechanics kernel for bounce hypotheses, gravity,
         # restitution and an evidence-linked envelope.
         tracking_result = track.to_tracking_result()
@@ -809,34 +927,49 @@ def analyze_video_lab(
             })
         peak_speed = float(np.max(speed_display)) if speed_display.size else None
         peak_acceleration = float(np.max(acceleration_display)) if acceleration_display.size else None
-        peak_momentum = float(np.max(momentum)) if momentum.size else None
-        peak_energy = float(np.max(kinetic_energy)) if kinetic_energy.size else None
+        peak_momentum = float(np.max(momentum)) if (has_mass and momentum.size) else None
+        peak_energy = float(np.max(kinetic_energy)) if (has_mass and kinetic_energy.size) else None
         median_speed = float(np.median(speed_display)) if speed_display.size else None
+        mass_origins = {"mass_kg": "user_supplied" if has_mass else "unidentifiable"}
         measurements.extend([
             _measurement(
                 "peak-speed", "Peak speed", peak_speed, speed_unit,
                 note="local quadratic derivative of the tracked centre (±2 frames)" if median_speed is None else "smoothed centre velocity",
                 method="local_quadratic_derivative_of_tracked_centre",
                 limitations=["depends on tracker accuracy and frame rate", "peak values are sensitive to single-frame jumps"],
+                parameter_origins={"length_scale": "instrument_calibrated" if calibration else "pixel_space_uncalibrated"},
             ),
             _measurement(
                 "peak-acceleration", "Peak acceleration", peak_acceleration, acceleration_unit,
                 method="second_local_quadratic_derivative_of_tracked_centre",
                 limitations=["impact/bounce frames can dominate the peak", "pixel-space unless calibrated"],
+                parameter_origins={"length_scale": "instrument_calibrated" if calibration else "pixel_space_uncalibrated"},
             ),
             _measurement(
                 "peak-momentum", "Peak |momentum|", peak_momentum, momentum_unit,
-                note=f"mass = {mass:g} kg" + (" (assumed; set mass to change)" if mass_assumed else "") + "; vector series p_x,p_y included",
-                method="mass_times_local_quadratic_velocity",
-                limitations=["momentum assumes the object mass is constant and known", "direction is preserved in momentum_x/momentum_y series"],
+                note=(f"mass = {mass:g} kg supplied by user; vector series p_x,p_y included" if has_mass
+                      else "mass not supplied: momentum p = m v is indeterminate"),
+                method="mass_times_local_quadratic_velocity" if has_mass else "not_computed_missing_mass",
+                status="estimated" if has_mass else "indeterminate",
+                limitations=["momentum requires a known constant mass m; without it the quantity is indeterminate",
+                             "direction is preserved in momentum_x/momentum_y series when computed"],
+                assumptions=["mass is constant over the observed interval"] if has_mass else [],
+                parameter_origins=mass_origins,
             ),
             _measurement(
                 "peak-kinetic-energy", "Peak kinetic energy", peak_energy, energy_unit,
-                note=f"translational only, mass = {mass:g} kg; rotation not observed",
-                method="half_mass_speed_squared",
-                limitations=["rotational energy is not included", "requires mass and scale for SI joules"],
+                note=(f"translational only, mass = {mass:g} kg supplied by user; rotation not observed" if has_mass
+                      else "mass not supplied: kinetic energy is indeterminate"),
+                method="half_mass_speed_squared" if has_mass else "not_computed_missing_mass",
+                status="estimated" if has_mass else "indeterminate",
+                limitations=["rotational energy is not included", "requires mass; SI joules additionally require spatial calibration"],
+                assumptions=["object moves translationally; mass is constant"] if has_mass else [],
+                parameter_origins=mass_origins,
             ),
         ])
+        if not has_mass:
+            warnings.append("mass not supplied; momentum, impulse and kinetic energy were not fabricated and are reported as indeterminate")
+            limitations.append("mass is a required external parameter for momentum/energy; no default mass was assumed")
         confirmed = int(derived.get("confirmed_bounce_count") or 0)
         provisional = int(derived.get("provisional_bounce_count") or 0)
         gravity_px = derived.get("gravity_px_s2_median")
@@ -865,13 +998,25 @@ def analyze_video_lab(
             ))
         vertical_change = derived.get("vertical_velocity_change_px_s_median")
         if vertical_change is not None and confirmed + provisional > 0:
-            impulse = mass * abs(float(vertical_change)) * length_scale
-            measurements.append(_measurement(
-                "impulse", "Median |impulse|", impulse, momentum_unit,
-                note="m × |Δv_y| at detected bounces",
-                method="mass_times_vertical_velocity_change",
-                limitations=["average over detected event window; peak contact force is not resolved at normal frame rates"],
-            ))
+            if has_mass:
+                impulse = mass * abs(float(vertical_change)) * length_scale
+                measurements.append(_measurement(
+                    "impulse", "Median |impulse|", impulse, momentum_unit,
+                    note="m × |Δv_y| at detected bounces; mass supplied by user",
+                    method="mass_times_vertical_velocity_change",
+                    limitations=["average over detected event window; peak contact force is not resolved at normal frame rates"],
+                    assumptions=["constant mass", "vertical impulse approximated from pre/post vertical speed change"],
+                    parameter_origins=mass_origins,
+                ))
+            else:
+                measurements.append(_measurement(
+                    "impulse", "Median |impulse|", None, momentum_unit,
+                    note="mass not supplied: impulse m |Δv_y| is indeterminate",
+                    method="not_computed_missing_mass",
+                    status="indeterminate",
+                    limitations=["impulse requires a known mass", "peak contact force is not resolved at normal frame rates"],
+                    parameter_origins=mass_origins,
+                ))
         measurements.append(_measurement(
             "median-speed", "Median speed", median_speed, speed_unit,
             method="local_quadratic_derivative_of_tracked_centre",
@@ -930,14 +1075,16 @@ def analyze_video_lab(
         charts.extend([
             _chart("speed", "Speed", speed_unit, ["speed"], markers=chart_bounce_times),
             _chart("acceleration", "Acceleration", acceleration_unit, ["acceleration"], markers=chart_bounce_times),
-            _chart("momentum", "Momentum", momentum_unit, ["momentum", "momentum_x", "momentum_y"]),
-            _chart("energy", "Kinetic energy", energy_unit, ["kinetic_energy"]),
             _chart("velocity", "Velocity components", speed_unit, ["velocity_x", "velocity_y"]),
             _chart("position", "Position", length_unit, ["position_x", "position_y"]),
         ])
+        if has_mass:
+            charts.extend([
+                _chart("momentum", "Momentum", momentum_unit, ["momentum", "momentum_x", "momentum_y"]),
+                _chart("energy", "Kinetic energy", energy_unit, ["kinetic_energy"]),
+            ])
         limitations.extend([
             "the object is followed in image pixels; without a scale calibration, speed and acceleration are pixel-space quantities",
-            "mass defaults to 1 kg unless supplied, so momentum units carry that assumption",
             "bounce classification uses the single-candidate kernel per arc; apexes can be mistaken for impacts on periodic footage",
         ])
     elif mode == "growth":
@@ -1159,6 +1306,9 @@ def analyze_video_lab(
             "tracked_frame_count": len(samples),
             "sampled_frame_count": track.sampled_frame_count,
             "frame_stride": track.frame_stride,
+            "start_time_s": track.start_time_s,
+            "stop_reason": track.stop_reason,
+            "processing_max_dim": track.processing_max_dim,
             "coverage": track.coverage,
             "warnings": warnings,
             "sources": sorted({sample.source for sample in samples}),
@@ -1178,10 +1328,20 @@ def analyze_video_lab(
             "mode": mode,
             "mass_kg": mass,
             "mass_assumed": mass_assumed,
+            "parameter_origins": {
+                "mass_kg": "user_supplied" if mass is not None else "unidentifiable",
+                "length_scale": "instrument_calibrated" if calibration else "pixel_space_uncalibrated",
+            },
             "calibration": calibration,
             "length_unit": length_unit,
         },
     }
+    result = _attach_context(result, path, bbox=bbox, start_time_s=start_time_s, progress=progress)
+    if progress is not None:
+        try:
+            progress({"stage": "complete", "mode": mode, "tracked_frames": len(samples)})
+        except Exception:
+            pass
     return _finite(result)
 
 

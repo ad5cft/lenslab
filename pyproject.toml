@@ -32,5 +32,8 @@ lenslab-validate-corpus = "lenslab_eval.corpus:main"
 lenslab-validate-fusion = "lenslab_eval.cross_modal:main"
 lenslab-validate-experiments = "lenslab_eval.experiment_report:main"
 
+[tool.setuptools]
+py-modules = ["lenslab_evidence"]
+
 [tool.setuptools.packages.find]
 include = ["lenslab_video*", "lenslab_api*", "lenslab_eval*", "lenslab_pipeline*", "lenslab_analysis*", "lenslab_domains*"]

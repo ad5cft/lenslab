@@ -3,7 +3,9 @@
 import * as React from "react";
 import {
   Activity,
+  Check,
   ChevronDown,
+  Clock,
   Download,
   Film,
   Loader2,
@@ -20,7 +22,16 @@ import {
   Weight,
 } from "lucide-react";
 import { api, apiUrl } from "@/lib/api";
-import type { LabChart, LabMeasurement, LabMode, LabSeries, VideoLabResult, VideoRecord } from "@/lib/types";
+import type {
+  LabChart,
+  LabContext,
+  LabContextEstimate,
+  LabMeasurement,
+  LabMode,
+  LabSeries,
+  VideoLabResult,
+  VideoRecord,
+} from "@/lib/types";
 import { MotionPlot, type MotionSeries } from "@/components/motion-plot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -86,6 +97,59 @@ function seriesColor(index: number): string {
   return PALETTE[index % PALETTE.length];
 }
 
+interface VideoLabJob {
+  id: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  progress?: Record<string, unknown> | null;
+  error?: { code?: string; message?: string } | null;
+  result_url?: string;
+}
+
+function describeStage(progress: Record<string, unknown> | null | undefined, fallback: string): string {
+  if (!progress) return fallback;
+  const stage = String(progress.stage ?? "");
+  const mode = typeof progress.mode === "string" ? progress.mode : null;
+  const processed = typeof progress.processed_frames === "number" ? progress.processed_frames : null;
+  const tracked = typeof progress.tracked_frames === "number" ? progress.tracked_frames : null;
+  switch (stage) {
+    case "starting":
+      return "Starting analysis…";
+    case "tracking":
+      if (processed !== null) return `Tracking selected object… ${processed} frame${processed === 1 ? "" : "s"} scanned`;
+      return mode === "particles" ? "Detecting particles…" : mode === "photometry" ? "Measuring light curve…" : "Tracking selected object…";
+    case "detecting":
+      return "Detecting features across frames…";
+    case "measuring_lightcurve":
+      return "Measuring aperture light curve…";
+    case "inferring":
+      return `Computing scientific measurements…${tracked ? ` (${tracked} samples)` : ""}`;
+    case "estimating_context":
+      return "Estimating scene context & properties…";
+    case "complete":
+      return "Finalising result…";
+    case "failed":
+      return "Analysis failed";
+    default:
+      return fallback;
+  }
+}
+
+function confidenceTone(label: string): string {
+  if (label === "high") return "text-emerald-300 border-emerald-400/30 bg-emerald-400/10";
+  if (label === "medium") return "text-sky-300 border-sky-400/30 bg-sky-400/10";
+  return "text-amber-300 border-amber-400/30 bg-amber-400/10";
+}
+
+function estimateValue(estimate: LabContextEstimate): string {
+  if (Array.isArray(estimate.range) && estimate.range.length === 2) {
+    return `${estimate.range[0]}–${estimate.range[1]}${estimate.unit ? ` ${estimate.unit}` : ""}`;
+  }
+  if (estimate.value !== null && estimate.value !== undefined && estimate.value !== "") {
+    return `${estimate.value}${estimate.unit ? ` ${estimate.unit}` : ""}`;
+  }
+  return "";
+}
+
 export function VideoLab() {
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
@@ -93,6 +157,8 @@ export function VideoLab() {
   const objectUrlRef = React.useRef<string | null>(null);
   const startRef = React.useRef<Point | null>(null);
   const movedRef = React.useRef(false);
+  const uploadPromiseRef = React.useRef<Promise<string> | null>(null);
+  const uploadGenerationRef = React.useRef(0);
 
   const [file, setFile] = React.useState<File | null>(null);
   const [uploadedVideoId, setUploadedVideoId] = React.useState<string | null>(null);
@@ -103,11 +169,18 @@ export function VideoLab() {
   const [draft, setDraft] = React.useState<Rect | null>(null);
   const [dragActive, setDragActive] = React.useState(false);
   const [mode, setMode] = React.useState<LabMode>("motion");
-  const [massKg, setMassKg] = React.useState("1");
+  const [massKg, setMassKg] = React.useState("");
   const [pixelsPerMeter, setPixelsPerMeter] = React.useState("");
   const [busyStage, setBusyStage] = React.useState<string | null>(null);
+  const [busyProgress, setBusyProgress] = React.useState<Record<string, unknown> | null>(null);
+  const [elapsed, setElapsed] = React.useState(0);
+  const [jobId, setJobId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [result, setResult] = React.useState<VideoLabResult | null>(null);
+  const [selectionTime, setSelectionTime] = React.useState(0);
+  const [context, setContext] = React.useState<LabContext | null>(null);
+  const [contextLoading, setContextLoading] = React.useState(false);
+  const [contextError, setContextError] = React.useState<string | null>(null);
   const [activeChart, setActiveChart] = React.useState("");
   const [playing, setPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
@@ -141,10 +214,56 @@ export function VideoLab() {
     return () => window.clearInterval(timer);
   }, [playing]);
 
+  const busy = Boolean(busyStage);
+  React.useEffect(() => {
+    if (!busy) return;
+    const started = Date.now();
+    setElapsed(0);
+    const timer = window.setInterval(() => setElapsed((Date.now() - started) / 1000), 200);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
+  // Fetch advisory scene context once the video is uploaded and whenever the
+  // user finishes drawing a selection.  Estimates remain explicitly advisory.
+  React.useEffect(() => {
+    if (!uploadedVideoId) {
+      setContext(null);
+      setContextError(null);
+      setContextLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setContextLoading(true);
+    setContextError(null);
+    const timer = window.setTimeout(() => {
+      const body: Record<string, unknown> = {
+        video_id: uploadedVideoId,
+        start_time_s: selectionTime,
+      };
+      if (selection) body.bbox = [selection.x, selection.y, selection.w, selection.h];
+      api<{ video_id: string; context: LabContext }>("/v1/lab/context", { method: "POST", body })
+        .then((response) => {
+          if (!cancelled) setContext(response.context);
+        })
+        .catch((caught) => {
+          if (!cancelled) setContextError(caught instanceof Error ? caught.message : String(caught));
+        })
+        .finally(() => {
+          if (!cancelled) setContextLoading(false);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [uploadedVideoId, selection, selectionTime]);
+
   const clearAnalysis = () => {
     setResult(null);
     setError(null);
     setBusyStage(null);
+    setBusyProgress(null);
+    setJobId(null);
   };
 
   const resetVideo = () => {
@@ -154,20 +273,50 @@ export function VideoLab() {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
     }
+    uploadGenerationRef.current += 1;
+    uploadPromiseRef.current = null;
     setFile(null);
     setUploadedVideoId(null);
     setVideoSrc(null);
     setVideoName("");
     setNatural(null);
     setSelection(null);
+    setSelectionTime(0);
     setDraft(null);
     setResult(null);
+    setContext(null);
+    setContextError(null);
     setError(null);
     setBusyStage(null);
+    setBusyProgress(null);
+    setJobId(null);
     setActiveChart("");
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
+  };
+
+  const startUpload = (nextFile: File): Promise<string> => {
+    if (uploadPromiseRef.current) return uploadPromiseRef.current;
+    const generation = uploadGenerationRef.current;
+    setBusyStage("Uploading video…");
+    const promise = (async () => {
+      const form = new FormData();
+      form.append("file", nextFile);
+      const uploaded = await api<VideoRecord>("/v1/videos", { method: "POST", formData: form });
+      if (uploadGenerationRef.current === generation) {
+        setUploadedVideoId(uploaded.video_id);
+        setRecentVideos((current) => [uploaded, ...current.filter((item) => item.video_id !== uploaded.video_id)].slice(0, 6));
+        setBusyStage(null);
+      }
+      return uploaded.video_id;
+    })().catch((caught) => {
+      if (uploadGenerationRef.current === generation) setBusyStage(null);
+      throw caught;
+    });
+    uploadPromiseRef.current = promise;
+    promise.catch(() => undefined);
+    return promise;
   };
 
   const chooseFile = (nextFile: File) => {
@@ -178,20 +327,28 @@ export function VideoLab() {
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     const url = URL.createObjectURL(nextFile);
     objectUrlRef.current = url;
+    uploadGenerationRef.current += 1;
+    uploadPromiseRef.current = null;
     setFile(nextFile);
     setUploadedVideoId(null);
     setVideoSrc(url);
     setVideoName(nextFile.name);
     setNatural(null);
     setSelection(null);
+    setSelectionTime(0);
     setDraft(null);
     setResult(null);
+    setContext(null);
+    setContextError(null);
     setError(null);
     setBusyStage(null);
+    setBusyProgress(null);
+    setJobId(null);
     setActiveChart("");
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
+    void startUpload(nextFile);
   };
 
   const chooseRecent = (video: VideoRecord) => {
@@ -199,16 +356,23 @@ export function VideoLab() {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
     }
+    uploadGenerationRef.current += 1;
+    uploadPromiseRef.current = null;
     setFile(null);
     setUploadedVideoId(video.video_id);
     setVideoSrc(apiUrl(`/v1/videos/${video.video_id}/file`));
     setVideoName(video.original_filename || video.video_id);
     setNatural(null);
     setSelection(null);
+    setSelectionTime(0);
     setDraft(null);
     setResult(null);
+    setContext(null);
+    setContextError(null);
     setError(null);
     setBusyStage(null);
+    setBusyProgress(null);
+    setJobId(null);
     setActiveChart("");
     setPlaying(false);
     setCurrentTime(0);
@@ -281,6 +445,8 @@ export function VideoLab() {
     movedRef.current = false;
     setDraft(null);
     setSelection(next);
+    const time = videoRef.current?.currentTime ?? currentTime;
+    setSelectionTime(Number.isFinite(time) ? time : 0);
     clearAnalysis();
   };
 
@@ -435,13 +601,53 @@ export function VideoLab() {
 
   const requiresSelection = mode !== "particles";
 
+  const applySuggestedMode = () => {
+    if (!context) return;
+    if (context.suggested_mode !== mode) {
+      setMode(context.suggested_mode);
+      clearAnalysis();
+    }
+  };
+
+  const applySuggestedSelection = () => {
+    if (!context || !videoRef.current) return;
+    const bbox = context.suggested_bbox;
+    const time = context.suggested_start_time_s ?? 0;
+    if (context.suggested_mode !== mode) {
+      setMode(context.suggested_mode);
+      clearAnalysis();
+    }
+    if (Array.isArray(bbox) && bbox.length === 4) {
+      const next = clampRect({ x: bbox[0], y: bbox[1], w: bbox[2], h: bbox[3] }, natural?.width ?? bbox[0] + bbox[2], natural?.height ?? bbox[1] + bbox[3]);
+      videoRef.current.currentTime = time;
+      setCurrentTime(time);
+      setSelection(next);
+      setSelectionTime(time);
+      clearAnalysis();
+    } else if (time > 0) {
+      videoRef.current.currentTime = time;
+      setCurrentTime(time);
+    }
+  };
+
+  const applySuggestedMass = (estimate: LabContextEstimate) => {
+    if (!Array.isArray(estimate.range) || estimate.range.length !== 2) return;
+    const midpoint = (Number(estimate.range[0]) + Number(estimate.range[1])) / 2;
+    if (!Number.isFinite(midpoint) || midpoint <= 0) return;
+    setMassKg(String(Number(midpoint.toFixed(3))));
+    if (result) clearAnalysis();
+  };
+
   const analyze = async () => {
     if (!natural || !videoSrc) return;
     if (requiresSelection && !selection) return;
-    const mass = massKg.trim() === "" ? 1 : Number(massKg);
-    if (!Number.isFinite(mass) || mass <= 0) {
-      setError("Mass must be a positive number.");
-      return;
+    let mass: number | null = null;
+    if (massKg.trim() !== "") {
+      mass = Number(massKg);
+      if (!Number.isFinite(mass) || mass <= 0) {
+        setError("Mass must be a positive number (or leave blank to keep momentum/energy indeterminate).");
+        return;
+      }
     }
     let ppm: number | null = null;
     if (pixelsPerMeter.trim()) {
@@ -452,38 +658,57 @@ export function VideoLab() {
       }
     }
     setError(null);
+    setBusyProgress(null);
+    setJobId(null);
     try {
       let videoId = uploadedVideoId;
       if (!videoId) {
         if (!file) throw new Error("No video file available.");
-        setBusyStage("Uploading…");
-        const form = new FormData();
-        form.append("file", file);
-        const uploaded = await api<VideoRecord>("/v1/videos", { method: "POST", formData: form });
-        videoId = uploaded.video_id;
-        setUploadedVideoId(videoId);
-        setRecentVideos((current) => [uploaded, ...current.filter((item) => item.video_id !== videoId)].slice(0, 6));
+        const pending = uploadPromiseRef.current ?? startUpload(file);
+        videoId = await pending;
       }
-      setBusyStage(mode === "particles" ? "Detecting particles…" : mode === "photometry" ? "Measuring light curve…" : "Tracking selection…");
+      setBusyStage("Analyzing video…");
       const body: Record<string, unknown> = {
         video_id: videoId,
         mode,
-        mass_kg: mass,
       };
-      if (selection) body.bbox = [selection.x, selection.y, selection.w, selection.h];
+      if (selection) {
+        body.bbox = [selection.x, selection.y, selection.w, selection.h];
+        body.start_time_s = selectionTime;
+      }
+      if (mass !== null) body.mass_kg = mass;
       if (ppm !== null) body.pixels_per_meter = ppm;
-      const response = await api<VideoLabResult>("/v1/lab/analyze", { method: "POST", body });
+      const created = await api<VideoLabJob>("/v1/lab/jobs", { method: "POST", body });
+      setJobId(created.id);
+      let job = created;
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (job.status === "succeeded") break;
+        if (job.status === "failed") {
+          throw new Error(job.error?.message || "Video analysis failed");
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+        job = await api<VideoLabJob>(`/v1/lab/jobs/${created.id}`);
+        setBusyProgress(job.progress ?? null);
+      }
+      if (job.status !== "succeeded") {
+        throw new Error("Video analysis is taking longer than expected; check the job list or try a shorter clip.");
+      }
+      const response = await api<VideoLabResult>(`/v1/lab/jobs/${created.id}/result`);
       setResult(response);
+      if (response.context) setContext(response.context);
       setActiveChart(response.charts[0]?.id ?? "");
       setBusyStage(null);
+      setBusyProgress(null);
+      const startTime = response.path[0]?.[0] ?? selectionTime;
       const video = videoRef.current;
       if (video) {
         video.pause();
-        video.currentTime = 0;
+        video.currentTime = Math.max(0, Math.min(duration || startTime, startTime));
       }
-      setCurrentTime(0);
+      setCurrentTime(Math.max(0, startTime));
     } catch (caught) {
       setBusyStage(null);
+      setBusyProgress(null);
       setError(caught instanceof Error ? caught.message : String(caught));
     }
   };
@@ -702,7 +927,7 @@ export function VideoLab() {
                 />
                 {!selection && !draft && mode !== "particles" ? (
                   <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/65 px-3 py-1 text-[11px] text-white/85 backdrop-blur">
-                    Drag over the object
+                    Scrub to a clear frame, then drag over the object
                   </div>
                 ) : null}
                 <div className="pointer-events-none absolute left-3 top-3 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[10px] text-white/70 backdrop-blur">
@@ -741,7 +966,7 @@ export function VideoLab() {
               </span>
               {selection ? (
                 <span className="font-mono">
-                  {selection.x},{selection.y} · {selection.w}×{selection.h}px
+                  {selection.x},{selection.y} · {selection.w}×{selection.h}px · from {selectionTime.toFixed(2)}s
                 </span>
               ) : null}
               {result ? (
@@ -751,14 +976,117 @@ export function VideoLab() {
                   {result.tracking.frame_stride && result.tracking.frame_stride > 1
                     ? ` · 1/${result.tracking.frame_stride}`
                     : ""}
+                  {result.tracking.start_time_s && result.tracking.start_time_s > 0
+                    ? ` · from ${result.tracking.start_time_s.toFixed(2)}s`
+                    : ""}
+                  {result.tracking.stop_reason && result.tracking.stop_reason !== "end_of_video"
+                    ? ` · ${result.tracking.stop_reason.replace(/_/g, " ")}`
+                    : ""}
                 </Badge>
               ) : null}
             </div>
           </div>
 
           <div className="space-y-3">
+            {contextLoading && !context ? (
+              <div className="flex items-center gap-2 rounded-2xl border bg-card/30 px-4 py-3 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" /> Inspecting the observation and estimating context…
+              </div>
+            ) : context ? (
+              <div className="rounded-2xl border bg-card/45 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                    <Sparkles className="size-3 text-primary" /> Observation context
+                  </div>
+                  <span className={`rounded-full border px-2 py-0.5 text-[10px] ${confidenceTone(context.confidence_label)}`}>
+                    {context.confidence_label} confidence
+                  </span>
+                </div>
+                <div className="mt-2 text-sm font-medium capitalize">
+                  {context.content_type.replace(/_/g, " ")}
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{context.summary}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <Badge variant="outline">{context.recommended_domain}</Badge>
+                  <Badge variant="outline">suggests: {context.suggested_mode}</Badge>
+                  <span className="font-mono text-muted-foreground/80">{context.provider.replace("openai_compatible:", "vision API: ")}</span>
+                </div>
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {context.suggested_mode !== mode ? (
+                    <Button size="sm" variant="secondary" onClick={applySuggestedMode}>
+                      <Check className="size-3.5" /> Use suggested mode
+                    </Button>
+                  ) : null}
+                  {(!selection && context.suggested_bbox) || context.suggested_start_time_s > 0 && !selection ? (
+                    <Button size="sm" variant="secondary" onClick={applySuggestedSelection}>
+                      <Clock className="size-3.5" /> Jump to suggested frame
+                      {context.suggested_start_time_s > 0 ? ` (${context.suggested_start_time_s.toFixed(1)}s)` : ""}
+                    </Button>
+                  ) : null}
+                </div>
+                {context.estimates.length > 0 ? (
+                  <div className="mt-3 space-y-2 border-t border-border/60 pt-3">
+                    <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-muted-foreground">
+                      AI/heuristic estimates · not measurements
+                    </div>
+                    {context.estimates.slice(0, 5).map((estimate) => (
+                      <div key={estimate.id} className="rounded-lg border border-border/60 bg-background/35 px-2.5 py-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium leading-snug">{estimate.label}</div>
+                            <div className="mt-0.5 text-[10px] text-muted-foreground">
+                              {estimate.category.replace(/_/g, " ")}
+                              {estimateValue(estimate) ? ` · ${estimateValue(estimate)}` : ""}
+                              {estimate.range ? " (assumed prior range)" : ""}
+                            </div>
+                          </div>
+                          <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] uppercase ${confidenceTone(estimate.confidence_label)}`}>
+                            {estimate.confidence_label}
+                          </span>
+                        </div>
+                        {estimate.basis ? (
+                          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{estimate.basis}</p>
+                        ) : null}
+                        {estimate.category === "mass_kg" && estimate.range && estimate.range.length === 2 ? (
+                          <button
+                            type="button"
+                            onClick={() => applySuggestedMass(estimate)}
+                            className="mt-1.5 rounded-md border border-border/70 px-2 py-1 text-[10px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                            title="Assumed prior midpoint, not a measured mass"
+                          >
+                            Apply midpoint as assumed mass
+                          </button>
+                        ) : null}
+                      </div>
+                    ))}
+                    <details className="text-[10px] text-muted-foreground">
+                      <summary className="cursor-pointer select-none">Assumptions &amp; limitations</summary>
+                      <ul className="mt-1.5 list-disc space-y-1 pl-4 leading-relaxed">
+                        {context.estimates.flatMap((estimate) => estimate.limitations.slice(0, 1).map((item) => `${estimate.category}: ${item}`)).slice(0, 4).map((item, index) => (
+                          <li key={`${item}-${index}`}>{item}</li>
+                        ))}
+                        {context.limitations.map((item) => (
+                          <li key={item}>{item}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  </div>
+                ) : null}
+              </div>
+            ) : contextError ? (
+              <div className="rounded-2xl border border-border/60 bg-background/25 px-4 py-2.5 text-[11px] text-muted-foreground">
+                Context estimate unavailable: {contextError}
+              </div>
+            ) : null}
             <div className="rounded-2xl border bg-card/45 p-4">
-              <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Mode</div>
+              <div className="flex items-center justify-between">
+                <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Mode</div>
+                {context?.suggested_mode ? (
+                  <span className="text-[10px] text-muted-foreground">
+                    suggested: <span className="text-primary">{context.suggested_mode}</span>
+                  </span>
+                ) : null}
+              </div>
               <div className="mt-2.5 grid grid-cols-3 gap-2">
                 {MODES.map((item) => {
                   const Icon = item.icon;
@@ -775,7 +1103,9 @@ export function VideoLab() {
                         "flex flex-col items-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-medium transition-all",
                         active
                           ? "border-primary/55 bg-primary/10 text-primary shadow-[0_0_24px_-12px] shadow-primary/70"
-                          : "border-transparent bg-background/35 text-muted-foreground hover:border-border hover:text-foreground",
+                          : context?.suggested_mode === item.id
+                            ? "border-primary/25 bg-primary/5 text-foreground/90 hover:border-primary/45"
+                            : "border-transparent bg-background/35 text-muted-foreground hover:border-border hover:text-foreground",
                       )}
                     >
                       <Icon className="size-4" />
@@ -816,9 +1146,13 @@ export function VideoLab() {
                         if (result) clearAnalysis();
                       }}
                       inputMode="decimal"
+                      placeholder="not supplied"
                       className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs outline-none focus:border-primary/60"
                     />
                   </label>
+                  <p className="col-span-2 text-[10px] leading-relaxed text-muted-foreground">
+                    Mass is never invented: leaving it blank reports momentum, impulse and energy as indeterminate.
+                  </p>
                 </div>
               </details>
 
@@ -831,6 +1165,7 @@ export function VideoLab() {
                 {busyStage ? (
                   <>
                     <Loader2 className="size-4 animate-spin" /> {busyStage}
+                    {elapsed >= 1 ? <span className="font-mono text-[11px] opacity-80">{elapsed.toFixed(1)}s</span> : null}
                   </>
                 ) : (
                   <>
@@ -845,6 +1180,12 @@ export function VideoLab() {
                   </>
                 )}
               </Button>
+              {busyStage ? (
+                <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                  <span>{describeStage(busyProgress, busyStage)}</span>
+                  {jobId ? <span className="font-mono opacity-70">job {jobId.slice(0, 8)}</span> : null}
+                </div>
+              ) : null}
             </div>
 
             {result ? (
@@ -925,7 +1266,7 @@ export function VideoLab() {
                   ? "No box needed — analyses full frame."
                   : selection
                     ? "Ready."
-                    : "Draw a box on the video."}
+                    : "Scrub to a meaningful frame, then draw a box over the object."}
               </div>
             )}
           </div>

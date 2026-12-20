@@ -38,6 +38,22 @@ Where feasible, uncertainty should account for observation error, calibration er
 
 If uncertainty is not yet quantified, mark it as unavailable and explain known limitations; do not substitute detector confidence.
 
+## Parameter provenance
+
+Every derived quantity identifies where its parameters came from, using the shared vocabulary in `lenslab_evidence.py`: `observed`, `user_supplied`, `instrument_calibrated`, `estimated_from_observations`, `inferred_under_model`, `assumed`, or `unidentifiable`. For example, video-tracked velocity is an estimate from observations; mass is user-supplied when entered and otherwise unidentifiable; momentum without mass is reported as indeterminate (`value: null`) rather than computed from a default mass.
+
+## Uncertainty is not one number
+
+Results distinguish six concerns instead of collapsing them into a single confidence value: observation uncertainty, calibration uncertainty, estimation uncertainty (for example OLS residual intervals under stated assumptions), model uncertainty, structural uncertainty (identity swaps, occlusion, omitted physics, finite sampling), and identifiability. Statistical intervals are not total physical measurement uncertainty. Error-budget propagation (`lenslab_analysis.uncertainty`) reports only the components supplied and explicitly lists what is not included. Model-comparison weights are relative fit criteria within the candidate set, not posterior probabilities or proof of mechanism.
+
+## Advisory AI/heuristic estimates
+
+Observation context (`POST /v1/lab/context`) may suggest the content type, analysis mode, object/plant type, material/surface and an order-of-magnitude mass prior. These are workbench suggestions only: each carries `status: "estimate_not_measurement"`, `identifiable: false`, a confidence band, basis, assumptions and limitations. They are never substituted automatically for measured quantities. Optional external vision-provider output is merged with provenance and remains unverified model interpretation; provider failures fall back to local heuristics with a warning.
+
+## Shared evidence contract
+
+The mechanics v3 envelope, v1 `domain_analysis` envelope and `video_lab` result all project into `lenslab.common_evidence.v1` (`lenslab_evidence.py`, `POST /v1/evidence/project`). The projection exposes source/modality, resolvable observation references, measurements with uncertainty semantics and parameter origins, models, events, calibrations, assumptions, limitations, warnings, provenance and identifiability notes. Domain-specific state spaces remain distinct; only the evidence/provenance semantics are unified.
+
 ## Evidence record
 
 For each derived result, retain or reference:

@@ -442,6 +442,7 @@ def compare_models(
         "best_model": best_model,
         "plausible_models": plausible,
         "weights_sum_to_one": abs(sum(float(model["weight"]) for model in valid) - 1.0) < 1e-9,
+        "weights_interpretation": "relative support within the stated candidate set under AIC/AICc or BIC assumptions; not posterior probabilities and not proof of the underlying mechanism",
         "warnings": warnings,
         "limitations": [
             "information criteria compare relative fit among the candidate set; an omitted model cannot win",

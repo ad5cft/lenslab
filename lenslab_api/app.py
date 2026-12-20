@@ -1120,6 +1120,8 @@ def create_app(
                 str(key): f"/v1/pipeline-jobs/{record.id}/artifacts/{key}"
                 for key in sorted((result.get("paths") or {}).keys())
             } if record.status == "succeeded" else {}
+        elif record.kind == "video_lab":
+            payload["result_url"] = f"/v1/lab/jobs/{record.id}/result"
         else:
             payload["result_url"] = f"/v1/analysis-jobs/{record.id}/result"
         return payload
@@ -2034,19 +2036,15 @@ def create_app(
     # ------------------------------------------------------------------
     # Video Lab: user-selected region -> motion / growth / colour science.
     # ------------------------------------------------------------------
-    @app.post("/v1/lab/analyze")
-    def video_lab_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
-        from lenslab_pipeline.video_lab import analyze_video_lab
-        from lenslab_video import TrackingError
-
+    def parse_video_lab_request(payload: Any, *, default_analysis_id: str | None = None) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise HTTPException(
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
             )
-        analysis_id = validated_analysis_id(payload)
+        analysis_id = validated_analysis_id(payload, default=default_analysis_id)
         source = payload.get("input") if isinstance(payload.get("input"), dict) else payload
-        video_id = source.get("video_id")
+        video_id = source.get("video_id", payload.get("video_id"))
         if not video_id:
             raise HTTPException(
                 status_code=422,
@@ -2119,6 +2117,21 @@ def create_app(
                     status_code=422,
                     detail={"error": {"code": "invalid_request", "message": "mass_kg must be positive"}},
                 )
+        start_time_raw = source.get("start_time_s", payload.get("start_time_s"))
+        start_time_s = 0.0
+        if start_time_raw is not None:
+            try:
+                start_time_s = float(start_time_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "start_time_s must be a number"}},
+                ) from error
+            if not math.isfinite(start_time_s) or start_time_s < 0.0:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "start_time_s must be non-negative"}},
+                )
         calibration_raw = source.get("calibration", payload.get("calibration"))
         pixels_per_meter_raw = source.get("pixels_per_meter", payload.get("pixels_per_meter"))
         calibration: dict[str, float] | None = None
@@ -2149,16 +2162,98 @@ def create_app(
                     status_code=422,
                     detail={"error": {"code": "invalid_request", "message": str(error)}},
                 ) from error
+        return {
+            "analysis_id": analysis_id,
+            "video_id": str(video_id),
+            "video_path": video_path,
+            "bbox": bbox,
+            "mode": mode,
+            "parameters": parameters_raw,
+            "mass_kg": mass_kg,
+            "calibration": calibration,
+            "start_time_s": start_time_s,
+        }
+
+    @app.post("/v1/lab/context")
+    def video_lab_context_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_pipeline.vision_context import estimate_observation_context
+
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        source = payload.get("input") if isinstance(payload.get("input"), dict) else payload
+        video_id = source.get("video_id", payload.get("video_id"))
+        if not video_id:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "video_id is required"}},
+            )
+        video_spec = {"type": "video", "video_id": str(video_id)}
+        if source.get("path") or payload.get("path"):
+            video_spec["path"] = source.get("path") or payload.get("path")
+        video_path = resolve_video_path_for_request(video_spec)
+        bbox_raw = source.get("bbox", payload.get("bbox"))
+        bbox: tuple[int, int, int, int] | None = None
+        if bbox_raw is not None:
+            if not isinstance(bbox_raw, (list, tuple)) or len(bbox_raw) != 4:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox must be [x, y, width, height]"}},
+                )
+            try:
+                bbox = tuple(int(round(float(value))) for value in bbox_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox values must be numeric"}},
+                ) from error
+        try:
+            start_time_s = float(source.get("start_time_s", payload.get("start_time_s", 0.0)) or 0.0)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "start_time_s must be a number"}},
+            ) from error
+        if not math.isfinite(start_time_s) or start_time_s < 0.0:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "start_time_s must be non-negative"}},
+            )
+        use_external_raw = source.get("use_external_vision", payload.get("use_external_vision"))
+        use_external_vision = None if use_external_raw is None else bool(use_external_raw)
+        try:
+            context = estimate_observation_context(
+                video_path,
+                bbox=bbox,
+                start_time_s=start_time_s,
+                use_external_vision=use_external_vision,
+            )
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "video_context_error", "message": str(error)}},
+            ) from error
+        return {"video_id": str(video_id), "context": context}
+
+    @app.post("/v1/lab/analyze")
+    def video_lab_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_pipeline.video_lab import analyze_video_lab
+        from lenslab_video import TrackingError
+
+        parsed = parse_video_lab_request(payload)
         try:
             result = analyze_video_lab(
-                video_path,
-                bbox,
-                mode=mode,
-                analysis_id=analysis_id,
-                video_id=str(video_id),
-                calibration=calibration,
-                mass_kg=mass_kg,
-                parameters=parameters_raw,  # type: ignore[arg-type]
+                parsed["video_path"],
+                parsed["bbox"],
+                mode=parsed["mode"],
+                analysis_id=parsed["analysis_id"],
+                video_id=parsed["video_id"],
+                calibration=parsed["calibration"],
+                mass_kg=parsed["mass_kg"],
+                parameters=parsed["parameters"],
+                start_time_s=parsed["start_time_s"],
             )
         except (TrackingError, VideoProbeError, KernelError, DomainError, ValueError, OSError) as error:
             raise HTTPException(
@@ -2167,6 +2262,117 @@ def create_app(
             ) from error
         increment_metric("video_lab_analyses_total")
         return result
+
+    @app.post("/v1/lab/jobs", status_code=202)
+    def create_video_lab_job(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_pipeline.video_lab import analyze_video_lab
+
+        parsed = parse_video_lab_request(payload)
+        request_record = {
+            "analysis_id": parsed["analysis_id"],
+            "video_id": parsed["video_id"],
+            "mode": parsed["mode"],
+            "bbox": list(parsed["bbox"]) if parsed["bbox"] is not None else None,
+            "mass_kg": parsed["mass_kg"],
+            "start_time_s": parsed["start_time_s"],
+            "parameters": parsed["parameters"] or {},
+        }
+        record = app.state.store.create(request_record, kind="video_lab")
+        job_id = record.id
+
+        def analyzer(_request: dict[str, Any], _upload_dir: Path, progress: Any) -> dict[str, Any]:
+            result = analyze_video_lab(
+                parsed["video_path"],
+                parsed["bbox"],
+                mode=parsed["mode"],
+                analysis_id=parsed["analysis_id"],
+                video_id=parsed["video_id"],
+                calibration=parsed["calibration"],
+                mass_kg=parsed["mass_kg"],
+                parameters=parsed["parameters"],
+                start_time_s=parsed["start_time_s"],
+                progress=progress,
+            )
+            increment_metric("video_lab_analyses_total")
+            return {
+                "result": result,
+                "warnings": list(result.get("warnings", [])),
+                "progress": {"stage": "complete", "mode": parsed["mode"]},
+            }
+
+        start_job_thread(app.state.store, job_id, analyzer)
+        return job_payload(app.state.store.get(job_id))
+
+    @app.get("/v1/lab/jobs")
+    def list_video_lab_jobs(limit: int = 50, offset: int = 0, status: str | None = None) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        records = app.state.store.list(limit, offset=max(offset, 0), status=status, kind="video_lab")
+        return {"jobs": [job_payload(record) for record in records]}
+
+    @app.get("/v1/lab/jobs/{job_id}")
+    def get_video_lab_job(job_id: str) -> dict[str, Any]:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "video_lab":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown video lab job {job_id}"}},
+            )
+        return job_payload(record)
+
+    @app.get("/v1/lab/jobs/{job_id}/result")
+    def get_video_lab_job_result(job_id: str) -> JSONResponse:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "video_lab":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown video lab job {job_id}"}},
+            )
+        if record.status != "succeeded" or record.result is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": {
+                        "code": "result_not_ready",
+                        "message": f"job {job_id} is {record.status}",
+                    }
+                },
+            )
+        return JSONResponse(content=record.result)
+
+    @app.delete("/v1/lab/jobs/{job_id}")
+    def delete_video_lab_job(job_id: str) -> dict[str, Any]:
+        record = app.state.store.get(job_id)
+        if record is None or record.kind != "video_lab":
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "job_not_found", "message": f"unknown video lab job {job_id}"}},
+            )
+        if record.status in ("queued", "running"):
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "job_running", "message": f"job {job_id} is {record.status}"}},
+            )
+        app.state.store.delete(job_id)
+        return {"deleted": True, "job_id": job_id}
+
+    @app.post("/v1/evidence/project")
+    def project_evidence_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_evidence import project_common_evidence
+
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        try:
+            projection = project_common_evidence(result)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "evidence_projection_error", "message": str(error)}},
+            ) from error
+        return projection
 
     @app.get("/v1/ecosystem")
     def ecosystem_endpoint() -> dict[str, Any]:
