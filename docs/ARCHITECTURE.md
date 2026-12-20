@@ -48,7 +48,7 @@ The representation must distinguish:
 - a relationship or event with its own evidence and confidence;
 - unknown or competing hypotheses.
 
-The SQLite world store (`LENSLAB_DATA_DIR/worlds.sqlite3`) now persists result envelopes as immutable revisions and supports observation/calibration/entity corrections and filtered queries (see [API.md](API.md)). Richer multi-entity identity resolution, cross-run stable IDs, and competing-hypothesis revision graphs remain future work.
+The SQLite world store (`LENSLAB_DATA_DIR/worlds.sqlite3`) now persists result envelopes as immutable revisions and supports observation/calibration/entity corrections and filtered queries (see [API.md](API.md)). The `lenslab_domains` package extends the same evidence discipline beyond video to chemistry, biology, physics, astronomy, and materials scalar/series data (see [DOMAINS.md](DOMAINS.md)). Richer multi-entity identity resolution, cross-run stable IDs, and competing-hypothesis revision graphs remain future work.
 
 Avoid designing a universal ontology before validating real use cases. Begin with the entities, tracks, events, and measurements required by the first mechanics workflow; extend through versioned schemas. The Rust kernel now includes a minimal `WorldModel` with entities, relationships, event hypotheses, observations, calibration records, and measurements. Its validator checks IDs, observation validity, evidence/entity references, non-empty support for measurements/relationships/events, event/evidence temporal overlap, intervals, and confidence metadata. This is structural/evidence-link validation only; it does not establish semantic or physical truth, and the structs are not yet a versioned serialized API schema.
 

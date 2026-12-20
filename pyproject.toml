@@ -24,6 +24,7 @@ lenslab-api = "lenslab_api.__main__:main"
 lenslab-eval = "lenslab_eval.report:main"
 lenslab-bench = "lenslab_eval.real_footage:main"
 lenslab-pipeline = "lenslab_pipeline.cli:main"
+lenslab-domains = "lenslab_domains.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["lenslab_video*", "lenslab_api*", "lenslab_eval*", "lenslab_pipeline*", "lenslab_analysis*"]
+include = ["lenslab_video*", "lenslab_api*", "lenslab_eval*", "lenslab_pipeline*", "lenslab_analysis*", "lenslab_domains*"]

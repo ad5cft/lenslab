@@ -112,6 +112,15 @@ capability add, not a replacement for the bright-blob path on this scene.
 
 ## World-state, channel, and validation implementation updates (2026-12-20)
 
+- **Multi-domain science modules:** `lenslab_domains` adds clean-room
+  chemistry (spectrum peaks/Gaussian fitting, Beer-Lambert calibration),
+  biology (growth curves, Michaelis-Menten), physics (exponential decay,
+  oscillation/damping), astronomy (sinusoid periodogram with residual
+  bootstrap), and materials (stress-strain elastic modulus) modules behind a
+  shared evidence-linked domain contract and `/v1/domains` API. The ecosystem
+  survey above/below identifies optional integrations (SpectroChemPy, RamPy,
+  pybaselines, RDKit, Biopython, Astropy/SciPy, Pint, obsarray/yadg,
+  datalab) without bloating the core install.
 - **World-state revisions:** `lenslab_api/world_store.py` implements a
   stdlib-SQLite immutable revision store; `lenslab_api/corrections.py` supports
   observation, calibration, entity-label, and recompute corrections that rerun

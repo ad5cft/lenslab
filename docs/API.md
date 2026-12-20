@@ -463,6 +463,31 @@ Query bodies accept optional filters: `time_range`, `observation_ids`,
 `revision`. The response returns matching observations, measurements, events,
 relationships, evidence links, and supporting observation IDs.
 
+## Scientific domain modules
+
+```text
+GET  /v1/domains                                  list domains/operations/columns
+GET  /v1/domains/{domain}                         one domain specification
+POST /v1/domains/{domain}/{operation}             analyze CSV or series -> domain result v1
+```
+
+Domains: `chemistry` (`spectrum`, `calibration`), `biology` (`growth`,
+`michaelis_menten`), `physics` (`decay`, `oscillation`), `astronomy`
+(`periodicity`), `materials` (`stress_strain`), and `mechanics` (served by the
+video `/v1/analyses` and `/v1/pipeline` endpoints). Request body:
+
+```json
+{"analysis_id": "uvvis-1",
+ "input": {"type": "csv", "csv_text": "wavelength_nm,absorbance\n400,0.1\n..."},
+ "parameters": {"baseline_correction": "none", "min_prominence_fraction": 0.05}}
+```
+
+Input may be `{"type":"csv","csv_text":...}`, `{"type":"csv","path":...}`
+(confined to allowed roots), or `{"type":"series","x":[...],"y":[...]}`.
+Results follow the evidence-linked domain contract documented in
+[DOMAINS.md](DOMAINS.md) (`schema_version: 1`, `result_kind: "domain_analysis"`).
+Errors: `domain_not_found`/`operation_not_found` (404), `domain_error` (422).
+
 ## Active-observation advice
 
 `POST /v1/advice` accepts `{result: <v3 envelope>}`, an envelope directly, or

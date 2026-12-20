@@ -3,6 +3,7 @@
 - [Vision](VISION.md) — purpose, ambition, and principles.
 - [Architecture](ARCHITECTURE.md) — proposed system boundaries and data flow.
 - [Measurement and Evidence](MEASUREMENT_AND_EVIDENCE.md) — rules for trustworthy quantitative results.
+- [Scientific domains](DOMAINS.md) — multi-domain result contract, chemistry/biology/physics/astronomy/materials operations, and extension guide.
 - [MVP](MVP.md) — first demonstrable workflow and acceptance criteria.
 - [Result contract](RESULT_CONTRACT.md) — versioned result envelope and JSON Schema (v3 current).
 - [API](API.md) — backend HTTP endpoints, job lifecycle, error envelope.

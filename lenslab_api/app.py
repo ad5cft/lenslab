@@ -92,6 +92,8 @@ from .world import build_world_view, evidence_lookup, query_world
 from .world_store import WorldConflict, WorldNotFound, WorldStore, WorldStoreError
 from .video_probe import VideoProbeError, probe_video
 from lenslab_analysis import build_advice
+from lenslab_domains import DomainError, analyze_domain, describe_domains
+from lenslab_domains.registry import OPERATIONS
 from lenslab_video.audio import AudioError, probe_wav, wav_envelope
 from lenslab_video.channels import ChannelError
 
@@ -180,6 +182,7 @@ def create_app(
         "pipeline_jobs_total": 0,
         "corrections_total": 0,
         "audio_uploads_total": 0,
+        "domain_analyses_total": 0,
     }
     metrics_lock = threading.Lock()
 
@@ -345,6 +348,9 @@ def create_app(
             "# HELP lenslab_pipeline_jobs_total Pipeline jobs created.",
             "# TYPE lenslab_pipeline_jobs_total counter",
             f"lenslab_pipeline_jobs_total {snapshot.get('pipeline_jobs_total', 0)}",
+            "# HELP lenslab_domain_analyses_total Scientific domain analyses.",
+            "# TYPE lenslab_domain_analyses_total counter",
+            f"lenslab_domain_analyses_total {snapshot.get('domain_analyses_total', 0)}",
         ]
         for status, count in sorted(statuses.items()):
             lines.append(f'lenslab_http_responses_total{{status="{status}"}} {count}')
@@ -1506,6 +1512,98 @@ def create_app(
                 status_code=422,
                 detail={"error": {"code": "invalid_request", "message": str(error)}},
             ) from error
+
+    # ------------------------------------------------------------------
+    # Scientific domain modules (chemistry, biology, physics, astronomy,
+    # materials; mechanics remains served by analyses/pipeline).
+    # ------------------------------------------------------------------
+    @app.get("/v1/domains")
+    def list_domains() -> dict[str, Any]:
+        return {"schema_version": 1, "domains": describe_domains()}
+
+    @app.get("/v1/domains/{domain}")
+    def get_domain(domain: str) -> dict[str, Any]:
+        if domain not in OPERATIONS:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "domain_not_found", "message": f"unknown domain {domain!r}"}},
+            )
+        for entry in describe_domains():
+            if entry["domain"] == domain:
+                return {"schema_version": 1, **entry}
+        raise HTTPException(status_code=404, detail={"error": {"code": "domain_not_found", "message": "unknown domain"}})
+
+    @app.post("/v1/domains/{domain}/{operation}")
+    def run_domain_analysis(domain: str, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if domain not in OPERATIONS:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "domain_not_found", "message": f"unknown domain {domain!r}"}},
+            )
+        if operation not in OPERATIONS[domain]:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "code": "operation_not_found",
+                        "message": f"unknown operation {operation!r} for domain {domain!r}",
+                    }
+                },
+            )
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        analysis_id = validated_analysis_id(payload)
+        input_spec = payload.get("input")
+        if not isinstance(input_spec, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "domain request requires an 'input' object"}},
+            )
+        input_spec = dict(input_spec)
+        if input_spec.get("type", "csv") == "csv" and input_spec.get("csv_text") is None and input_spec.get("path"):
+            try:
+                csv_path = resolve_confined_path(str(input_spec["path"]))
+            except PermissionError as error:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": "path_not_allowed", "message": str(error)}},
+                ) from error
+            except FileNotFoundError as error:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": "file_not_found", "message": str(error)}},
+                ) from error
+            try:
+                input_spec["csv_text"] = csv_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "domain_error", "message": f"could not read CSV input: {error}"}},
+                ) from error
+        parameters = payload.get("parameters") or {}
+        if not isinstance(parameters, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "parameters must be an object"}},
+            )
+        try:
+            result = analyze_domain(
+                domain,
+                operation,
+                input_spec=input_spec,
+                parameters=parameters,
+                analysis_id=analysis_id,
+            )
+        except DomainError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "domain_error", "message": str(error)}},
+            ) from error
+        increment_metric("domain_analyses_total")
+        return result
 
     origins = cors_origins()
     if origins:

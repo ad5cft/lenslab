@@ -1,0 +1,556 @@
+"""Chemistry domain: spectroscopy peak analysis and Beer-Lambert calibration."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+
+from .base import (
+    DomainError,
+    build_domain_result,
+    make_measurement,
+    not_quantified,
+    quantified,
+    resolve_xy,
+)
+from .statistics import StatisticsError, ols_linear, ols_polynomial
+
+X_ALIASES = ["wavelength_nm", "wavelength", "wavenumber_cm_1", "wavenumber", "x", "shift"]
+Y_ALIASES = ["absorbance", "absorbance_au", "intensity", "transmittance", "signal", "y"]
+CONC_ALIASES = ["concentration", "conc", "standard_concentration", "c", "x"]
+ABS_ALIASES = ["absorbance", "absorbance_au", "signal", "response", "y"]
+
+
+def _trapezoid_area(x: list[float], y: list[float]) -> float:
+    if len(x) < 2:
+        return 0.0
+    return float(sum(0.5 * (y[i] + y[i + 1]) * (x[i + 1] - x[i]) for i in range(len(x) - 1)))
+
+
+def _local_peaks(
+    x: list[float],
+    y: list[float],
+    *,
+    min_prominence: float,
+    max_peaks: int,
+    min_distance: float | None = None,
+) -> list[dict[str, Any]]:
+    count = len(y)
+    candidates: list[dict[str, Any]] = []
+    for index in range(1, count - 1):
+        if not (y[index] > y[index - 1] and y[index] >= y[index + 1]):
+            continue
+        left_min = y[index]
+        left_index = index - 1
+        while left_index >= 0 and y[left_index] <= y[index]:
+            left_min = min(left_min, y[left_index])
+            left_index -= 1
+        right_min = y[index]
+        right_index = index + 1
+        while right_index < count and y[right_index] <= y[index]:
+            right_min = min(right_min, y[right_index])
+            right_index += 1
+        base_level = max(left_min, right_min)
+        prominence = y[index] - base_level
+        if prominence >= min_prominence and prominence > 0.0:
+            candidates.append({
+                "index": index,
+                "x": x[index],
+                "y": y[index],
+                "prominence": prominence,
+                "left_base_index": max(0, left_index),
+                "right_base_index": min(count - 1, right_index),
+            })
+    candidates.sort(key=lambda item: (-item["prominence"], item["index"]))
+    selected: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if len(selected) >= max_peaks:
+            break
+        if min_distance is not None and any(abs(candidate["x"] - item["x"]) < min_distance for item in selected):
+            continue
+        selected.append(candidate)
+    selected.sort(key=lambda item: item["index"])
+    return selected
+
+
+def _fit_gaussian_peak(
+    x: list[float],
+    y: list[float],
+    peak: dict[str, Any],
+    *,
+    confidence_level: float,
+) -> dict[str, Any]:
+    count = len(x)
+    peak_index = peak["index"]
+    peak_height = y[peak_index]
+    if peak_height <= 0.0:
+        return {"fit_ok": False, "reason": "peak height is not positive in log space"}
+    threshold = max(peak_height * 0.12, 1e-9)
+    start = peak_index
+    while start > 0 and y[start - 1] >= threshold:
+        start -= 1
+    end = peak_index
+    while end + 1 < count and y[end + 1] >= threshold:
+        end += 1
+    region_x = x[start:end + 1]
+    region_y = y[start:end + 1]
+    if len(region_x) < 5:
+        return {"fit_ok": False, "reason": "too few positive samples above threshold for Gaussian fit"}
+    log_y = [math.log(max(value, 1e-12)) for value in region_y]
+    try:
+        fit = ols_polynomial(region_x, log_y, 2, confidence_level=confidence_level)
+    except StatisticsError as error:
+        return {"fit_ok": False, "reason": str(error)}
+    c0, c1, c2 = fit["coefficients"]
+    if c2 >= 0.0 or abs(c2) <= 1e-300:
+        return {"fit_ok": False, "reason": "log-quadratic curvature is not negative"}
+    center = -c1 / (2.0 * c2)
+    sigma = math.sqrt(-1.0 / (2.0 * c2))
+    log_amplitude = c0 - c1 * c1 / (4.0 * c2)
+    amplitude = math.exp(log_amplitude)
+    fwhm = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma
+    area = amplitude * sigma * math.sqrt(2.0 * math.pi)
+    covariance = fit["covariance"]
+    critical = fit["critical_value"]
+    center_width = None
+    amplitude_width = None
+    if covariance is not None and critical is not None:
+        cov = np.asarray(covariance, dtype=np.float64)
+        grad_center = np.asarray([0.0, -1.0 / (2.0 * c2), c1 / (2.0 * c2 * c2)])
+        center_var = float(grad_center @ cov @ grad_center)
+        if center_var >= 0.0:
+            center_width = float(critical * math.sqrt(center_var))
+        grad_amplitude = np.asarray([
+            1.0,
+            -c1 / (2.0 * c2),
+            c1 * c1 / (4.0 * c2 * c2),
+        ])
+        amplitude_var = float(grad_amplitude @ cov @ grad_amplitude)
+        if amplitude_var >= 0.0:
+            amplitude_width = float(amplitude * critical * math.sqrt(max(amplitude_var, 0.0)))
+    result = {
+        "fit_ok": True,
+        "center": center,
+        "sigma": sigma,
+        "amplitude": amplitude,
+        "fwhm": fwhm,
+        "area": area,
+        "r_squared": fit["r_squared"],
+        "residual_rms": fit["residual_rms"],
+        "observation_count": fit["observation_count"],
+        "confidence_level": confidence_level,
+        "critical_value": critical,
+        "center_half_width": center_width,
+        "amplitude_half_width": amplitude_width,
+        "region_start": start,
+        "region_end": end,
+    }
+    return result
+
+
+def _fallback_peak(x: list[float], y: list[float], peak: dict[str, Any]) -> dict[str, Any]:
+    index = peak["index"]
+    half = peak["y"] * 0.5
+    left = index
+    while left > 0 and y[left] > half:
+        left -= 1
+    right = index
+    while right + 1 < len(x) and y[right + 1] > half:
+        right += 1
+    fwhm = abs(x[right] - x[left]) if right > left else 0.0
+    return {
+        "fit_ok": False,
+        "center": x[index],
+        "sigma": fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0))) if fwhm > 0 else None,
+        "amplitude": peak["y"],
+        "fwhm": fwhm,
+        "area": _trapezoid_area(x[left:right + 1], y[left:right + 1]),
+        "center_half_width": None,
+        "amplitude_half_width": None,
+        "region_start": left,
+        "region_end": right,
+    }
+
+
+def analyze_spectrum(
+    input_spec: Any,
+    *,
+    analysis_id: str,
+    parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    parameters = parameters or {}
+    xs, ys, x_label, y_label = resolve_xy(input_spec, parameters, x_aliases=X_ALIASES, y_aliases=Y_ALIASES)
+    if len(xs) < 4:
+        raise DomainError("spectrum analysis requires at least four data points")
+    if any(second <= first for first, second in zip(xs, xs[1:])):
+        # Sort by x to support unsorted input while preserving evidence by value.
+        ordering = sorted(range(len(xs)), key=lambda index: xs[index])
+        xs = [xs[index] for index in ordering]
+        ys = [ys[index] for index in ordering]
+    if len(set(xs)) != len(xs):
+        raise DomainError("spectrum x values must be unique")
+    baseline_correction = str(parameters.get("baseline_correction", "none")).lower()
+    corrected = list(ys)
+    if baseline_correction in ("endpoint_linear", "linear"):
+        if xs[-1] == xs[0]:
+            raise DomainError("spectrum x span is zero")
+        slope = (ys[-1] - ys[0]) / (xs[-1] - xs[0])
+        corrected = [
+            value - (ys[0] + slope * (x_value - xs[0]))
+            for x_value, value in zip(xs, ys)
+        ]
+    elif baseline_correction not in ("none", "off"):
+        raise DomainError("baseline_correction must be 'none' or 'endpoint_linear'")
+    amplitude_span = max(corrected) - min(corrected)
+    if amplitude_span <= 0.0:
+        amplitude_span = max(abs(value) for value in corrected) or 1.0
+    default_prominence_fraction = float(parameters.get("min_prominence_fraction", 0.03))
+    if not 0.0 <= default_prominence_fraction <= 1.0:
+        raise DomainError("min_prominence_fraction must be within [0, 1]")
+    min_prominence = float(parameters.get("min_prominence", default_prominence_fraction * amplitude_span))
+    if not math.isfinite(min_prominence) or min_prominence < 0.0:
+        raise DomainError("min_prominence must be finite and non-negative")
+    max_peaks = int(parameters.get("max_peaks", 10))
+    if max_peaks < 1:
+        raise DomainError("max_peaks must be positive")
+    min_distance = parameters.get("min_peak_distance")
+    if min_distance is not None:
+        min_distance = float(min_distance)
+        if not math.isfinite(min_distance) or min_distance < 0.0:
+            raise DomainError("min_peak_distance must be finite and non-negative")
+    confidence_level = float(parameters.get("confidence_level", 0.95))
+    if not 0.0 < confidence_level < 1.0:
+        raise DomainError("confidence_level must be strictly between 0 and 1")
+
+    peaks = _local_peaks(
+        xs,
+        corrected,
+        min_prominence=min_prominence,
+        max_peaks=max_peaks,
+        min_distance=min_distance,
+    )
+    observation_ids = [f"obs-{index}" for index in range(len(xs))]
+    measurements: list[dict[str, Any]] = []
+    models: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    for peak_number, peak in enumerate(peaks, start=1):
+        fitted = _fit_gaussian_peak(xs, corrected, peak, confidence_level=confidence_level)
+        if not fitted.get("fit_ok"):
+            fallback = _fallback_peak(xs, corrected, peak)
+            fitted = {**fallback, "reason": fitted.get("reason")}
+        start = int(fitted["region_start"])
+        end = int(fitted["region_end"])
+        peak_evidence = observation_ids[start:end + 1] or [observation_ids[peak["index"]]]
+        center = float(fitted["center"])
+        center_width = fitted.get("center_half_width")
+        center_status = (
+            quantified(
+                "log_gaussian_quadratic_least_squares_delta_method",
+                confidence_level,
+                [
+                    "log-space residuals are treated as independent and normally distributed",
+                    "peak is modeled as a single isolated Gaussian without overlap deconvolution",
+                    "confidence interval covers model scatter only, not instrument wavelength calibration",
+                ],
+            )
+            if fitted.get("fit_ok") and center_width is not None else
+            not_quantified(
+                fitted.get("reason") or "Gaussian log-quadratic fit did not yield a standard error"
+            )
+        )
+        measurements.append(make_measurement(
+            f"peak-{peak_number}-center",
+            "spectrum.peak_center",
+            [center],
+            uncertainty=[center_width] if center_width is not None else None,
+            uncertainty_status=center_status,
+            unit=x_label,
+            method="log_gaussian_quadratic_least_squares",
+            evidence_ids=peak_evidence,
+            limitations=[
+                "peak position is a model estimate in the input x units",
+                "overlapping peaks and non-Gaussian line shapes can bias the center",
+                "wavelength/wavenumber calibration uncertainty is not included",
+            ],
+        ))
+        height = float(fitted["amplitude"])
+        height_width = fitted.get("amplitude_half_width")
+        height_status = (
+            quantified(
+                "log_gaussian_quadratic_least_squares_delta_method",
+                confidence_level,
+                [
+                    "log-space residuals are treated as independent and normally distributed",
+                    "amplitude interval uses delta-method propagation from log-quadratic coefficients",
+                ],
+            )
+            if fitted.get("fit_ok") and height_width is not None else
+            not_quantified(fitted.get("reason") or "peak height uncertainty requires a successful Gaussian fit")
+        )
+        measurements.append(make_measurement(
+            f"peak-{peak_number}-height",
+            "spectrum.peak_height",
+            [height],
+            uncertainty=[height_width] if height_width is not None else None,
+            uncertainty_status=height_status,
+            unit=y_label,
+            method="log_gaussian_quadratic_least_squares" if fitted.get("fit_ok") else "local_maximum",
+            evidence_ids=peak_evidence,
+            limitations=[
+                "height is relative to the selected baseline correction",
+                "detector response nonlinearity and saturation are not modeled",
+            ],
+        ))
+        measurements.append(make_measurement(
+            f"peak-{peak_number}-fwhm",
+            "spectrum.peak_fwhm",
+            [float(fitted["fwhm"])],
+            uncertainty=None,
+            uncertainty_status=not_quantified("FWHM uncertainty requires a full nonlinear line-shape fit"),
+            unit=x_label,
+            method="log_gaussian_quadratic_least_squares" if fitted.get("fit_ok") else "half_maximum_crossing",
+            evidence_ids=peak_evidence,
+            limitations=["width is an apparent width in the input x units; instrumental broadening is not deconvolved"],
+        ))
+        measurements.append(make_measurement(
+            f"peak-{peak_number}-area",
+            "spectrum.peak_area",
+            [float(fitted["area"])],
+            uncertainty=None,
+            uncertainty_status=not_quantified("peak area uncertainty requires covariance propagation of amplitude and width"),
+            unit=f"{x_label}*{y_label}",
+            method="gaussian_area_estimate" if fitted.get("fit_ok") else "trapezoidal_integration",
+            evidence_ids=peak_evidence,
+            limitations=["area depends on isolated-Gaussian or local-trapezoid approximation and baseline choice"],
+        ))
+        models.append({
+            "model": "gaussian_peak",
+            "peak_id": f"peak-{peak_number}",
+            "fit_ok": bool(fitted.get("fit_ok")),
+            "center": center,
+            "sigma": fitted.get("sigma"),
+            "amplitude": height,
+            "fwhm": float(fitted["fwhm"]),
+            "area": float(fitted["area"]),
+            "prominence": float(peak["prominence"]),
+            "r_squared": fitted.get("r_squared"),
+            "residual_rms": fitted.get("residual_rms"),
+            "fit_observation_count": fitted.get("observation_count"),
+            "region_indices": [start, end],
+            **({"fallback_reason": fitted.get("reason")} if not fitted.get("fit_ok") else {}),
+        })
+        events.append({
+            "id": f"peak-{peak_number}",
+            "event_type": "spectral_peak",
+            "position": float(peak["x"]),
+            "height": float(peak["y"]),
+            "x_label": x_label,
+            "y_label": y_label,
+            "prominence": float(peak["prominence"]),
+            "event_status": "provisional",
+            "confidence": None,
+            "confidence_basis": None,
+            "evidence_observation_ids": peak_evidence,
+        })
+
+    total_area = _trapezoid_area(xs, corrected)
+    measurements.append(make_measurement(
+        "spectrum-integrated-area",
+        "spectrum.integrated_signal_area",
+        [total_area],
+        uncertainty=None,
+        uncertainty_status=not_quantified("trapezoidal integral does not carry a sampling/calibration error model"),
+        unit=f"{x_label}*{y_label}",
+        method="trapezoidal_integration",
+        evidence_ids=observation_ids,
+        limitations=[
+            "integral uses the trapezoid rule over the supplied sampling grid",
+            "baseline correction choice changes the integral",
+        ],
+    ))
+    measurements.append(make_measurement(
+        "spectrum-peak-count",
+        "spectrum.significant_peak_count",
+        [float(len(peaks))],
+        uncertainty=None,
+        uncertainty_status=not_quantified("peak count is threshold-dependent, not a statistical estimate"),
+        unit="count",
+        method="local_maximum_prominence_detection",
+        evidence_ids=observation_ids,
+        limitations=["count depends on min_prominence/min_peak_distance and noise; not a truth claim"],
+    ))
+    if not peaks:
+        warnings.append("no spectral peak exceeded the prominence threshold")
+    if baseline_correction in ("endpoint_linear", "linear"):
+        warnings.append("endpoint-linear baseline correction was applied before peak analysis")
+    limitations = [
+        "spectral assignments/chemical identifications are not performed; peaks are measured features only",
+        "peak detection is threshold-based and assumes peaks are local maxima",
+        "isolated-Gaussian fitting cannot deconvolve overlapping bands",
+        "instrument response, slit function, and wavelength calibration uncertainty are not modeled",
+    ]
+    return build_domain_result(
+        analysis_id=analysis_id,
+        domain="chemistry",
+        operation="spectrum",
+        x=xs,
+        y=corrected,
+        x_label=x_label,
+        y_label=y_label,
+        parameters={**parameters, "baseline_correction": baseline_correction},
+        measurements=measurements,
+        models=models,
+        events=events,
+        warnings=warnings,
+        limitations=limitations,
+        provenance={"baseline_correction": baseline_correction, "input_y": y_label},
+    )
+
+
+def analyze_calibration(
+    input_spec: Any,
+    *,
+    analysis_id: str,
+    parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    parameters = parameters or {}
+    xs, ys, x_label, y_label = resolve_xy(
+        input_spec, parameters, x_aliases=CONC_ALIASES, y_aliases=ABS_ALIASES
+    )
+    if len(xs) < 3:
+        raise DomainError("calibration requires at least three standards for a quantified slope")
+    if len(set(xs)) < 2:
+        raise DomainError("calibration requires at least two distinct x values")
+    confidence_level = float(parameters.get("confidence_level", 0.95))
+    try:
+        fit = ols_linear(xs, ys, confidence_level=confidence_level)
+    except StatisticsError as error:
+        raise DomainError(str(error)) from error
+    evidence_ids = [f"obs-{index}" for index in range(len(xs))]
+    assumptions = [
+        "linear response over the calibrated range",
+        "residuals are independent, zero-mean, and equal-variance",
+        "reference concentration uncertainties are negligible or already encoded in residual scatter",
+    ]
+    quantified_slope = (
+        quantified("ordinary_least_squares_beer_lambert_calibration", confidence_level, assumptions)
+        if fit["slope_half_width"] is not None else
+        not_quantified("fewer than three standards or degenerate design prevents interval estimation")
+    )
+    mappings = [
+        ("slope", "calibration.slope", fit["slope"], fit["slope_half_width"], f"{y_label}/{x_label}", "calibration response slope"),
+        ("intercept", "calibration.intercept", fit["intercept"], fit["intercept_half_width"], y_label, "calibration intercept"),
+    ]
+    measurements: list[dict[str, Any]] = []
+    for name, quantity, value, half_width, unit, description in mappings:
+        measurements.append(make_measurement(
+            f"calibration-{name}",
+            quantity,
+            [float(value)],
+            uncertainty=[float(half_width)] if half_width is not None else None,
+            uncertainty_status=(
+                quantified("ordinary_least_squares_beer_lambert_calibration", confidence_level, assumptions)
+                if half_width is not None else
+                not_quantified("fewer than three standards or degenerate design prevents interval estimation")
+            ),
+            unit=unit,
+            method="ordinary_least_squares_linear_calibration",
+            evidence_ids=evidence_ids,
+            limitations=[
+                f"{description} assumes a linear calibration model within the measured range",
+                "out-of-range extrapolation is not validated",
+            ],
+        ))
+    measurements.append(make_measurement(
+        "calibration-r-squared",
+        "calibration.r_squared",
+        [float(fit["r_squared"])],
+        uncertainty=None,
+        uncertainty_status=not_quantified("R² is descriptive and has no confidence interval here"),
+        unit="dimensionless",
+        method="ordinary_least_squares_linear_calibration",
+        evidence_ids=evidence_ids,
+        limitations=["high R² does not prove linearity outside the sampled standards"],
+    ))
+    warnings: list[str] = []
+    if fit["slope"] == 0.0:
+        warnings.append("fitted calibration slope is zero; inverse concentration prediction is unavailable")
+    unknown_absorbance = parameters.get("absorbance")
+    if unknown_absorbance is not None and fit["slope"] != 0.0:
+        try:
+            observed = float(unknown_absorbance)
+        except (TypeError, ValueError) as error:
+            raise DomainError("absorbance parameter must be numeric") from error
+        if not math.isfinite(observed):
+            raise DomainError("absorbance parameter must be finite")
+        concentration = (observed - fit["intercept"]) / fit["slope"]
+        covariance = fit["covariance"]
+        critical = fit["critical_value"]
+        uncertainty = None
+        status = not_quantified("calibration covariance is unavailable")
+        if covariance is not None and critical is not None and fit["slope"] != 0.0:
+            cov = np.asarray(covariance, dtype=np.float64)
+            gradient = np.asarray([
+                -1.0 / fit["slope"],
+                -concentration / fit["slope"],
+            ])
+            variance = float(gradient @ cov @ gradient)
+            if variance >= 0.0:
+                uncertainty = float(critical * math.sqrt(variance))
+                status = quantified(
+                    "inverse_linear_calibration_delta_method",
+                    confidence_level,
+                    assumptions + ["test absorbance is treated as an exact scalar without measurement error"],
+                )
+        measurements.append(make_measurement(
+            "calibration-inferred-concentration",
+            "calibration.inferred_concentration",
+            [float(concentration)],
+            uncertainty=[uncertainty] if uncertainty is not None else None,
+            uncertainty_status=status,
+            unit=x_label,
+            method="inverse_ordinary_least_squares_calibration",
+            evidence_ids=evidence_ids,
+            limitations=[
+                "inverse prediction ignores uncertainty in the new absorbance reading",
+                "valid only within/beside the calibrated range for linear response",
+            ],
+        ))
+    return build_domain_result(
+        analysis_id=analysis_id,
+        domain="chemistry",
+        operation="calibration",
+        x=xs,
+        y=ys,
+        x_label=x_label,
+        y_label=y_label,
+        parameters=parameters,
+        measurements=measurements,
+        models=[{
+            "model": "linear_calibration",
+            "equation": f"{y_label} = slope * {x_label} + intercept",
+            "slope": fit["slope"],
+            "intercept": fit["intercept"],
+            "r_squared": fit["r_squared"],
+            "residual_rms": fit["residual_rms"],
+            "observation_count": fit["observation_count"],
+            "degrees_of_freedom": fit["degrees_of_freedom"],
+            "confidence_level": confidence_level,
+            "quantified": quantified_slope["status"] == "quantified",
+        }],
+        events=[],
+        warnings=warnings,
+        limitations=[
+            "Beer-Lambert linearity is assumed only over the calibrated range",
+            "matrix effects, stray light, and instrument drift are not modeled",
+            "slope units depend on the supplied concentration and absorbance units",
+        ],
+        provenance={"fit": "ordinary_least_squares"},
+    )
+
+
+__all__ = ["analyze_calibration", "analyze_spectrum"]
