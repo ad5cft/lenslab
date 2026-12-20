@@ -736,23 +736,36 @@ stabilized first-frame image plane with a warning.
 
 ### Optional vision provider (OpenRouter and other OpenAI-compatible APIs)
 
-The optional provider is called with up to three JPEG frames and must return a JSON object. Local temporal heuristics always run first; the model response is merged as the primary suggestion when it returns a valid mode, and the local result is kept as a second-opinion candidate. On timeout, rate limit, or malformed JSON, LensLab falls back to local heuristics and records a warning.
+The optional provider is called with up to three JPEG frames. Local temporal heuristics always run first; the model response is merged as the primary suggestion when it returns a valid mode, and the local result is kept as a second-opinion candidate. Models are tried in a fallback chain (primary first, then fallbacks) within a shared wall-clock budget. Rate limits, upstream errors, timeouts, and malformed responses advance to the next model; if every model fails, LensLab falls back to local heuristics and records a warning. `context.vision_attempts` and `context.vision_fallback_used` record which models were attempted.
 
 ```bash
 export LENSLAB_VISION_API_URL="https://openrouter.ai/api/v1/chat/completions"
 export LENSLAB_VISION_API_KEY="sk-or-v1-..."
 export LENSLAB_VISION_MODEL="google/gemma-4-26b-a4b-it:free"
-export LENSLAB_VISION_TIMEOUT_S="20"          # default 20; keep total analysis within 20-30 s
-export LENSLAB_VISION_JSON_MODE="1"           # default 1; adds response_format={"type":"json_object"}
+# Optional explicit fallback chain (comma-separated). When unset and the URL is
+# openrouter.ai, the built-in chain below is used:
+#   LENSLAB_VISION_FALLBACK_MODELS="perplexity/pplx-decider-flash-v1.3:free,perplexity/pplx-decider-v1.3:free,nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+export LENSLAB_VISION_TIMEOUT_S="20"          # per-attempt timeout (default 20)
+export LENSLAB_VISION_TOTAL_TIMEOUT_S="25"    # shared fallback budget (default 25)
+export LENSLAB_VISION_JSON_MODE="1"           # default 1; adds response_format={"type":"json_object"} for chat models
 export LENSLAB_VISION_MAX_TOKENS="800"        # default 800
 # optional OpenRouter reasoning control for reasoning models:
 export LENSLAB_VISION_REASONING_EFFORT="none" # "none"/"off" disables; "minimal"/"low"/... sets effort
+# optional override for the Decisions API endpoint (default derived from *API_URL):
+# export LENSLAB_VISION_DECISIONS_URL="https://openrouter.ai/api/v1/decisions"
 # optional OpenRouter attribution headers:
 export LENSLAB_VISION_APP_URL="http://localhost:3000"
 export LENSLAB_VISION_APP_TITLE="LensLab"
 ```
 
-OpenRouter free vision models that accept image frames and support the chat-completions contract include `google/gemma-4-26b-a4b-it:free` (fast mixture-of-experts, reasoning off by default; good default for classification), `google/gemma-4-31b-it:free` (denser, likely slower), and `nvidia/nemotron-3.5-super-vl:free`. `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` accepts images/video/audio but enables reasoning by default; set `LENSLAB_VISION_REASONING_EFFORT=none` or `low` to keep latency down. Avoid `openrouter/free` for classification because it routes randomly across free models. Free-model availability and rate limits change; check `GET https://openrouter.ai/api/v1/models` for current `:free` models with `image` in `architecture.input_modalities`. The provider is labelled in `context.provider` and `context.classification_source`; estimates remain `estimate_not_measurement` and never become physics parameters automatically.
+OpenRouter models fall into two endpoint families:
+
+- **Chat vision models** (`/api/v1/chat/completions`): `google/gemma-4-26b-a4b-it:free` (default; fast mixture-of-experts, reasoning off by default), `google/gemma-4-31b-it:free` (denser, likely slower), `nvidia/nemotron-3.5-super-vl:free` (image/video), and `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` (image/video; reasoning is on by default, so LensLab disables it automatically for this model to keep latency down).
+- **Decision models** (`/api/v1/decisions`): `perplexity/pplx-decider-flash-v1.3:free` and `perplexity/pplx-decider-v1.3:free`. These expose `output_modalities=["decisions"]`, not chat completions, so LensLab calls them through the typed Decisions API with `choice` questions for `suggested_mode` and `content_type`. They return calibrated choice probabilities quickly (~0.5–0.9 s live) and work well as fast fallbacks when chat providers are throttled. The provider label is `openrouter_decisions:<model>`.
+
+Embedding-only models such as `nvidia/nemotron-3.5-embed-1b:free` and `nvidia/nemotron-3.5-embed-8b:free` (`output_modalities=["embeddings"]`, `/api/v1/embeddings`) cannot classify observations; they are excluded from the default chain and, if explicitly configured, are skipped with an attempt error rather than called as chat models.
+
+Avoid `openrouter/free` for classification because it routes randomly across free models. Free-model availability and rate limits change; check `GET https://openrouter.ai/api/v1/models` for current `:free` models with `image` in `architecture.input_modalities` and the right `output_modalities`. The provider is labelled in `context.provider` and `context.classification_source`; estimates remain `estimate_not_measurement` and never become physics parameters automatically.
 
 ### Knowledge substrate: derivation DAGs and scientific claims
 

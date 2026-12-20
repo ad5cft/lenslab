@@ -8,15 +8,22 @@ supplement them when explicitly configured through environment variables::
 
     LENSLAB_VISION_API_URL   e.g. https://openrouter.ai/api/v1/chat/completions
     LENSLAB_VISION_API_KEY   bearer token (optional for local servers)
-    LENSLAB_VISION_MODEL     model identifier
-    LENSLAB_VISION_TIMEOUT_S request timeout in seconds (default 20)
+    LENSLAB_VISION_MODEL     primary model identifier
+    LENSLAB_VISION_FALLBACK_MODELS comma-separated fallback model chain
+    LENSLAB_VISION_DECISIONS_URL optional override for OpenRouter decisions
+    LENSLAB_VISION_TIMEOUT_S per-attempt timeout in seconds (default 20)
+    LENSLAB_VISION_TOTAL_TIMEOUT_S total fallback budget seconds (default 25)
     LENSLAB_VISION_JSON_MODE default "1"; set "0" to omit response_format
     LENSLAB_VISION_REASONING_EFFORT optional "low"/"minimal"/"none"/"off"
     LENSLAB_VISION_MAX_TOKENS output token budget (default 800)
 
-OpenRouter free vision models that accept image frames (e.g.
-``google/gemma-4-26b-a4b-it:free`` or ``nvidia/nemotron-3.5-super-vl:free``)
-work through the same OpenAI-compatible chat-completions contract.
+OpenRouter free models work through two OpenAI-compatible contracts: chat
+vision models (e.g. ``google/gemma-4-26b-a4b-it:free``,
+``nvidia/nemotron-3.5-super-vl:free``) use ``/chat/completions`` while
+decision models (e.g. ``perplexity/pplx-decider-flash-v1.3:free``) use the
+typed ``/decisions`` endpoint.  Both are tried along a fallback chain; if one
+provider is rate-limited or unavailable the next model is attempted within a
+shared wall-clock budget.  Local temporal heuristics always run first.
 
 Every returned estimate is explicitly labelled as an estimate with a
 confidence band, basis, assumptions, and limitations.  Estimates are
@@ -30,6 +37,7 @@ import base64
 import json
 import math
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -40,6 +48,30 @@ import numpy as np
 
 CONTEXT_SCHEMA_VERSION = 1
 _MODE_IDS = ("motion", "growth", "color", "particles", "photometry")
+_DEFAULT_OPENROUTER_MODEL = "google/gemma-4-26b-a4b-it:free"
+_DEFAULT_OPENROUTER_FALLBACK_MODELS = (
+    "perplexity/pplx-decider-flash-v1.3:free",
+    "perplexity/pplx-decider-v1.3:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+)
+_MODE_DEFAULT_CONTENT_TYPE = {
+    "motion": "motion_recording",
+    "growth": "plant_growth_timelapse",
+    "color": "colour_change_observation",
+    "particles": "particle_or_microscopy_field",
+    "photometry": "point_source_or_emission",
+}
+_CONTENT_TYPE_DOMAINS = {
+    "pendulum_or_oscillator_motion": "mechanics",
+    "motion_recording": "mechanics",
+    "multi_scene_motion_footage": "mechanics",
+    "plant_growth_timelapse": "biology",
+    "plant_observation": "biology",
+    "colour_change_observation": "chemistry",
+    "particle_or_microscopy_field": "physics",
+    "point_source_or_emission": "astronomy",
+}
 _CATEGORY_ALIASES = {
     "object": "object_type",
     "object_type": "object_type",
@@ -56,7 +88,9 @@ _CATEGORY_ALIASES = {
 
 
 class _VisionAPIError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _confidence_label(value: float) -> str:
@@ -739,40 +773,124 @@ def _vision_api_configured() -> bool:
     return bool(os.environ.get("LENSLAB_VISION_API_URL", "").strip())
 
 
-def _call_vision_api(
-    paths: Path,
-    samples: list[tuple[float, np.ndarray]],
-    local: dict[str, Any],
-    *,
-    bbox: tuple[int, int, int, int] | None,
-    start_time_s: float,
-) -> dict[str, Any]:
-    url = os.environ["LENSLAB_VISION_API_URL"].strip()
+def _is_openrouter_url(url: str) -> bool:
+    return "openrouter.ai" in url.lower()
+
+
+def _is_decisions_model(model: str) -> bool:
+    lowered = model.lower()
+    return any(hint in lowered for hint in ("decider", "guardian-1-decider", "guardian-decider"))
+
+
+def _is_embedding_model(model: str) -> bool:
+    lowered = model.lower()
+    return "embed" in lowered or "rerank" in lowered
+
+
+def _vision_model_chain(url: str) -> list[str]:
+    """Return the primary model followed by the configured fallback chain."""
+    explicit = os.environ.get("LENSLAB_VISION_MODEL", "").strip()
+    if explicit:
+        primary = explicit
+    elif _is_openrouter_url(url):
+        primary = _DEFAULT_OPENROUTER_MODEL
+    else:
+        primary = "gpt-4o-mini"
+    fallback_raw = os.environ.get("LENSLAB_VISION_FALLBACK_MODELS")
+    if fallback_raw is None:
+        fallbacks = list(_DEFAULT_OPENROUTER_FALLBACK_MODELS) if _is_openrouter_url(url) else []
+    else:
+        fallbacks = [item.strip() for item in fallback_raw.split(",") if item.strip()]
+    chain: list[str] = []
+    for model in [primary, *fallbacks]:
+        if model and model not in chain:
+            chain.append(model)
+    return chain
+
+
+def _vision_headers() -> dict[str, str]:
     key = os.environ.get("LENSLAB_VISION_API_KEY", "").strip()
-    model = os.environ.get("LENSLAB_VISION_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-    if not url:
-        raise _VisionAPIError("vision API URL is not configured")
-    try:
-        timeout_s = float(os.environ.get("LENSLAB_VISION_TIMEOUT_S", "20"))
-    except ValueError:
-        timeout_s = 20.0
-    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
-        timeout_s = 20.0
-    try:
-        max_tokens = int(os.environ.get("LENSLAB_VISION_MAX_TOKENS", "800"))
-    except ValueError:
-        max_tokens = 800
-    if max_tokens < 128:
-        max_tokens = 800
-    # Pick up to three informative frames, preferring the analysis frame.
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+    referer = os.environ.get("LENSLAB_VISION_APP_URL", "").strip()
+    if referer:
+        headers["HTTP-Referer"] = referer
+    app_title = os.environ.get("LENSLAB_VISION_APP_TITLE", "").strip()
+    if app_title:
+        headers["X-OpenRouter-Title"] = app_title
+    return headers
+
+
+def _decisions_endpoint(chat_url: str) -> str:
+    override = os.environ.get("LENSLAB_VISION_DECISIONS_URL", "").strip()
+    if override:
+        return override
+    trimmed = chat_url.rstrip("/")
+    if trimmed.endswith("/chat/completions"):
+        return trimmed[: -len("/chat/completions")] + "/decisions"
+    if trimmed.endswith("/v1"):
+        return trimmed + "/decisions"
+    if _is_openrouter_url(trimmed):
+        return "https://openrouter.ai/api/v1/decisions"
+    return trimmed + "/decisions"
+
+
+def _select_vision_frames(
+    samples: list[tuple[float, np.ndarray]],
+    start_time_s: float,
+    *,
+    max_frames: int = 3,
+) -> list[tuple[float, np.ndarray]]:
+    """Pick up to three informative frames, preferring the analysis frame."""
     chosen: list[tuple[float, np.ndarray]] = []
     if samples:
         chosen.append(min(samples, key=lambda item: abs(item[0] - start_time_s)))
         for candidate in (samples[0], samples[-1], samples[len(samples) // 2]):
             if all(abs(candidate[0] - existing[0]) > 1e-3 for existing in chosen):
                 chosen.append(candidate)
-            if len(chosen) >= 3:
+            if len(chosen) >= max_frames:
                 break
+    return chosen
+
+
+def _post_vision_json(url: str, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers=_vision_headers(),
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            detail = error.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            detail = ""
+        raise _VisionAPIError(
+            f"vision API request failed: HTTP {error.code} {detail}".strip(),
+            status_code=error.code,
+        ) from error
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+        raise _VisionAPIError(f"vision API request failed: {error}") from error
+
+
+def _call_chat_vision_model(
+    model: str,
+    samples: list[tuple[float, np.ndarray]],
+    local: dict[str, Any],
+    *,
+    bbox: tuple[int, int, int, int] | None,
+    start_time_s: float,
+    timeout_s: float,
+) -> tuple[dict[str, Any], str]:
+    try:
+        max_tokens = int(os.environ.get("LENSLAB_VISION_MAX_TOKENS", "800"))
+    except ValueError:
+        max_tokens = 800
+    if max_tokens < 128:
+        max_tokens = 800
     content: list[dict[str, Any]] = [
         {
             "type": "text",
@@ -787,7 +905,7 @@ def _call_vision_api(
             ),
         }
     ]
-    for time_s, frame in chosen:
+    for time_s, frame in _select_vision_frames(samples, start_time_s):
         encoded = _encode_jpeg(frame)
         if not encoded:
             continue
@@ -807,31 +925,11 @@ def _call_vision_api(
         body["reasoning"] = {"enabled": False}
     elif reasoning_effort in {"minimal", "low", "medium", "high", "max", "xhigh"}:
         body["reasoning"] = {"effort": reasoning_effort}
-    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
-    referer = os.environ.get("LENSLAB_VISION_APP_URL", "").strip()
-    if referer:
-        headers["HTTP-Referer"] = referer
-    app_title = os.environ.get("LENSLAB_VISION_APP_TITLE", "").strip()
-    if app_title:
-        headers["X-OpenRouter-Title"] = app_title
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        detail = ""
-        try:
-            detail = error.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            detail = ""
-        raise _VisionAPIError(f"vision API request failed: HTTP {error.code} {detail}".strip()) from error
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
-        raise _VisionAPIError(f"vision API request failed: {error}") from error
+    elif "nemotron-3-nano-omni" in model.lower():
+        # This model enables reasoning by default; disable it for fast routing.
+        body["reasoning"] = {"enabled": False}
+    url = os.environ["LENSLAB_VISION_API_URL"].strip()
+    payload = _post_vision_json(url, body, timeout_s)
     try:
         choice = payload["choices"][0]
         message = choice["message"]
@@ -847,8 +945,229 @@ def _call_vision_api(
             raise _VisionAPIError("vision API exhausted token budget before returning content")
         raise _VisionAPIError("vision API returned empty content")
     parsed = _extract_json_object(text)
-    return {"provider": f"openai_compatible:{model}", "parsed": parsed}
+    return parsed, f"openai_compatible:{model}"
 
+
+def _answer_confidence(answer: Any, choice: str | None = None) -> float | None:
+    if not isinstance(answer, dict):
+        return None
+    raw = answer.get("confidence")
+    if raw is None and choice:
+        probabilities = answer.get("probabilities")
+        if isinstance(probabilities, dict):
+            raw = probabilities.get(choice)
+    try:
+        value = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    if value is None or not math.isfinite(value):
+        return None
+    if value > 1.0:
+        value = value / 100.0 if value <= 100.0 else 1.0
+    return max(0.0, min(1.0, value))
+
+
+def _call_decisions_model(
+    model: str,
+    samples: list[tuple[float, np.ndarray]],
+    local: dict[str, Any],
+    *,
+    bbox: tuple[int, int, int, int] | None,
+    start_time_s: float,
+    timeout_s: float,
+) -> tuple[dict[str, Any], str]:
+    """Classify frames with OpenRouter's typed Decisions API.
+
+    Decision models return calibrated choice probabilities rather than chat
+    text.  They are much faster and cheaper than vision-language generation
+    for routing, so they serve as fallbacks when chat providers are throttled.
+    """
+    state: list[Any] = [
+        "Classify these frames from a scientific observation video. "
+        f"Local heuristic context: mode={local.get('suggested_mode')}, "
+        f"content_type={local.get('content_type')}, bbox={bbox}, start_time_s={start_time_s}."
+    ]
+    for time_s, frame in _select_vision_frames(samples, start_time_s):
+        encoded = _encode_jpeg(frame)
+        if not encoded:
+            continue
+        state.append(f"Frame at t={time_s:.2f}s:")
+        state.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
+    body = {
+        "model": model,
+        "state": state,
+        "questions": {
+            "suggested_mode": {
+                "type": "choice",
+                "instructions": (
+                    "Choose the primary analysis mode of this observation. Choose motion for a macroscopic "
+                    "object moving through a scene, including a pendulum, oscillator, bouncing ball, or projectile; "
+                    "choose particles only for many independent small particles or a microscopy field."
+                ),
+                "criteria": {
+                    "motion": "Macroscopic object(s) moving in a scene: pendulum, oscillator, bouncing ball, projectile, vehicle, or general motion footage.",
+                    "growth": "Plant, seedling, fungus, or other biological growth timelapse.",
+                    "color": "Colour-changing liquid, chemical reaction, titration, or material colour change.",
+                    "particles": "Many independent small particles, cells, or objects under microscopy/tracking.",
+                    "photometry": "Astronomical, point-source, or light-intensity/brightness observations.",
+                },
+            },
+            "content_type": {
+                "type": "choice",
+                "instructions": "Choose the specific kind of observation shown in the frames.",
+                "criteria": {
+                    "pendulum_or_oscillator_motion": "An object oscillating or swinging periodically (pendulum, spring, oscillator, Newton's cradle).",
+                    "motion_recording": "A general moving object, ball, projectile, or multi-scene motion footage that is not primarily a periodic oscillator.",
+                    "plant_growth_timelapse": "Plants or seedlings growing over time.",
+                    "colour_change_observation": "A liquid or surface changing colour over time.",
+                    "particle_or_microscopy_field": "Many small independent particles or a microscopy field.",
+                    "point_source_or_emission": "Point light sources, stars, or astronomical emission/photometry.",
+                    "generic_video": "None of the above or unclear.",
+                },
+            },
+        },
+    }
+    url = _decisions_endpoint(os.environ["LENSLAB_VISION_API_URL"].strip())
+    payload = _post_vision_json(url, body, timeout_s)
+    answers = payload.get("answers") if isinstance(payload, dict) else None
+    if not isinstance(answers, dict):
+        raise _VisionAPIError("decision API response did not contain answers")
+    mode_answer = answers.get("suggested_mode")
+    if not isinstance(mode_answer, dict) or mode_answer.get("type") != "choice":
+        raise _VisionAPIError("decision model did not return a mode choice")
+    mode = str(mode_answer.get("choice") or "").strip().lower()
+    if mode not in _MODE_IDS:
+        raise _VisionAPIError(f"decision model returned unsupported mode {mode!r}")
+    content_answer = answers.get("content_type")
+    content_choice = ""
+    if isinstance(content_answer, dict) and content_answer.get("type") == "choice":
+        content_choice = str(content_answer.get("choice") or "").strip().lower()
+    local_content = str(local.get("content_type") or "")
+    if content_choice in ("", "generic_video"):
+        if local.get("suggested_mode") == mode and local_content and local_content not in ("generic_video", "multi_scene_motion_footage"):
+            content_type = local_content
+        elif mode == "motion" and local.get("suggested_operation") == "oscillation":
+            content_type = "pendulum_or_oscillator_motion"
+        else:
+            content_type = _MODE_DEFAULT_CONTENT_TYPE.get(mode, "generic_video")
+    else:
+        content_type = content_choice
+    domain = _CONTENT_TYPE_DOMAINS.get(content_type) or {
+        "motion": "mechanics",
+        "growth": "biology",
+        "color": "chemistry",
+        "particles": "physics",
+        "photometry": "astronomy",
+    }.get(mode, str(local.get("recommended_domain") or "other"))
+    mode_confidence = _answer_confidence(mode_answer, mode)
+    content_confidence = _answer_confidence(content_answer, content_choice) if content_choice else None
+    confidences = [value for value in (mode_confidence, content_confidence) if value is not None]
+    confidence = min(confidences) if confidences else 0.7
+    suggested_operation = None
+    if content_type == "pendulum_or_oscillator_motion":
+        suggested_operation = "oscillation"
+    elif mode == "motion" and local.get("suggested_operation"):
+        suggested_operation = str(local["suggested_operation"])
+    mode_prob = None
+    probabilities = mode_answer.get("probabilities")
+    if isinstance(probabilities, dict):
+        try:
+            mode_prob = float(probabilities.get(mode))
+        except (TypeError, ValueError):
+            mode_prob = None
+    summary = (
+        f"Decision model classified the observation as {content_type} ({mode}"
+        + (f", mode confidence {mode_confidence:.2f}" if mode_confidence is not None else "")
+        + (f", type confidence {content_confidence:.2f}" if content_confidence is not None else "")
+        + ")."
+    )
+    parsed: dict[str, Any] = {
+        "content_type": content_type,
+        "domain": domain,
+        "suggested_mode": mode,
+        "confidence": round(confidence, 4),
+        "summary": summary,
+        "estimates": [],
+    }
+    if suggested_operation:
+        parsed["suggested_operation"] = suggested_operation
+    if mode_prob is not None and math.isfinite(mode_prob):
+        parsed["decision_probability"] = round(mode_prob, 4)
+    return parsed, f"openrouter_decisions:{model}"
+
+
+def _call_vision_api(
+    paths: Path,
+    samples: list[tuple[float, np.ndarray]],
+    local: dict[str, Any],
+    *,
+    bbox: tuple[int, int, int, int] | None,
+    start_time_s: float,
+) -> dict[str, Any]:
+    url = os.environ["LENSLAB_VISION_API_URL"].strip()
+    if not url:
+        raise _VisionAPIError("vision API URL is not configured")
+    try:
+        timeout_s = float(os.environ.get("LENSLAB_VISION_TIMEOUT_S", "20"))
+    except ValueError:
+        timeout_s = 20.0
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        timeout_s = 20.0
+    try:
+        total_budget_s = float(os.environ.get("LENSLAB_VISION_TOTAL_TIMEOUT_S", "25"))
+    except ValueError:
+        total_budget_s = 25.0
+    if not math.isfinite(total_budget_s) or total_budget_s <= 0.0:
+        total_budget_s = 25.0
+    deadline = time.monotonic() + total_budget_s
+    chain = _vision_model_chain(url)
+    attempts: list[dict[str, Any]] = []
+    for model in chain:
+        if _is_embedding_model(model):
+            attempts.append({
+                "model": model,
+                "ok": False,
+                "error": "embedding/rerank model cannot return classifications",
+            })
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.4:
+            attempts.append({"model": model, "ok": False, "error": "total vision time budget exhausted"})
+            break
+        attempt_timeout = min(timeout_s, max(1.0, remaining))
+        try:
+            if _is_decisions_model(model):
+                parsed, provider = _call_decisions_model(
+                    model,
+                    samples,
+                    local,
+                    bbox=bbox,
+                    start_time_s=start_time_s,
+                    timeout_s=attempt_timeout,
+                )
+            else:
+                parsed, provider = _call_chat_vision_model(
+                    model,
+                    samples,
+                    local,
+                    bbox=bbox,
+                    start_time_s=start_time_s,
+                    timeout_s=attempt_timeout,
+                )
+            attempts.append({"model": model, "ok": True})
+            return {
+                "provider": provider,
+                "parsed": parsed,
+                "model": model,
+                "attempts": attempts,
+                "fallback_used": len(attempts) > 1,
+            }
+        except _VisionAPIError as error:
+            attempts.append({"model": model, "ok": False, "error": str(error)[:240]})
+            if error.status_code in (401, 403):
+                break
+    detail = "; ".join(f"{item['model']}: {item.get('error', 'failed')}" for item in attempts)
+    raise _VisionAPIError(f"all vision models failed ({detail})"[:1200])
 def _merge_vision_response(local: dict[str, Any], parsed: dict[str, Any], provider: str) -> dict[str, Any]:
     merged = dict(local)
     content_type = parsed.get("content_type")
@@ -1047,6 +1366,10 @@ def estimate_observation_context(
         try:
             response = _call_vision_api(path, samples, local, bbox=bbox, start_time_s=start_time_s)
             result = _merge_vision_response(local, response["parsed"], response["provider"])
+            if isinstance(response.get("attempts"), list):
+                result["vision_attempts"] = response["attempts"]
+            if response.get("fallback_used"):
+                result["vision_fallback_used"] = True
         except _VisionAPIError as error:
             warnings.append(str(error))
             result = dict(local)

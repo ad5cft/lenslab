@@ -326,6 +326,116 @@ class VideoLabWorkflowTests(unittest.TestCase):
                 self.assertEqual(captured["body"]["reasoning"], {"enabled": False})
 
 
+    def test_vision_api_falls_back_from_rate_limited_model_to_decisions_api(self):
+        from lenslab_pipeline import vision_context
+        import json
+        import numpy as np
+        import urllib.error
+
+        class FakeResponse:
+            def __init__(self, payload: dict):
+                self._payload = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._payload
+
+        calls: list[dict] = []
+
+        def fake_urlopen(request, timeout=None):
+            calls.append({
+                "url": request.full_url,
+                "timeout": timeout,
+                "body": json.loads(request.data.decode("utf-8")),
+            })
+            if request.full_url.endswith("/chat/completions"):
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"temporarily rate-limited upstream"}}'),
+                )
+            return FakeResponse({
+                "model": "perplexity/pplx-decider-flash-v1.3-20261112",
+                "answers": {
+                    "suggested_mode": {
+                        "type": "choice",
+                        "choice": "motion",
+                        "probabilities": {"motion": 0.992, "growth": 0.002, "color": 0.003, "particles": 0.002, "photometry": 0.001},
+                        "confidence": 0.992,
+                    },
+                    "content_type": {
+                        "type": "choice",
+                        "choice": "pendulum_or_oscillator_motion",
+                        "probabilities": {"pendulum_or_oscillator_motion": 0.95, "motion_recording": 0.04, "generic_video": 0.01},
+                        "confidence": 0.95,
+                    },
+                },
+            })
+
+        frames = [
+            (0.0, np.full((48, 64, 3), 40, dtype=np.uint8)),
+            (1.0, np.full((48, 64, 3), 80, dtype=np.uint8)),
+        ]
+        env = {
+            "LENSLAB_VISION_API_URL": "https://openrouter.ai/api/v1/chat/completions",
+            "LENSLAB_VISION_API_KEY": "sk-or-test",
+            "LENSLAB_VISION_MODEL": "google/gemma-4-26b-a4b-it:free",
+            "LENSLAB_VISION_FALLBACK_MODELS": (
+                "nvidia/nemotron-3.5-embed-1b:free,"
+                "perplexity/pplx-decider-flash-v1.3:free"
+            ),
+            "LENSLAB_VISION_TIMEOUT_S": "10",
+            "LENSLAB_VISION_TOTAL_TIMEOUT_S": "20",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            vision_context.urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            result = vision_context._call_vision_api(
+                Path("video.mp4"),
+                frames,
+                {"suggested_mode": "motion", "content_type": "generic_video", "recommended_domain": "mechanics"},
+                bbox=None,
+                start_time_s=0.0,
+            )
+        self.assertEqual(result["provider"], "openrouter_decisions:perplexity/pplx-decider-flash-v1.3:free")
+        self.assertTrue(result["fallback_used"])
+        self.assertEqual(result["parsed"]["suggested_mode"], "motion")
+        self.assertEqual(result["parsed"]["content_type"], "pendulum_or_oscillator_motion")
+        self.assertEqual(result["parsed"]["recommended_domain"] if "recommended_domain" in result["parsed"] else result["parsed"]["domain"], "mechanics")
+        self.assertEqual(result["parsed"]["suggested_operation"], "oscillation")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["url"].endswith("/chat/completions"))
+        self.assertTrue(calls[1]["url"].endswith("/decisions"))
+        self.assertIn("questions", calls[1]["body"])
+        self.assertEqual(calls[1]["body"]["model"], "perplexity/pplx-decider-flash-v1.3:free")
+        self.assertEqual(result["attempts"][0]["ok"], False)
+        self.assertFalse(result["attempts"][1]["ok"])
+        self.assertIn("embedding", result["attempts"][1]["error"])
+        self.assertTrue(result["attempts"][2]["ok"])
+
+    def test_openrouter_default_model_chain_includes_vision_fallbacks(self):
+        from lenslab_pipeline import vision_context
+
+        with mock.patch.dict(
+            os.environ,
+            {"LENSLAB_VISION_API_URL": "https://openrouter.ai/api/v1/chat/completions"},
+            clear=True,
+        ):
+            chain = vision_context._vision_model_chain("https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(chain[0], "google/gemma-4-26b-a4b-it:free")
+        self.assertIn("perplexity/pplx-decider-flash-v1.3:free", chain)
+        self.assertIn("perplexity/pplx-decider-v1.3:free", chain)
+        self.assertIn("nvidia/nemotron-3.5-super-vl:free", chain)
+        self.assertIn("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", chain)
+
+
 @unittest.skipIf(TestClient is None, "API extras (fastapi/httpx) are not installed")
 class VideoLabAsyncApiTests(unittest.TestCase):
     def setUp(self):
