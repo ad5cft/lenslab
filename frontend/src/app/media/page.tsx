@@ -446,7 +446,7 @@ export default function MediaPage() {
               <CardHeader className="flex-row items-end justify-between gap-2">
                 <div>
                   <CardTitle className="text-base">Video library</CardTitle>
-                  <CardDescription>POST /v1/videos · GET /v1/videos · GET/DELETE /v1/videos/&#123;id&#125;</CardDescription>
+                  <CardDescription>Everything uploaded to this instance. Upload once — the Lab, analyses and pipelines all reuse it.</CardDescription>
                 </div>
                 <Button variant="outline" size="sm" onClick={() => void loadVideos()} disabled={videoBusy === "list"}>
                   <RefreshCw className={videoBusy === "list" ? "size-4 animate-spin" : "size-4"} /> Refresh
@@ -503,7 +503,7 @@ export default function MediaPage() {
               <Card>
                 <CardHeader>
                   <CardTitle className="text-base">Video inspector</CardTitle>
-                  <CardDescription>GET /v1/videos/&#123;video_id&#125; and inline file stream.</CardDescription>
+                  <CardDescription>Metadata and inline playback for any uploaded video.</CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
                   <div className="flex gap-2">
@@ -525,8 +525,8 @@ export default function MediaPage() {
                         />
                       </div>
                       <p className="text-[11px] text-muted-foreground">
-                        GET /v1/videos/{videoDetail.video_id}/file — range requests supported. If an API key is configured, open the file
-                        link directly with the header or use the API client.
+                        Streaming the stored file — range requests are supported. If an API key is configured, download the
+                        file link directly or use the API client.
                       </p>
                     </>
                   )}
@@ -542,7 +542,7 @@ export default function MediaPage() {
               <CardHeader className="flex-row items-end justify-between gap-2">
                 <div>
                   <CardTitle className="text-base">Audio channels</CardTitle>
-                  <CardDescription>POST /v1/audio · GET /v1/audio · GET /v1/audio/&#123;id&#125;/envelope</CardDescription>
+                  <CardDescription>Uploaded WAV recordings. Only uncompressed PCM WAV is supported.</CardDescription>
                 </div>
                 <Button variant="outline" size="sm" onClick={() => void loadAudio()} disabled={audioBusy === "list"}>
                   <RefreshCw className={audioBusy === "list" ? "size-4 animate-spin" : "size-4"} /> Refresh
@@ -595,12 +595,12 @@ export default function MediaPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">Envelope extraction</CardTitle>
-                <CardDescription>GET /v1/audio/&#123;audio_id&#125;/envelope?window_s=&amp;hop_s=&amp;max_points=</CardDescription>
+                <CardDescription>Turns the WAV into a loudness-over-time series you can plot and align.</CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
                 <div className="flex gap-2">
                   <Input value={audioId} onChange={(event) => setAudioId(event.target.value)} placeholder="audio_id" />
-                  <Button variant="outline" onClick={() => void getAudio()} disabled={audioBusy === "detail"}>.wav metadata</Button>
+                  <Button variant="outline" onClick={() => void getAudio()} disabled={audioBusy === "detail"}>Load metadata</Button>
                 </div>
                 <div className="grid gap-2 sm:grid-cols-3">
                   <div className="space-y-1">
@@ -647,8 +647,8 @@ export default function MediaPage() {
                 <CardHeader>
                   <CardTitle className="text-base">Result envelope</CardTitle>
                   <CardDescription>
-                    POST /v1/channels/align and /v1/channels/fuse require a v3 envelope (or analysis_id). Paste one or load a stored
-                    world.
+                    Aligning or fusing needs a result envelope (or a stored analysis_id). Paste one, load a stored
+                    world, or reset to the sample.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-2">
@@ -786,10 +786,10 @@ export default function MediaPage() {
                   <ErrorNotice message={channelError ?? alignAction.error ?? fuseAction.error} />
                   <div className="flex flex-wrap gap-2">
                     <Button onClick={() => void runAlign()} disabled={alignAction.loading || fuseAction.loading}>
-                      <Combine className="size-4" /> {alignAction.loading ? "Aligning…" : "POST /v1/channels/align"}
+                      <Combine className="size-4" /> {alignAction.loading ? "Aligning…" : "Align channel"}
                     </Button>
                     <Button variant="secondary" onClick={() => void runFuse()} disabled={alignAction.loading || fuseAction.loading}>
-                      <Combine className="size-4" /> {fuseAction.loading ? "Fusing…" : "POST /v1/channels/fuse"}
+                      <Combine className="size-4" /> {fuseAction.loading ? "Fusing…" : "Fuse with events"}
                     </Button>
                   </div>
                 </CardContent>
@@ -835,7 +835,7 @@ export default function MediaPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Latest audio envelope</CardTitle>
-              <CardDescription>Plot of GET /v1/audio/&#123;id&#125;/envelope from the Audio tab.</CardDescription>
+              <CardDescription>The envelope extracted on the Audio tab, plotted over time.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               {envelope && envelopePlot ? (

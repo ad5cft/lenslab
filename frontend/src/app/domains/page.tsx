@@ -17,6 +17,8 @@ import {
 import { api } from "@/lib/api";
 import { DOMAIN_SAMPLES } from "@/lib/samples";
 import type { DomainResult, DomainSpec, Measurement } from "@/lib/types";
+import { PageHeader } from "@/components/app-shell";
+import { CopyRequestButton } from "@/components/copy-request";
 import { MotionPlot, type MotionSeries } from "@/components/motion-plot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -54,6 +56,16 @@ function parseSampleSeries(csv: string): Array<{ x: number; y: number }> {
 function humanize(value: string): string {
   const text = value.replace(/[-_]+/g, " ").trim();
   return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** Parse JSON for the cURL body preview; fall back to the raw text so an
+ *  unfinished edit still produces a copyable (if imperfect) command. */
+function looseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 function measurementValue(measurement: Measurement): string {
@@ -110,7 +122,7 @@ export default function DomainsPage() {
 
   const previewSeries = React.useMemo<MotionSeries[]>(() => {
     if (preview.length < 2) return [];
-    return [{ name: `${domain}.${operation}`, color: "#5eead4", points: preview }];
+    return [{ name: `${domain}.${operation}`, color: "#4c9aff", points: preview }];
   }, [preview, domain, operation]);
 
   const selectDomain = (nextDomain: string) => {
@@ -159,7 +171,7 @@ export default function DomainsPage() {
       .map((observation) => ({ x: Number(observation.x), y: Number(observation.y) }))
       .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
     if (points.length < 2) return [];
-    return [{ name: `${domain}.${operation}`, color: "#7dd3fc", points }];
+    return [{ name: `${domain}.${operation}`, color: "#4c9aff", points }];
   }, [result, domain, operation]);
 
   const activeMeta = DOMAIN_META.find((item) => item.id === domain) ?? DOMAIN_META[0];
@@ -169,20 +181,15 @@ export default function DomainsPage() {
 
   return (
     <div className="mx-auto w-full max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex size-9 items-center justify-center rounded-xl bg-primary/12 text-primary ring-1 ring-primary/25">
-            <FlaskConical className="size-4.5" />
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight">Domains</h1>
-            <p className="text-[11px] text-muted-foreground">One contract, seven sciences.</p>
-          </div>
-        </div>
-        <Button variant="ghost" size="sm" onClick={() => loadSample(domain, operation)}>
+      <PageHeader
+        title="Science domains"
+        description="Pick a domain and run its analysis on the preloaded sample data. Every domain returns the same kind of result: measurements with units, uncertainty, method and limitations."
+        icon={FlaskConical}
+      >
+        <Button variant="outline" size="sm" onClick={() => loadSample(domain, operation)}>
           <RefreshCw className="size-4" /> Reset sample
         </Button>
-      </div>
+      </PageHeader>
 
       <div className="flex flex-wrap gap-1.5">
         {DOMAIN_META.map((item) => {
@@ -214,6 +221,7 @@ export default function DomainsPage() {
               key={item}
               type="button"
               onClick={() => setOperation(item)}
+              title={catalogDomain?.operations.find((entry) => entry.operation === item)?.description ?? item}
               className={cn(
                 "rounded-full border px-2.5 py-1 text-[11px] transition-colors",
                 operation === item
@@ -221,7 +229,7 @@ export default function DomainsPage() {
                   : "border-transparent bg-background/30 text-muted-foreground hover:text-foreground",
               )}
             >
-              {item}
+              {humanize(item)}
             </button>
           ))}
         </div>
@@ -260,10 +268,24 @@ export default function DomainsPage() {
                 </>
               ) : (
                 <>
-                  <Play className="size-4" /> Run {operation.replace("_", " ")}
+                  <Play className="size-4" /> Run {humanize(operation)}
                 </>
               )}
             </Button>
+            <div className="mt-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-muted-foreground">
+                Sample data is loaded — press Run to compute the fit.
+              </span>
+              <CopyRequestButton
+                path={`/v1/domains/${domain}/${operation}`}
+                method="POST"
+                build={() => ({
+                  analysis_id: `ui-${domain}-${operation}`,
+                  input: { type: "csv", csv_text: csvText },
+                  parameters: looseJson(parametersText),
+                })}
+              />
+            </div>
           </div>
 
           <details className="group rounded-2xl border bg-card/25 px-4 py-3 text-xs text-muted-foreground">
@@ -273,7 +295,7 @@ export default function DomainsPage() {
             </summary>
             <div className="mt-3 space-y-3">
               <div>
-                <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-foreground/75">
+                <div className="mb-1 flex items-center justify-between text-xs font-semibold uppercase tracking-wide text-foreground/75">
                   <span>CSV</span>
                   <label className="cursor-pointer rounded-full border border-border/70 px-2 py-0.5 text-[10px] font-normal normal-case tracking-normal text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground">
                     Load file
@@ -304,7 +326,7 @@ export default function DomainsPage() {
                 />
               </div>
               <div>
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-foreground/75">
+                <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-foreground/75">
                   Parameters JSON
                 </div>
                 <textarea
@@ -323,21 +345,25 @@ export default function DomainsPage() {
             <>
               <div className="rounded-2xl border bg-card/45 p-4">
                 <div className="mb-3 flex items-center justify-between">
-                  <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                  <div className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                     Measurements
                   </div>
                   <Badge variant="outline">{result.measurements.length} values</Badge>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5">
-                  {result.measurements.map((measurement) => (
-                    <div key={measurement.id} className="rounded-xl border border-border/70 bg-background/45 p-3">
-                      <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                        {humanize(measurement.id)}
+                  {result.measurements.map((measurement, mIdx) => (
+                    <div
+                      key={measurement.id}
+                      className="rounded-xl border border-border/70 bg-background/45 p-3 animate-fade-up hover-lift"
+                      style={{ animationDelay: `${mIdx * 50}ms` }}
+                    >
+                      <div className="text-xs uppercase tracking-wide text-muted-foreground">
+                        {humanize(String(measurement.quantity || measurement.id))}
                       </div>
                       <div className="mt-0.5 break-words text-xl font-semibold tabular-nums leading-tight">
                         {measurementValue(measurement)}
                       </div>
-                      <div className="mt-0.5 text-[10px] text-muted-foreground">
+                      <div className="mt-0.5 text-xs text-muted-foreground">
                         {measurement.unit || "—"}
                         {Array.isArray(measurement.uncertainty) && typeof measurement.uncertainty[0] === "number"
                           ? ` · ±${formatNumber(measurement.uncertainty[0], 3)}`
@@ -347,7 +373,7 @@ export default function DomainsPage() {
                   ))}
                 </div>
                 {result.warnings.length > 0 ? (
-                  <div className="mt-3 space-y-1 text-[11px] text-amber-300/90">
+                  <div className="mt-3 space-y-1 text-[11px] text-warning">
                     {result.warnings.map((warning, index) => (
                       <div key={`${warning}-${index}`}>{warning}</div>
                     ))}
@@ -356,7 +382,7 @@ export default function DomainsPage() {
               </div>
               {resultSeries.length > 0 ? (
                 <div className="rounded-2xl border bg-card/45 p-4">
-                  <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                  <div className="mb-3 text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                     Result
                   </div>
                   <MotionPlot
@@ -374,16 +400,16 @@ export default function DomainsPage() {
                     <li key={item}>{item}</li>
                   ))}
                 </ul>
-                <pre className="scrollbar-thin mt-3 max-h-72 overflow-auto rounded-xl border bg-background/60 p-3 font-mono text-[10px] leading-relaxed">
+                <pre className="scrollbar-thin mt-3 max-h-72 overflow-auto rounded-xl border bg-background/60 p-3 font-mono text-[11px] leading-relaxed">
                   {JSON.stringify(result, null, 2)}
                 </pre>
               </details>
             </>
           ) : (
-            <div className="flex min-h-[300px] flex-col items-center justify-center rounded-2xl border border-dashed border-border/70 bg-background/20 p-8 text-center">
+            <div className="flex min-h-[300px] flex-col items-center justify-center rounded-2xl border border-dashed border-border/50 bg-background/10 p-8 text-center animate-fade-in">
               <ActiveIcon className="size-8 text-muted-foreground/40" />
               <div className="mt-3 text-sm text-muted-foreground">
-                Sample preloaded. Press run.
+                Sample data is loaded — press Run to compute the fit and see the measurements here.
               </div>
             </div>
           )}

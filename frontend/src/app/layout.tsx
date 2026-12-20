@@ -3,9 +3,9 @@ import "./globals.css";
 import { AppShell } from "@/components/app-shell";
 
 export const metadata: Metadata = {
-  title: "LensLab — observation studio",
+  title: "LensLab — measure video and lab data",
   description:
-    "Upload a video, select an object, and read evidence-backed motion, growth, and colour science; explore cross-domain analysis modules and world models.",
+    "Measure motion, growth, colour, particles and light curves from video and lab data — every number carries its unit, method, uncertainty and evidence.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

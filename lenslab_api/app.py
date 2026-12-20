@@ -2149,6 +2149,21 @@ def create_app(
                     status_code=422,
                     detail={"error": {"code": "invalid_request", "message": str(error)}},
                 ) from error
+        start_time_raw = source.get("start_time_s", payload.get("start_time_s"))
+        start_time_s: float | None = None
+        if start_time_raw is not None:
+            try:
+                start_time_s = float(start_time_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "start_time_s must be a number"}},
+                ) from error
+            if not math.isfinite(start_time_s) or start_time_s < 0.0:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "start_time_s must be non-negative"}},
+                )
         try:
             result = analyze_video_lab(
                 video_path,
@@ -2158,6 +2173,7 @@ def create_app(
                 video_id=str(video_id),
                 calibration=calibration,
                 mass_kg=mass_kg,
+                start_time_s=start_time_s,
                 parameters=parameters_raw,  # type: ignore[arg-type]
             )
         except (TrackingError, VideoProbeError, KernelError, DomainError, ValueError, OSError) as error:

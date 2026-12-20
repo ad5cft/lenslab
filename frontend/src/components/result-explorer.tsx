@@ -69,7 +69,7 @@ export function ResultExplorer({
   }
 
   return (
-    <Card>
+    <Card className="animate-scale-in">
       <CardHeader className="flex-row items-center justify-between gap-2">
         <div>
           <CardTitle className="text-base">{title}</CardTitle>
@@ -93,7 +93,7 @@ export function ResultExplorer({
       </CardHeader>
       <CardContent>
         {warnings.length > 0 && (
-          <div className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-300">
+          <div className="mb-4 rounded-md border border-warning/30 bg-warning/10 p-3 text-xs text-warning">
             <div className="mb-1 font-semibold">Warnings</div>
             <ul className="list-disc space-y-1 pl-4">
               {warnings.map((warning, index) => (

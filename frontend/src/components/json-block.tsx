@@ -3,7 +3,7 @@
 import * as React from "react";
 import { AlertTriangle, Check, Copy, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { prettyJson } from "@/lib/utils";
+import { copyToClipboard, prettyJson } from "@/lib/utils";
 
 /**
  * Hard cap on how much JSON is painted into the DOM.
@@ -13,34 +13,6 @@ import { prettyJson } from "@/lib/utils";
  * seconds. The full payload stays available through Copy and Download.
  */
 const MAX_RENDER_CHARS = 400_000;
-
-/** Copy with a fallback for non-secure contexts where `navigator.clipboard`
- *  is undefined (e.g. the console served over plain http on a LAN address). */
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fall through to the legacy path
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.top = "0";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 export function JsonBlock({
   value,
@@ -54,9 +26,9 @@ export function JsonBlock({
   actions?: boolean;
 }) {
   const [copyState, setCopyState] = React.useState<"idle" | "copied" | "failed">("idle");
-  const text = typeof value === "string" ? value : prettyJson(value);
+  const text = React.useMemo(() => (typeof value === "string" ? value : prettyJson(value)), [value]);
   const truncated = text.length > MAX_RENDER_CHARS;
-  const shown = truncated ? text.slice(0, MAX_RENDER_CHARS) : text;
+  const shown = React.useMemo(() => (truncated ? text.slice(0, MAX_RENDER_CHARS) : text), [text, truncated]);
 
   const copy = async () => {
     const ok = await copyToClipboard(text);
@@ -80,9 +52,9 @@ export function JsonBlock({
         <div className="absolute top-2 right-2 z-10 flex gap-1">
           <Button variant="outline" size="icon" className="size-7" onClick={copy} aria-label="Copy JSON">
             {copyState === "copied" ? (
-              <Check className="size-3.5 text-emerald-400" />
+              <Check className="size-3.5 text-success" />
             ) : copyState === "failed" ? (
-              <AlertTriangle className="size-3.5 text-amber-400" />
+              <AlertTriangle className="size-3.5 text-warning" />
             ) : (
               <Copy className="size-3.5" />
             )}
@@ -93,12 +65,12 @@ export function JsonBlock({
         </div>
       ) : null}
       {copyState === "failed" ? (
-        <div className="border-b border-amber-500/30 bg-amber-500/5 px-4 py-1.5 pr-24 text-[11px] text-amber-300">
+        <div className="border-b border-warning/30 bg-warning/10 px-4 py-1.5 pr-24 text-[11px] text-warning">
           Copy was blocked by the browser — use Download instead.
         </div>
       ) : null}
       {truncated ? (
-        <div className="border-b border-sky-500/30 bg-sky-500/5 px-4 py-1.5 pr-24 text-[11px] text-sky-200">
+        <div className="border-b border-border bg-muted px-4 py-1.5 pr-24 text-[11px] text-muted-foreground">
           Showing the first {Math.round(MAX_RENDER_CHARS / 1000)} KB of{" "}
           {Math.round(text.length / 1000)} KB to keep the page responsive. Copy and Download still give the full payload.
         </div>

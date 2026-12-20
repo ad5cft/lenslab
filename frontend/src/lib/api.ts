@@ -169,6 +169,29 @@ export async function api<T = unknown>(
   return parsed as T;
 }
 
+/** Serialize a request exactly as the `api` client would send it, as a cURL
+ *  command. Powers the "Copy as cURL" affordance on the main forms so any
+ *  console action can be replayed from a terminal. */
+export function buildCurl(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    query?: Record<string, QueryValue>;
+  } = {},
+): string {
+  const method = (options.method || (options.body !== undefined ? "POST" : "GET")).toUpperCase();
+  const lines = [`curl -X ${method} '${apiUrl(path, options.query)}'`];
+  const key = getApiKey();
+  if (key) lines.push(`-H 'X-API-Key: ${key}'`);
+  if (options.body !== undefined) {
+    lines.push("-H 'Content-Type: application/json'");
+    const payload = JSON.stringify(options.body).replace(/'/g, `'\\''`);
+    lines.push(`-d '${payload}'`);
+  }
+  return lines.join(" \\\n  ");
+}
+
 export async function downloadArtifact(path: string, filename: string): Promise<void> {
   const headers: Record<string, string> = {};
   const key = getApiKey();

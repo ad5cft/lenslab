@@ -23,6 +23,7 @@ import type { AnalysisResponse, JobRecord } from "@/lib/types";
 import { PageHeader } from "@/components/app-shell";
 import { ErrorNotice, LoadingInline, StatusPill, SuccessNotice } from "@/components/api-feedback";
 import { JsonBlock } from "@/components/json-block";
+import { CopyRequestButton } from "@/components/copy-request";
 import { ResultExplorer } from "@/components/result-explorer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -479,8 +480,8 @@ export default function AnalysisPage() {
   return (
     <div>
       <PageHeader
-        title="Motion analysis"
-        description="Exercise synchronous analyses, queued jobs, world views, evidence lookup, the video pipeline, and pipeline artifacts."
+        title="Analyses"
+        description="Run an analysis from pasted data or an uploaded video, watch background jobs finish, and export video-pipeline artifacts."
         icon={Activity}
       />
 
@@ -499,8 +500,7 @@ export default function AnalysisPage() {
                 <CardHeader>
                   <CardTitle className="text-base">Build and run an analysis</CardTitle>
                   <CardDescription>
-                    Pick an input, edit the numbers, then run it. Sent as <span className="font-mono">POST /v1/analyses</span>;
-                    the exact JSON payload is previewed below the form.
+                    Pick an input, edit the numbers, then run it. The exact request body this sends is previewed below the form.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -644,7 +644,7 @@ export default function AnalysisPage() {
 
                   <ErrorNotice message={formError ?? syncAction.error ?? queueAction.error} />
 
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Button onClick={() => void runSync()} disabled={syncAction.loading || queueAction.loading}>
                       <Play className="size-4" />
                       {syncAction.loading ? "Running…" : "Run analysis now"}
@@ -653,6 +653,7 @@ export default function AnalysisPage() {
                       <Send className="size-4" />
                       Queue as a background job
                     </Button>
+                    <CopyRequestButton path="/v1/analyses" build={() => preview.payload ?? undefined} disabled={!preview.payload} />
                   </div>
                 </CardContent>
               </Card>
@@ -720,7 +721,7 @@ export default function AnalysisPage() {
               <CardHeader className="flex-row items-end justify-between gap-2">
                 <div>
                   <CardTitle className="text-base">Analysis jobs</CardTitle>
-                  <CardDescription>GET /v1/analysis-jobs · POST /v1/analysis-jobs</CardDescription>
+                  <CardDescription>Background analyses. Queue one from the Run tab, then poll it to completion here.</CardDescription>
                 </div>
                 <Button variant="outline" size="sm" onClick={() => void loadJobs()} disabled={jobsLoading}>
                   <RefreshCw className={jobsLoading ? "size-4 animate-spin" : "size-4"} />
@@ -817,9 +818,10 @@ export default function AnalysisPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/pipeline</CardTitle>
+                <CardTitle className="text-base">Video pipeline</CardTitle>
                 <CardDescription>
-                  Opinionated end-to-end video pipeline: auto provider selection, arcs, derived physics, JSON/report/overlay artifacts.
+                  One click from raw video to derived physics, with JSON, report and overlay artifacts.{" "}
+                  <span className="font-mono text-[11px]">POST /v1/pipeline</span>
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -889,9 +891,9 @@ export default function AnalysisPage() {
             <div className="space-y-4">
               <Card>
                 <CardHeader>
-                  <CardTitle className="text-base">Pipeline response & artifacts</CardTitle>
+                  <CardTitle className="text-base">Pipeline output</CardTitle>
                   <CardDescription>
-                    GET/DELETE /v1/pipeline/&#123;analysis_id&#125; and /artifacts/&#123;artifact&#125;
+                    Artifacts from the last run — preview them here or download each file.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
@@ -932,7 +934,7 @@ export default function AnalysisPage() {
                             }
                           }}
                         >
-                          GET result.json
+                          Load stored result
                         </Button>
                         <Button
                           size="sm"
@@ -948,7 +950,7 @@ export default function AnalysisPage() {
                             }
                           }}
                         >
-                          <Trash2 className="size-3.5" /> DELETE output
+                          <Trash2 className="size-3.5" /> Delete stored output
                         </Button>
                       </div>
                       <JsonBlock value={pipeAction.data} maxHeight="22rem" filename="pipeline-response.json" />
@@ -984,7 +986,7 @@ export default function AnalysisPage() {
               <CardHeader className="flex-row items-end justify-between gap-2">
                 <div>
                   <CardTitle className="text-base">Pipeline jobs</CardTitle>
-                  <CardDescription>GET /v1/pipeline-jobs · queue via POST /v1/pipeline-jobs</CardDescription>
+                  <CardDescription>Background pipeline runs, with result and artifact downloads.</CardDescription>
                 </div>
                 <Button variant="outline" size="sm" onClick={() => void loadPipelineJobs()} disabled={pipelineBusy === "list"}>
                   <RefreshCw className={pipelineBusy === "list" ? "size-4 animate-spin" : "size-4"} />
@@ -1061,7 +1063,7 @@ export default function AnalysisPage() {
                   )}
                   {pipelineJobResult !== null && (
                     <div>
-                      <div className="mb-1 text-xs font-medium text-muted-foreground">GET /v1/pipeline-jobs/&#123;id&#125;/result</div>
+                      <div className="mb-1 text-xs font-medium text-muted-foreground">Pipeline job result</div>
                       <JsonBlock value={pipelineJobResult} maxHeight="22rem" />
                     </div>
                   )}
@@ -1075,14 +1077,10 @@ export default function AnalysisPage() {
                 </CardHeader>
                 <CardContent className="space-y-2 text-xs text-muted-foreground">
                   <p>
-                    Pipeline artifacts are streamed through <span className="font-mono">/artifacts/&#123;artifact&#125;</span> where artifact
-                    is one of <span className="font-mono">result</span>, <span className="font-mono">summary</span>,{" "}
-                    <span className="font-mono">track</span>, <span className="font-mono">overlay</span>, or{" "}
-                    <span className="font-mono">track-&lt;n&gt;</span> for multi-object runs.
-                  </p>
-                  <p>
-                    Use <span className="font-mono">GET /v1/pipeline-jobs/&#123;id&#125;/artifacts/&#123;name&#125;</span> for job artifacts, and
-                    <span className="font-mono"> DELETE</span> removes outputs once the job is terminal.
+                    Each run produces four artifacts: <span className="font-mono">result.json</span>,{" "}
+                    <span className="font-mono">summary.txt</span>, <span className="font-mono">track.csv</span> and{" "}
+                    <span className="font-mono">overlay.mp4</span> — plus <span className="font-mono">track-&lt;n&gt;</span> files for
+                    multi-object runs. Buttons above preview or download each one.
                   </p>
                 </CardContent>
               </Card>

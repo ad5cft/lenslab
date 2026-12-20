@@ -20,7 +20,6 @@ import {
   Radio,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   Video,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -32,7 +31,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { formatNumber } from "@/lib/utils";
+import { cn, formatNumber } from "@/lib/utils";
 
 interface MetricsSummary {
   raw: string;
@@ -183,10 +182,10 @@ const ENDPOINT_GROUPS: Array<{
 ];
 
 const METHOD_COLORS: Record<string, string> = {
-  GET: "border-sky-500/30 bg-sky-500/10 text-sky-300",
-  POST: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-  PATCH: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-  DELETE: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+  GET: "border-border bg-muted text-muted-foreground",
+  POST: "border-success/30 bg-success/10 text-success",
+  PATCH: "border-warning/30 bg-warning/10 text-warning",
+  DELETE: "border-destructive/30 bg-destructive/10 text-destructive",
 };
 
 const ENDPOINT_COUNT = ENDPOINT_GROUPS.reduce((total, group) => total + group.items.length, 0);
@@ -312,8 +311,8 @@ export default function DashboardPage() {
   return (
     <div>
       <PageHeader
-        title="Observation console"
-        description="Live status of the LensLab API, plus everything you can do with it — no prior knowledge of the codebase required."
+        title="Overview"
+        description="Live status of the LensLab backend, a short tour of what the app does, and the full API reference for anyone who wants to script it."
         icon={Gauge}
       >
         <Button variant="outline" size="sm" onClick={() => setRefreshTick((tick) => tick + 1)} disabled={loading}>
@@ -325,28 +324,27 @@ export default function DashboardPage() {
       {/* ---------------------------------------------------------------
           What LensLab is — written for someone who has never seen it.
           --------------------------------------------------------------- */}
-      <section className="mb-6 overflow-hidden rounded-2xl border bg-card">
-        <div className="grid gap-6 p-5 sm:p-7 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
+      <section className="mb-6 overflow-hidden rounded-2xl border border-border bg-card animate-fade-up">
+        <div className="grid gap-6 p-5 sm:p-6 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="default">
-                <Sparkles className="size-3" /> Observation → world model
-              </Badge>
+              <Badge variant="default">Observation → world model</Badge>
               <Badge variant="muted">7 science modules</Badge>
               <Badge variant="muted">evidence-linked results</Badge>
             </div>
             <h2 className="mt-3 text-xl font-semibold tracking-tight sm:text-2xl">
-              Turn raw measurements into results you can actually defend
+              What LensLab does
             </h2>
             <p className="mt-3 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-              Point LensLab at an observation of the real world — a video of a bouncing ball, a UV-Vis spectrum, a
-              bacterial growth curve, a stress–strain trace, a light curve — and it hands back a structured result.
+              Give LensLab an observation of the real world — a video of a bouncing ball, a UV-Vis spectrum, a
+              bacterial growth curve, a stress–strain trace, a light curve — and it returns a structured result.
               Every number carries its <span className="text-foreground">unit</span>, its{" "}
               <span className="text-foreground">method</span>, its{" "}
               <span className="text-foreground">uncertainty</span>, and the{" "}
-              <span className="text-foreground">observations</span> it was derived from. When the data cannot identify
-              an answer, LensLab says <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">indeterminate</code>{" "}
-              rather than inventing a confident-looking number.
+              <span className="text-foreground">observations</span> it was derived from. When the data cannot pin
+              an answer down, LensLab reports{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">indeterminate</code>{" "}
+              instead of inventing a confident-looking number.
             </p>
 
             <ol className="mt-5 flex flex-wrap items-stretch gap-1.5">
@@ -384,7 +382,7 @@ export default function DashboardPage() {
 
           <div className="rounded-xl border bg-background/60 p-4">
             <div className="text-[11px] font-semibold tracking-[0.12em] text-muted-foreground uppercase">
-              Jargon, in plain words
+              Glossary
             </div>
             <dl className="mt-3 space-y-2.5">
               {GLOSSARY.map(([term, definition]) => (
@@ -403,17 +401,18 @@ export default function DashboardPage() {
           --------------------------------------------------------------- */}
       <section className="mb-6">
         <div className="mb-3 flex items-baseline justify-between gap-3">
-          <h2 className="text-sm font-semibold tracking-tight">Start here — a 90-second tour</h2>
+          <h2 className="text-sm font-semibold tracking-tight">Start here</h2>
           <span className="text-[11px] text-muted-foreground">Nothing to install; sample data is preloaded.</span>
         </div>
         <div className="grid gap-3 md:grid-cols-3">
-          {START_STEPS.map((item) => {
+          {START_STEPS.map((item, idx) => {
             const Icon = item.icon;
             return (
               <Link
                 key={item.step}
                 href={item.href}
-                className="group flex flex-col rounded-xl border bg-card p-4 transition-all hover:border-primary/40 hover:bg-card/80"
+                style={{ animationDelay: `${idx * 80}ms` }}
+                className="group flex flex-col rounded-2xl border border-border bg-card p-5 animate-fade-up hover-lift hover:border-primary/30"
               >
                 <div className="flex items-center gap-2">
                   <span className="flex size-6 items-center justify-center rounded-full bg-primary/15 text-[11px] font-semibold text-primary ring-1 ring-primary/30">
@@ -460,18 +459,14 @@ scripts/dev.sh`}
       )}
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <Card className={kernelOnline ? "glow-primary" : undefined}>
+        <Card className={cn("animate-fade-up stagger-1", kernelOnline ? "border-signal/40" : undefined)}>
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center gap-2">
               <HeartPulse className="size-3.5" /> Is the backend answering?
             </CardDescription>
             <CardTitle className="flex items-center gap-2 text-2xl">
               {health ? "Operational" : "Unreachable"}
-              {health ? (
-                <CheckCircle2 className="size-5 text-emerald-400" />
-              ) : (
-                <CircleAlert className="size-5 text-destructive" />
-              )}
+              {health ? <CheckCircle2 className="size-5 text-success" /> : <CircleAlert className="size-5 text-destructive" />}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
@@ -495,11 +490,11 @@ scripts/dev.sh`}
             <p className="font-mono break-all">{health?.kernel_binary ?? "No binary path reported (Python fallback)"}</p>
             <p className="mt-2">
               {ready ? (
-                <span className="inline-flex items-center gap-1 text-emerald-400">
-                  <ShieldCheck className="size-3.5" /> readyz 200
+                <span className="inline-flex items-center gap-1 text-success">
+                  <ShieldCheck className="size-3.5" /> readiness checks passed
                 </span>
               ) : (
-                <span className="text-amber-400">readyz not reported</span>
+                <span className="text-warning">readiness not reported yet</span>
               )}
             </p>
           </CardContent>
@@ -573,7 +568,7 @@ scripts/dev.sh`}
             <Link
               key={link.href}
               href={link.href}
-              className="group rounded-xl border bg-card p-4 transition-all hover:border-primary/40 hover:bg-card/80"
+              className="group rounded-2xl border border-border bg-card p-4 animate-fade-up hover-lift hover:border-primary/30"
             >
               <div className="flex items-center justify-between">
                 <div className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
@@ -592,7 +587,7 @@ scripts/dev.sh`}
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Scientific domains</CardTitle>
-            <CardDescription>From GET /v1/domains — operations, input columns and dispatchability.</CardDescription>
+            <CardDescription>Operations each module supports, loaded live from the backend catalog.</CardDescription>
           </CardHeader>
           <CardContent>
             {domains.length === 0 ? (

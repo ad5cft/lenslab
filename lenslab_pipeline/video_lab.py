@@ -175,6 +175,10 @@ def _count_video_frames(path: Path) -> int:
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         return 0
+    reported = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    if reported > 0:
+        capture.release()
+        return reported
     count = 0
     while capture.grab():
         count += 1
@@ -656,6 +660,7 @@ def analyze_video_lab(
     video_id: str | None = None,
     calibration: dict[str, float] | None = None,
     mass_kg: float | None = None,
+    start_time_s: float | None = None,
     parameters: dict[str, Any] | None = None,
     use_rust: bool = True,
 ) -> dict[str, Any]:
@@ -717,7 +722,13 @@ def analyze_video_lab(
             raise ValueError("frame_stride must be an integer") from error
         if stride < 1:
             raise ValueError("frame_stride must be a positive integer")
-    track = track_selected_region(path, tuple(int(v) for v in bbox), mode=mode, frame_stride=stride)
+    track = track_selected_region(
+        path,
+        tuple(int(v) for v in bbox),
+        mode=mode,
+        frame_stride=stride,
+        start_time_s=start_time_s,
+    )
     params["frame_stride"] = stride
     samples = list(track.samples)
     times, xs, ys = _trim_points(samples)

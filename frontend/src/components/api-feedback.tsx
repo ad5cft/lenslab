@@ -7,7 +7,7 @@ export function ErrorNotice({ message, className }: { message: string | null; cl
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/5 px-3 py-2 text-xs text-destructive",
+        "flex items-start gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive",
         className,
       )}
     >
@@ -24,7 +24,7 @@ export function SuccessNotice({ message, className }: { message: string | null; 
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-300",
+        "flex items-start gap-2 rounded-md border border-success/35 bg-success/10 px-3 py-2 text-xs text-success",
         className,
       )}
     >
@@ -33,8 +33,6 @@ export function SuccessNotice({ message, className }: { message: string | null; 
     </div>
   );
 }
-
-
 
 export function LoadingInline({ label = "Working…" }: { label?: string }) {
   return (
@@ -48,14 +46,14 @@ export function StatusPill({ status }: { status: string | null | undefined }) {
   const value = String(status ?? "unknown");
   const tone =
     ["succeeded", "ok", "alive", "confirmed", "quantified", "estimated", "calibrated_estimate"].includes(value)
-      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+      ? "border-success/30 bg-success/10 text-success"
       : ["failed", "error", "rejected", "invalid"].includes(value)
-        ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+        ? "border-destructive/30 bg-destructive/10 text-destructive"
         : ["queued", "running", "provisional", "indeterminate"].includes(value)
-          ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+          ? "border-warning/30 bg-warning/10 text-warning"
           : "border-border bg-muted text-muted-foreground";
   return (
-    <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-[10px]", tone)}>
+    <span className={cn("inline-flex items-center rounded-sm border px-1.5 py-0.5 font-mono text-[11px]", tone)}>
       {value}
     </span>
   );

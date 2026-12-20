@@ -22,6 +22,7 @@ import type { EntityRecord, WorldRecord, WorldSummary } from "@/lib/types";
 import { PageHeader } from "@/components/app-shell";
 import { ErrorNotice, LoadingInline } from "@/components/api-feedback";
 import { JsonBlock } from "@/components/json-block";
+import { CopyRequestButton } from "@/components/copy-request";
 import { ResultExplorer } from "@/components/result-explorer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,15 @@ import { Select } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { formatTime, readNumericFields } from "@/lib/utils";
+
+/** Parse JSON leniently for the cURL body preview; keep raw text on failure. */
+function looseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
 
 export default function WorldsPage() {
   const [worlds, setWorlds] = React.useState<WorldSummary[]>([]);
@@ -396,8 +406,8 @@ export default function WorldsPage() {
   return (
     <div>
       <PageHeader
-        title="World state"
-        description="Import evidence-linked envelopes, inspect immutable revisions, apply audited corrections, query claims, resolve entities, and compute error budgets."
+        title="Worlds"
+        description="A world is a stored analysis with an immutable revision history: correct it, query it, resolve its entities, and audit every change. Select a stored world or import the sample envelope to explore."
         icon={Boxes}
       >
         {worldsBusy && <LoadingInline label={worldsBusy} />}
@@ -415,7 +425,7 @@ export default function WorldsPage() {
               <CardTitle className="flex items-center gap-2 text-base">
                 <Database className="size-4" /> Stored worlds
               </CardTitle>
-              <CardDescription>GET /v1/worlds · select a world to inspect all operations below.</CardDescription>
+              <CardDescription>Every stored analysis. Select one to inspect it in the panels below.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="flex gap-2">
@@ -475,10 +485,10 @@ export default function WorldsPage() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Import envelope</CardTitle>
+              <CardTitle className="text-base">Import a result envelope</CardTitle>
               <CardDescription>
-                POST /v1/worlds — a new world is saved as revision 0; importing under an existing analysis_id appends the
-                next revision instead of overwriting it.
+                A new import is saved as revision 0. Re-importing under an existing analysis_id appends the next revision —
+                nothing is ever overwritten.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -503,9 +513,19 @@ export default function WorldsPage() {
                   <Input value={importMetadata} onChange={(event) => setImportMetadata(event.target.value)} className="font-mono text-xs" />
                 </div>
               </div>
-              <Button onClick={() => void importWorld()} disabled={worldsBusy === "import"}>
-                <Save className="size-4" /> {worldsBusy === "import" ? "Importing…" : "POST /v1/worlds"}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button onClick={() => void importWorld()} disabled={worldsBusy === "import"}>
+                  <Save className="size-4" /> {worldsBusy === "import" ? "Importing…" : "Import world"}
+                </Button>
+                <CopyRequestButton
+                  path="/v1/worlds"
+                  build={() => ({
+                    result: looseJson(importText),
+                    reason: importReason || "console import",
+                    metadata: looseJson(importMetadata) ?? {},
+                  })}
+                />
+              </div>
               {importResult ? <JsonBlock value={importResult} maxHeight="16rem" actions={false} /> : null}
             </CardContent>
           </Card>
@@ -516,7 +536,7 @@ export default function WorldsPage() {
             <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
               <div>
                 <CardTitle className="text-base">Selected world</CardTitle>
-                <CardDescription>GET /v1/worlds/&#123;analysis_id&#125; — latest revision with metadata and result.</CardDescription>
+                <CardDescription>The latest revision of the selected world, with its full result envelope.</CardDescription>
               </div>
               {world && (
                 <Button variant="destructive" size="sm" onClick={() => void deleteWorld(world.analysis_id)}>
@@ -571,7 +591,7 @@ export default function WorldsPage() {
                   <CardHeader className="flex-row items-end justify-between gap-2">
                     <div>
                       <CardTitle className="text-base">Revision history</CardTitle>
-                      <CardDescription>GET /v1/worlds/&#123;id&#125;/revisions and /revisions/&#123;n&#125;</CardDescription>
+                      <CardDescription>Every saved revision. Older revisions stay readable and are never overwritten.</CardDescription>
                     </div>
                     <Button variant="outline" size="sm" onClick={() => void loadRevisions()}>
                       <RefreshCw className="size-4" /> Load
@@ -585,7 +605,7 @@ export default function WorldsPage() {
                         placeholder="revision number"
                         className="w-40 font-mono text-xs"
                       />
-                      <Button variant="outline" onClick={() => void loadRevision()}>GET revision</Button>
+                      <Button variant="outline" onClick={() => void loadRevision()}>View revision</Button>
                     </div>
                     <div className="space-y-2">
                       {revisions.map((revision) => (
@@ -614,7 +634,7 @@ export default function WorldsPage() {
                 <Card>
                   <CardHeader>
                     <CardTitle className="text-base">World graph</CardTitle>
-                    <CardDescription>GET /v1/worlds/&#123;id&#125;/graph?revision=</CardDescription>
+                    <CardDescription>The world as a typed graph of entities, measurements and their evidence links.</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
                     <div className="flex flex-wrap gap-2">
@@ -644,9 +664,9 @@ export default function WorldsPage() {
               <div className="grid gap-4 xl:grid-cols-2">
                 <Card>
                   <CardHeader>
-                    <CardTitle className="text-base">Apply correction</CardTitle>
+                    <CardTitle className="text-base">Apply a correction</CardTitle>
                     <CardDescription>
-                      POST /v1/worlds/&#123;id&#125;/corrections — immutable revision with audited changes.
+                      Corrections are stored as a new revision with an audited change list — the previous one remains intact.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
@@ -714,10 +734,10 @@ export default function WorldsPage() {
               <div className="grid gap-4 xl:grid-cols-2">
                 <Card>
                   <CardHeader>
-                    <CardTitle className="text-base">Query world</CardTitle>
+                    <CardTitle className="text-base">Query the world</CardTitle>
                     <CardDescription>
-                      POST /v1/worlds/&#123;id&#125;/query — filters: time_range, observation_ids, measurement_ids, quantities,
-                      statuses, event_statuses, event_types, event_ids, relationship_predicates, evidence_ids, revision.
+                      Filter this world&apos;s observations, measurements and events by time range, status, quantity,
+                      event type or evidence id.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
@@ -754,9 +774,9 @@ export default function WorldsPage() {
               <div className="space-y-4">
                 <Card>
                   <CardHeader>
-                    <CardTitle className="text-base">World entities</CardTitle>
+                    <CardTitle className="text-base">Entities in this world</CardTitle>
                     <CardDescription>
-                      GET /v1/worlds/&#123;id&#125;/entities · POST /v1/worlds/&#123;id&#125;/entities/resolve
+                      Objects the world tracks, and their links to the shared canonical catalog.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
@@ -803,7 +823,7 @@ export default function WorldsPage() {
                 <Card>
                   <CardHeader>
                     <CardTitle className="text-base">Canonical entity catalog</CardTitle>
-                    <CardDescription>GET /v1/entities · POST /v1/entities · GET/PATCH/DELETE /v1/entities/&#123;id&#125;</CardDescription>
+                    <CardDescription>Entities shared across all worlds. Create, update, resolve or delete them here.</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
                     <div className="flex flex-wrap gap-1.5">
@@ -828,30 +848,30 @@ export default function WorldsPage() {
                         placeholder="canonical_id"
                         className="max-w-[220px] font-mono text-xs"
                       />
-                      <Button variant="outline" size="sm" onClick={() => void getEntity()}>GET</Button>
-                      <Button variant="outline" size="sm" onClick={() => void patchEntity()} disabled={entityAction.loading}>PATCH</Button>
+                      <Button variant="outline" size="sm" onClick={() => void getEntity()}>Load</Button>
+                      <Button variant="outline" size="sm" onClick={() => void patchEntity()} disabled={entityAction.loading}>Update</Button>
                       <Button variant="outline" size="sm" onClick={() => void deleteEntity()} disabled={entityAction.loading}>
-                        <Trash2 className="size-3.5" /> DELETE
+                        <Trash2 className="size-3.5" /> Delete
                       </Button>
                     </div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
-                        <Label className="text-xs">Upsert entity body</Label>
+                        <Label className="text-xs">New entity (JSON)</Label>
                         <Textarea
                           value={entityCreateText}
                           onChange={(event) => setEntityCreateText(event.target.value)}
                           className="min-h-[150px] text-xs"
                         />
-                        <Button size="sm" onClick={() => void createEntity()} disabled={entityAction.loading}>POST /v1/entities</Button>
+                        <Button size="sm" onClick={() => void createEntity()} disabled={entityAction.loading}>Save entity</Button>
                       </div>
                       <div className="space-y-1.5">
-                        <Label className="text-xs">PATCH body</Label>
+                        <Label className="text-xs">Update body (JSON)</Label>
                         <Textarea
                           value={entityPatchText}
                           onChange={(event) => setEntityPatchText(event.target.value)}
                           className="min-h-[110px] text-xs"
                         />
-                        <Label className="text-xs">POST /v1/entities/resolve reference</Label>
+                        <Label className="text-xs">Resolve a reference</Label>
                         <div className="flex gap-2">
                           <Input value={entityResolveRef} onChange={(event) => setEntityResolveRef(event.target.value)} />
                           <Button size="sm" variant="outline" onClick={() => void resolveEntity()} disabled={resolveEntityAction.loading}>
@@ -878,8 +898,8 @@ export default function WorldsPage() {
               <div className="grid gap-4 xl:grid-cols-2">
                 <Card>
                   <CardHeader>
-                    <CardTitle className="text-base">Active-observation advice</CardTitle>
-                    <CardDescription>GET /v1/worlds/&#123;id&#125;/advice</CardDescription>
+                    <CardTitle className="text-base">What to observe next</CardTitle>
+                    <CardDescription>Recommendations for tightening this world&apos;s weakest measurements.</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
                     <Button onClick={() => void getAdvice()}>Fetch advice</Button>
@@ -890,7 +910,7 @@ export default function WorldsPage() {
                   <CardHeader>
                     <CardTitle className="text-base">Uncertainty budget</CardTitle>
                     <CardDescription>
-                      GET /v1/worlds/&#123;id&#125;/uncertainty-budget with query parameters.
+                      How each error source — calibration, timing, tracking — contributes to the total uncertainty.
                     </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">

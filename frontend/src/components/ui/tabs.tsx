@@ -49,7 +49,7 @@ export function TabsList({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       className={cn(
-        "inline-flex h-9 w-fit items-center justify-center rounded-lg bg-muted p-1 text-muted-foreground",
+        "inline-flex h-10 w-fit items-center justify-center gap-0.5 rounded-xl bg-muted p-1 text-muted-foreground",
         className,
       )}
       {...props}
@@ -73,7 +73,11 @@ export function TabsTrigger({
       data-state={active ? "active" : "inactive"}
       onClick={() => tabs.setValue(value)}
       className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1 text-sm font-medium whitespace-nowrap transition-all disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm",
+        "inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium whitespace-nowrap",
+        "transition-all duration-150",
+        "disabled:pointer-events-none disabled:opacity-50",
+        "data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm",
+        "data-[state=inactive]:hover:bg-accent/50 data-[state=inactive]:hover:text-foreground/80",
         className,
       )}
       {...props}
@@ -92,7 +96,7 @@ export function TabsContent({
   const tabs = useTabs();
   if (tabs.value !== value) return null;
   return (
-    <div role="tabpanel" className={cn("outline-none", className)} {...props}>
+    <div role="tabpanel" className={cn("outline-none animate-fade-up", className)} {...props}>
       {children}
     </div>
   );

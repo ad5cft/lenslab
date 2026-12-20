@@ -295,12 +295,22 @@ def track_selected_region(
     *,
     mode: str = "motion",
     frame_stride: int = 1,
+    start_time_s: float | None = None,
 ) -> RegionTrackResult:
-    """Follow a user-drawn box and segment the selected object every sampled frame."""
+    """Follow a user-drawn box and segment the selected object every sampled frame.
+
+    When ``start_time_s`` is provided, the tracker seeks to that frame first so
+    its template and colour model are initialized on the exact frame where the
+    user drew the selection box, then tracks forward from there.
+    """
     if mode not in VALID_MODES:
         raise TrackingError(f"mode must be one of {', '.join(VALID_MODES)}")
     if isinstance(frame_stride, bool) or not isinstance(frame_stride, int) or frame_stride < 1:
         raise TrackingError("frame_stride must be a positive integer")
+    if start_time_s is not None:
+        start_time_s = float(start_time_s)
+        if not math.isfinite(start_time_s) or start_time_s < 0.0:
+            raise TrackingError("start_time_s must be a non-negative finite number")
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise TrackingError(f"could not open video: {video_path}")
@@ -308,10 +318,18 @@ def track_selected_region(
     fps = float(capture.get(cv2.CAP_PROP_FPS))
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    start_frame_index = 0
+    if start_time_s is not None and start_time_s > 0.0:
+        capture.set(cv2.CAP_PROP_POS_MSEC, start_time_s * 1000.0)
+        pos_frames = int(round(capture.get(cv2.CAP_PROP_POS_FRAMES)))
+        if pos_frames > 0:
+            start_frame_index = pos_frames
+        elif math.isfinite(fps) and fps > 0.0:
+            start_frame_index = int(round(start_time_s * fps))
     ok, first_frame = capture.read()
     if not ok or first_frame is None:
         capture.release()
-        raise TrackingError("video contains no decodable frames")
+        raise TrackingError("video contains no decodable frames at the selected timestamp")
     if not _valid_bbox(bbox, width, height):
         capture.release()
         raise TrackingError(f"initial bounding box {bbox} is outside {width}x{height} video")
@@ -319,7 +337,10 @@ def track_selected_region(
     x, y, box_width, box_height = bbox
     first_time = float(capture.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
     decoder_time_valid = math.isfinite(first_time) and first_time >= 0.0
-    last_decoder_time = first_time if decoder_time_valid else 0.0
+    if start_time_s is not None and start_time_s > 0.0 and (not decoder_time_valid or first_time < start_time_s * 0.5):
+        first_time = start_time_s
+        decoder_time_valid = False
+    last_decoder_time = first_time if decoder_time_valid else (start_time_s or 0.0)
 
     first_gray = cv2.cvtColor(first_frame, cv2.COLOR_BGR2GRAY)
     template = first_gray[y:y + box_height, x:x + box_width].copy()
@@ -389,7 +410,7 @@ def track_selected_region(
     )
     samples = [
         RegionSample(
-            0, first_time, float(initial_center[0]), float(initial_center[1]),
+            start_frame_index, first_time, float(initial_center[0]), float(initial_center[1]),
             float(initial_bbox[2]), float(initial_bbox[3]), tuple(int(v) for v in initial_bbox),
             float(initial_area), mean_rgb, mean_hsv, mean_lab,
             float(initial_score), initial_source,
@@ -399,7 +420,7 @@ def track_selected_region(
     previous_center = initial_center
     initial_object_area = max(float(initial_area), 8.0)
     missed_frames = 0
-    frame_index = 1
+    frame_index = start_frame_index + 1
     processed_frames = 1
     minimum_area = max(8.0, initial_object_area * 0.08)
     max_frame_area = float(width * height)
@@ -453,11 +474,12 @@ def track_selected_region(
                 )
             return score, None
 
-        need_color_pass = mode in ("growth", "color")
+        need_color_pass = mode in ("growth", "color") or contrast_ok
         if mode == "motion":
             template_score, template_bbox = match_template_once()
             template_valid = template_bbox is not None
-            need_color_pass = not (template_valid and template_score >= 0.55)
+            if not contrast_ok:
+                need_color_pass = not (template_valid and template_score >= 0.55)
         else:
             template_valid = False
 
@@ -518,8 +540,10 @@ def track_selected_region(
                 chosen_source = "template_matching"
                 chosen_score = max(0.0, template_score)
         else:
-            # Motion mode: template matching is the primary tracker; colour
-            # segmentation refines the centre when it is close and plausible.
+            # Motion mode: when the object has clear colour contrast against its
+            # surround, combine template matching with colour segmentation so a
+            # large box containing static background cannot pull the track off
+            # a moving ball.
             if template_valid:
                 tcx = template_bbox[0] + template_bbox[2] / 2.0
                 tcy = template_bbox[1] + template_bbox[3] / 2.0
@@ -540,6 +564,13 @@ def track_selected_region(
                         chosen_area = c_area
                         chosen_score = color_component["score"]
                         chosen_source = "template+color"
+                        chosen_mask_info = {**color_component, "mask": color_mask}
+                    elif contrast_ok and plausible_area and color_component["score"] >= 0.45:
+                        chosen_center = c_center
+                        chosen_bbox = c_b
+                        chosen_area = c_area
+                        chosen_score = color_component["score"]
+                        chosen_source = "color_segmentation"
                         chosen_mask_info = {**color_component, "mask": color_mask}
             elif color_valid:
                 chosen_bbox = color_component["bbox"]

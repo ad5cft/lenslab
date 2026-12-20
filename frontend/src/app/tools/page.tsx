@@ -8,6 +8,7 @@ import { SAMPLE_ENVELOPE, TOOL_SAMPLES } from "@/lib/samples";
 import { PageHeader } from "@/components/app-shell";
 import { ErrorNotice, LoadingInline } from "@/components/api-feedback";
 import { JsonBlock } from "@/components/json-block";
+import { CopyRequestButton } from "@/components/copy-request";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -67,7 +68,7 @@ function ModelCompareView({ data }: { data: Record<string, unknown> }) {
         </Card>
       </div>
       {warnings.length > 0 && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-300">
+        <div className="rounded-md border border-warning/30 bg-warning/10 p-3 text-xs text-warning">
           {warnings.map((warning, index) => (
             <div key={index}>{String(warning)}</div>
           ))}
@@ -174,6 +175,16 @@ function buildEnvelopeSource(
   if (parsed.error) return { payload: null, error: parsed.error };
   if (!parsed.value?.world_model) return { payload: null, error: "envelope must contain a world_model" };
   return { payload: { result: parsed.value }, error: null };
+}
+
+/** Parse JSON leniently for the cURL body preview; the raw text is kept when it
+ *  does not parse so the copied command still reflects what is on screen. */
+function looseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 /** Parse a textarea that must hold a JSON array, with a readable failure. */
@@ -400,9 +411,7 @@ export default function ToolsPage() {
         title="Analysis tools"
         description="Model selection, error budgets, active-observation advice, optimal experiment planning, prospective validation, and world-view projection."
         icon={Wrench}
-      >
-        <Badge variant="muted">POST endpoints only</Badge>
-      </PageHeader>
+      />
 
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="flex-wrap">
@@ -418,9 +427,10 @@ export default function ToolsPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/models/compare</CardTitle>
+                <CardTitle className="text-base">Compare models</CardTitle>
                 <CardDescription>
-                  Fits linear, quadratic, exponential, power-law, and sinusoid candidates with AIC/AICc/BIC, weights, residual diagnostics.
+                  Fits linear, quadratic, exponential, power-law, and sinusoid candidates with AIC/AICc/BIC, weights, residual diagnostics.{" "}
+                  <span className="font-mono text-[11px]">POST /v1/models/compare</span>
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -446,9 +456,19 @@ export default function ToolsPage() {
                     spellCheck={false}
                   />
                 </div>
-                <Button onClick={() => void runCompare()} disabled={compareAction.loading}>
-                  <Play className="size-4" /> {compareAction.loading ? "Fitting…" : "Compare models"}
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button onClick={() => void runCompare()} disabled={compareAction.loading}>
+                    <Play className="size-4" /> {compareAction.loading ? "Fitting…" : "Compare models"}
+                  </Button>
+                  <CopyRequestButton
+                    path="/v1/models/compare"
+                    build={() => ({
+                      analysis_id: compareId || undefined,
+                      input: looseJson(compareInput),
+                      parameters: looseJson(compareParams),
+                    })}
+                  />
+                </div>
                 <ErrorNotice message={compareAction.error} />
               </CardContent>
             </Card>
@@ -483,9 +503,10 @@ export default function ToolsPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/uncertainties/propagate</CardTitle>
+                <CardTitle className="text-base">Propagate uncertainty</CardTitle>
                 <CardDescription>
-                  First-order statistical/calibration/timing/correlated-tracking components in quadrature with explicit assumptions.
+                  First-order statistical/calibration/timing/correlated-tracking components in quadrature with explicit assumptions.{" "}
+                  <span className="font-mono text-[11px]">POST /v1/uncertainties/propagate</span>
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -535,9 +556,10 @@ export default function ToolsPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/advice</CardTitle>
+                <CardTitle className="text-base">Observation advice</CardTitle>
                 <CardDescription>
-                  Quality diagnostics, evidence gaps, prioritized recommendations with heuristic expected information gain.
+                  Quality diagnostics, evidence gaps, prioritized recommendations with heuristic expected information gain.{" "}
+                  <span className="font-mono text-[11px]">POST /v1/advice</span>
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -594,9 +616,10 @@ export default function ToolsPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/experiments/plan</CardTitle>
+                <CardTitle className="text-base">Plan the next experiment</CardTitle>
                 <CardDescription>
-                  Dispatches by mode: parameter_estimation, model_discrimination, or uncertainty drivers when an envelope/analysis_id is supplied.
+                  Dispatches by mode: parameter_estimation, model_discrimination, or uncertainty drivers when an envelope/analysis_id is supplied.{" "}
+                  <span className="font-mono text-[11px]">POST /v1/experiments/plan</span>
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -753,8 +776,11 @@ export default function ToolsPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/experiments/validate</CardTitle>
-                <CardDescription>Prospective planned-vs-random validation with checks and limitations.</CardDescription>
+                <CardTitle className="text-base">Validate prospectively</CardTitle>
+                <CardDescription>
+                  Prospective planned-vs-random validation with checks and limitations.{" "}
+                  <span className="font-mono text-[11px]">POST /v1/experiments/validate</span>
+                </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -814,7 +840,7 @@ export default function ToolsPage() {
           <div className="grid gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
             <Card>
               <CardHeader>
-                <CardTitle className="text-base">POST /v1/world-view</CardTitle>
+                <CardTitle className="text-base">Project a world view</CardTitle>
                 <CardDescription>
                   Projects a result envelope into segments, hypothesis groups, evidence links, and counts. Body may be {"{result: envelope}"} or
                   the envelope itself.
