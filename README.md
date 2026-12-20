@@ -17,10 +17,10 @@
   <img src="https://img.shields.io/badge/Rust-kernel-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust kernel">
   <img src="https://img.shields.io/badge/OpenCV-perception-5C3EE8?style=flat-square&logo=opencv&logoColor=white" alt="OpenCV">
   <img src="https://img.shields.io/badge/SQLite-world%20state-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite">
-  <img src="https://img.shields.io/badge/Domains-6%20sciences-ff6b6b?style=flat-square" alt="6 domains">
+  <img src="https://img.shields.io/badge/Domains-8%20sciences-ff6b6b?style=flat-square" alt="8 domains">
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/Python%20tests-115%20passing-2ea44f?style=flat-square" alt="Python tests">
+  <img src="https://img.shields.io/badge/Python%20tests-129%20passing-2ea44f?style=flat-square" alt="Python tests">
   <img src="https://img.shields.io/badge/Real%20data-26%2F26%20checks-2ea44f?style=flat-square" alt="Real data validation">
   <img src="https://img.shields.io/badge/Rust%20tests-53%20passing-2ea44f?style=flat-square" alt="Rust tests">
   <img src="https://img.shields.io/badge/Rendered%20GT%20bench-12%2F12-2ea44f?style=flat-square" alt="Rendered benchmark">
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 6 scientific domains, 115 Python tests, 53 Rust kernel tests, 12/12 rendered GT checks, 9/9 real clip smoke checks, V3 versioned contracts">
+  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 8 scientific domains, 129 Python tests, 53 Rust kernel tests, 8/8 validation corpus checks, 26/26 real-data checks, V3 versioned contracts">
 </p>
 
 <p align="center">
@@ -87,11 +87,14 @@ LensLab is **no longer just ball video**. The video mechanics pipeline is one co
 | Domain | Operations | What you get | Endpoint |
 | --- | --- | --- | --- |
 | 🧪 **Chemistry** | `spectrum`, `calibration` | Peak detection, isolated-Gaussian fitting (center/height with Student-t intervals), FWHM, area, integrated signal; Beer-Lambert calibration slope/intercept with intervals and optional inverse concentration prediction. | `POST /v1/domains/chemistry/spectrum` · `/calibration` |
-| 🧬 **Biology** | `growth`, `michaelis_menten` | Exponential growth rate and doubling time with intervals; Michaelis-Menten Vmax/Km via Lineweaver-Burk linearization with delta-method uncertainty. | `POST /v1/domains/biology/growth` · `/michaelis_menten` |
-| ⚛️ **Physics** | `decay`, `oscillation` + mechanics | Exponential decay rate and half-life; oscillation period/frequency from inter-peak intervals with intervals; logarithmic-decrement damping ratio/rate; plus full video kinematics/bounce/arc physics. | `POST /v1/domains/physics/decay` · `/oscillation` · `/v1/pipeline` |
-| 🔭 **Astronomy** | `periodicity` | Least-squares sinusoid periodogram for unevenly sampled light curves, parabolic peak refinement, residual-bootstrap period/frequency intervals. | `POST /v1/domains/astronomy/periodicity` |
+| 🧬 **Biology** | `growth`, `michaelis_menten` | Exponential growth rate and doubling time with intervals; Michaelis-Menten Vmax/Km via Levenberg-Marquardt nonlinear least squares with Jacobian covariance/delta-method intervals. | `POST /v1/domains/biology/growth` · `/michaelis_menten` |
+| ⚛️ **Physics** | `decay`, `oscillation` + mechanics | Exponential decay rate and half-life; golden-section-refined sinusoid periodogram for dominant period/frequency with curvature intervals; logarithmic-decrement damping ratio/rate; plus full video kinematics/bounce/arc physics. | `POST /v1/domains/physics/decay` · `/oscillation` · `/v1/pipeline` |
+| 🔭 **Astronomy** | `periodicity` | Least-squares sinusoid periodogram for unevenly sampled light curves, peak refinement, residual-bootstrap period/frequency intervals. | `POST /v1/domains/astronomy/periodicity` |
 | 🧱 **Materials** | `stress_strain` | Linear elastic modulus (Young's modulus), intercept, R² and intervals inside a caller-selected elastic window. | `POST /v1/domains/materials/stress_strain` |
+| 🌍 **Earth** | `seasonal_trend` | Linear trend plus fixed-period sinusoidal harmonic with OLS Student-t/delta-method intervals for slope, amplitude, and phase. | `POST /v1/domains/earth/seasonal_trend` |
+| 🧠 **Neuroscience** | `spike_rate` | Robust MAD threshold upward-crossing spike detection with Poisson-approximate firing rate, inter-spike-interval statistics, and spike events. | `POST /v1/domains/neuroscience/spike_rate` |
 | 🎯 **Mechanics** | video pipeline | Evidence-linked trajectories, OLS velocity/acceleration with Student-t CIs, bounce hypotheses, apex-to-apex arcs, gravity/restitution/bounce interval/peak speed, multi-object tracking, overlays and artifacts. | `POST /v1/analyses` · `/v1/pipeline` · `/v1/pipeline-jobs` |
+| 📊 **Model comparison** | candidate fits | Linear, quadratic, exponential, power-law, and sinusoid fits with residuals, assumptions, AIC/AICc/BIC, weights, and ranking. | `POST /v1/models/compare` |
 
 Explore domains programmatically:
 
@@ -106,9 +109,10 @@ Full contract, formulas, assumptions, limitations, and extension guide: [`docs/D
 
 - **One observation → world-model contract across modalities and domains.** Video tracks, WAV audio envelopes, numeric sensor series, spectra, growth curves, decay traces, light curves, and stress-strain data all produce structured evidence-linked results with shared semantics.
 - **Uncertainty is typed, not decorative.** Measurements carry `value`, `uncertainty` half-widths, `uncertainty_status` (`quantified` vs `not_quantified`), status (`observed`, `estimated`, `calibrated_estimate`, `validated`, `indeterminate`), `event_status`, units, method, evidence IDs, and limitations.
-- **Immutable world-state revisions and corrections.** Every analysis can be persisted in SQLite; users can correct observations, calibrate, relabel entities, or recompute models — the old revision remains intact with an audit diff.
-- **Active-observation advice.** LensLab identifies scale, calibration, timing, observation-support, event-confirmation, monocular-depth, and independent-channel gaps, then ranks next observations with transparent expected-information-gain heuristics.
-- **Multiple observation channels, explicit alignment diagnostics.** Audio WAV RMS envelopes and generic sensor series align to track time with matched-pair/skew diagnostics; descriptive motion correlation never pretends to prove physical coupling.
+- **Immutable world-state revisions, corrections, competing hypotheses, and entity resolution.** Every analysis can be persisted in SQLite (store schema v2 with migrations); users can correct observations, calibrate, relabel entities, add/update/remove competing hypotheses, link entities to a canonical alias catalog, or recompute models — the old revision remains intact with an audit diff and a typed evidence graph.
+- **Active-observation advice and experiment planning.** LensLab identifies scale, calibration, timing, observation-support, event-confirmation, monocular-depth, and independent-channel gaps; ranks uncertainty drivers; plans D-/A-/c-optimal next sampling times via Fisher information; plans model-discriminating observations; and validates recommendations prospectively.
+- **Multiple observation channels, alignment uncertainty, and conflict diagnostics.** Audio WAV RMS envelopes and generic sensor series align to track time with nearest/linear interpolation and clock-offset correction; onset/event fusion reports corroboration, ambiguity, unmatched evidence, conflicts, and optional offset search without pretending temporal proximity proves coupling.
+- **Systematic error budgets and versioned regression tracking.** First-order error-budget propagation combines residual statistical intervals with calibration, timing, and AR(1) correlated tracking uncertainty; reports include runtime versions and can be compared for regressions across versions.
 - **Rust measurement core.** Deterministic, zero-dependency Rust kernel with OLS fits, Student-t intervals, motion classification, bounce kink analysis, trajectory reflection, planar scale calibration, validated `WorldModel`, and dependency-free JSON codec.
 - **Perception is replaceable.** Template matching, Lucas-Kanade optical flow, OpenCV MIL/KCF/CSRT, bright-blob, MOG2 motion with optional translation camera-motion compensation, optional SAM 2 adapter, and Kalman + Hungarian + appearance-cue multi-object association.
 - **Production-minded backend, no frontend coupling.** Versioned API, OpenAPI docs, async jobs with progress, artifact downloads, path confinement, CORS, API keys, request IDs, security headers, readiness/liveness, Prometheus metrics, non-root Docker image.
@@ -134,11 +138,11 @@ Repository map:
 ```text
 crates/lenslab-kernel/     Rust deterministic measurement kernel + CLIs (zero external crates)
 lenslab_video/             Video tracking providers, multi-object association, audio WAV envelope, timing/channels
-lenslab_domains/           Chemistry, biology, physics, astronomy, materials scientific modules + registry
-lenslab_analysis/          Shared analysis services: active-observation advice
+lenslab_domains/           Chemistry, biology, physics, astronomy, materials, earth, neuroscience modules + registry
+lenslab_analysis/          Shared analysis services: advice, uncertainty budgets, fusion, model comparison, experiment planning
 lenslab_pipeline/          One-command video → result/report/track CSV/overlay + advice
 lenslab_api/               FastAPI service, jobs, world-state SQLite store, corrections, auth/security/ops
-lenslab_eval/              Synthetic, rendered ground-truth, reference-manifest, real-footage benchmarks
+lenslab_eval/              Synthetic, rendered ground-truth, reference-manifest, corpus, cross-modal, experiment & real-footage benchmarks
 docs/                      Contracts, domain guide, API, production ops, schemas, vision/roadmap
 tests/                     Python test suite (API, domains, tracking, world state, benchmarks)
 ```
@@ -156,6 +160,9 @@ lenslab-api            # http://localhost:8000/docs
 # Synthetic evaluation + codec-aware rendered ground-truth benchmark
 lenslab-eval --seeds 5
 lenslab-bench --rendered-benchmark
+lenslab-validate-corpus --output docs/validation_corpus_report.json
+lenslab-validate-fusion --output docs/cross_modal_fusion_report.json
+lenslab-validate-experiments --output docs/experiment_planning_report.json
 
 # Real-footage pipeline (fetch a SAM 2 gallery clip first if needed)
 scripts/fetch_sam2_gallery.sh var/real-footage
@@ -212,9 +219,14 @@ GET    /v1/worlds?limit=&offset=                   list stored worlds
 GET    /v1/worlds/{analysis_id}                    latest revision + result + metadata
 GET    /v1/worlds/{analysis_id}/revisions          revision history / audit diffs
 GET    /v1/worlds/{analysis_id}/revisions/{n}      immutable snapshot
-POST   /v1/worlds/{analysis_id}/corrections        observation / calibration / entity / recompute
+POST   /v1/worlds/{analysis_id}/corrections        observation / calibration / entity / recompute / hypothesis add/update/remove
 POST   /v1/worlds/{analysis_id}/query              filtered evidence-graph queries
+GET    /v1/worlds/{analysis_id}/graph              typed world property graph (revision optional)
+GET    /v1/worlds/{analysis_id}/entities           world entities + catalog identity links
+POST   /v1/worlds/{analysis_id}/entities/resolve   link world entities to canonical catalog entities
+GET    /v1/worlds/{analysis_id}/uncertainty-budget first-order systematic + statistical error budget
 GET    /v1/worlds/{analysis_id}/advice             active-observation recommendations
+GET    /v1/entities / POST /v1/entities / POST /v1/entities/resolve   cross-world entity catalog & aliases
 DELETE /v1/worlds/{analysis_id}                    delete world + revisions
 ```
 
@@ -234,17 +246,20 @@ Observation/calibration/recompute corrections rerun the measurement kernel from 
 ## 🛰️ Observation channels
 
 - **Video:** `/v1/videos` upload/list/download/delete; analysis from CSV, inline observations, or uploaded video; pipeline and pipeline jobs with artifacts (`result.json`, `summary.txt`, `track.csv`, `overlay.mp4`, per-object CSVs).
-- **WAV audio:** `/v1/audio` upload/list/envelope/delete; PCM WAV decoding, normalized RMS envelope, alignment to track timestamps with skew diagnostics and descriptive speed/vertical-velocity Pearson correlation.
-- **Sensor / CSV series:** numeric observations and `align_channel` series with nearest-time matching, skew RMS, unmatched counts, and warnings.
-- **Scientific series/CSV:** `/v1/domains/{domain}/{operation}` and `lenslab-domains` CLI.
+- **WAV audio and sensor series:** `/v1/audio` upload/list/envelope/delete; PCM WAV decoding, normalized RMS envelope; nearest or linear-interpolated alignment with clock-offset correction and alignment-uncertainty/skew diagnostics; `POST /v1/channels/align` for direct alignment; `POST /v1/channels/fuse` for onset detection, event corroboration/conflict diagnostics, and optional clock-offset search.
+- **Scientific series/CSV:** `/v1/domains/{domain}/{operation}`, `lenslab-domains` CLI, `POST /v1/models/compare`, and `POST /v1/uncertainties/propagate`.
+- **Experiment planning:** `POST /v1/experiments/plan` (parameter estimation, model discrimination, or uncertainty-driver ranking) and `POST /v1/experiments/validate` (prospective validation).
 
 ## 📊 Validation & benchmarks
 
 | Suite | Result | What it covers |
 | --- | --- | --- |
-| Python test suite | **115 passing** | API contract/security, domains, tracking, multi-object, world revisions/corrections, audio, advice, benchmark harness, real-data regressions, Monte Carlo interval coverage |
+| Python test suite | **129 passing** | API contract/security, domains, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage |
 | Real-data validation | **26/26 checks across 7 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
 | Rust kernel tests | **53 passing** | OLS/Student-t CIs, bounce detection, reflection, calibration, validation, JSON codec, CLI round-trips |
+| Validation corpus | **8/8 checks across 13 cases** | Synthetic kinematics + rendered blur/camera-motion/occlusion perturbations + calibration-error budget Monte Carlo |
+| Cross-modal experiment | **3/3 checks** | Video-only event error 0.0250 s → fused 0.0000 s; conflict scenario exposes 2 disagreements |
+| Experiment-planning validation | **6/6 checks** | Planned D-optimal sampling beats random sampling for linear and quadratic designs |
 | Synthetic evaluation | **32/32 checks** | Noise, irregular sampling, missing frames, ballistic, bounce; interval coverage |
 | Rendered ground-truth benchmark | **12/12 checks** | Codec-aware rendered clips: tracking RMSE, gravity, restitution, bounce interval |
 | Real clip smoke benchmark | **9/9 checks** | SAM 2 `05_default_juggle.mp4`, 16 arcs, 11 confirmed bounces, Rust kernel |
@@ -256,6 +271,10 @@ cargo test --workspace --all-targets
 python -m lenslab_eval --seeds 5
 lenslab-bench --rendered-benchmark
 lenslab-validate-real --output docs/real_data_validation_report.json
+lenslab-validate-corpus --output docs/validation_corpus_report.json
+lenslab-validate-fusion --output docs/cross_modal_fusion_report.json
+lenslab-validate-experiments --output docs/experiment_planning_report.json
+lenslab-regression-check --baseline old.json --current new.json
 lenslab-bench --reference-manifest path/to/manifest.json
 ```
 
@@ -278,6 +297,9 @@ discovered, fixes applied, and honest limitations.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries and data flow |
 | [`docs/EVALUATION.md`](docs/EVALUATION.md) | Evaluation design, rendered/reference/real benchmarks, findings |
 | [`docs/REAL_DATA_VALIDATION.md`](docs/REAL_DATA_VALIDATION.md) | Internet-sourced multi-domain validation results, defects fixed, limitations |
+| [`docs/ROADMAP_COMPLETION.md`](docs/ROADMAP_COMPLETION.md) | Requirement-by-requirement Stage 3–7 completion map, tests, committed reports |
+| [`docs/WORLD_STATE.md`](docs/WORLD_STATE.md) | Store schema/migrations, revisions, competing hypotheses, entity resolution, graph |
+| [`docs/CROSS_MODAL.md`](docs/CROSS_MODAL.md) | Channel alignment/interpolation/clock offsets, fusion/conflict diagnostics, prospective experiment |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | Open-source landscape, licenses, decisions, domain integration survey |
 | [`docs/MVP.md`](docs/MVP.md) | First milestone workflow and acceptance criteria |
 | [`ROADMAP.md`](ROADMAP.md) | Stage 0–7 capability roadmap and implementation status |
@@ -304,13 +326,13 @@ Full survey and decisions: [`docs/RESEARCH.md`](docs/RESEARCH.md).
 | 0 — Foundation | ✅ Complete |
 | 1 — Measurement kernel | ✅ Complete |
 | 2 — First end-to-end video reconstruction | ✅ Complete |
-| 3 — Validation & scientific credibility | 🟡 Partial: synthetic + rendered + reference-manifest + real smoke + intervals; needs broad annotated corpus & full error propagation |
-| 4 — World-state engine | 🟡 Partial: SQLite revisions, corrections, queries, evidence lookup; needs multi-entity identity resolution/competing-hypothesis graphs |
-| 5 — Additional observation channels | 🟡 Partial: WAV audio envelope alignment + generic sensor series; needs deeper modality-specific fusion/conflict experiments |
-| 6 — Domain modules & model comparison | 🟡 Partial: chemistry, biology, physics, astronomy, materials, mechanics; needs model-comparison engine, nonlinear fits, more domains |
-| 7 — Active observation & research workflows | 🟡 Partial: heuristic advice + gap analysis; needs prospective validation and experiment planning |
+| 3 — Validation & scientific credibility | ✅ Complete: synthetic + rendered + perturbation corpus + reference-manifest + real smoke + real-data validation + error budgets + version regression tracking (broad annotated real-footage ground truth remains a documented corpus limit) |
+| 4 — World-state engine | ✅ Complete: SQLite revisions, corrections, competing hypotheses, queries, evidence lookup, typed graph, entity-resolution catalog, namespaced multi-object identities |
+| 5 — Additional observation channels | ✅ Complete: WAV audio envelope + sensor alignment (nearest/linear, clock offsets, uncertainty), cross-modal fusion/conflicts, prospective improvement experiment |
+| 6 — Domain modules & model comparison | ✅ Complete: 8 domains (chemistry, biology, physics, astronomy, materials, earth, neuroscience, mechanics) + AIC/AICc/BIC model-comparison engine |
+| 7 — Active observation & research workflows | ✅ Complete: advice, uncertainty-driver ranking, Fisher-information experiment planning (D/A/c), model discrimination planning, prospective validation |
 
-The destination is deliberately ambitious: a universal observation-to-world-model substrate where domain science is deep, evidence is traceable, uncertainty is honest, and the system helps decide what to observe next. See [`ROADMAP.md`](ROADMAP.md) for the full capability gates.
+The destination is deliberately ambitious: a universal observation-to-world-model substrate where domain science is deep, evidence is traceable, uncertainty is honest, and the system helps decide what to observe next. Stages 0–7 are implemented; see [`docs/ROADMAP_COMPLETION.md`](docs/ROADMAP_COMPLETION.md) for the requirement-by-requirement map and [`ROADMAP.md`](ROADMAP.md) for capability gates and honest remaining research limits.
 
 ---
 

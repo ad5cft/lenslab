@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "report_kind": "cross_modal_fusion_experiment",
+  "versions": {
+    "python": "3.15.2",
+    "platform": "Linux-7.3.8-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "numpy": "2.5.5",
+    "opencv": "4.14.0",
+    "lenslab": "0.3.0"
+  },
+  "method": "Synthetic bounce tracks with Gaussian position noise; a synchronized channel pulse is centered on the true bounce time. Video-only event time is the kernel bounce-window midpoint; fused time uses matched channel onsets. Conflict scenario offsets the channel pulse by +0.35 s.",
+  "summary": {
+    "trials": 8,
+    "checks_passed": 3,
+    "checks_total": 3,
+    "failed_checks": [],
+    "passed": true,
+    "video_mean_abs_error_s": 0.025000000000000022,
+    "fused_mean_abs_error_s": 0.0
+  },
+  "checks": [
+    {
+      "name": "fusion_corroborates_true_event",
+      "passed": true,
+      "corroborated": 8,
+      "trials": 8
+    },
+    {
+      "name": "fusion_reduces_event_time_error",
+      "passed": true,
+      "video_mean_abs_error_s": 0.025000000000000022,
+      "fused_mean_abs_error_s": 0.0,
+      "improvement_fraction": 1.0
+    },
+    {
+      "name": "fusion_exposes_conflict",
+      "passed": true,
+      "conflict_count": 2,
+      "conflict_kinds": [
+        "channel_onset_without_event_support",
+        "event_without_channel_support"
+      ],
+      "corroborated_events": 0
+    }
+  ],
+  "runs": [
+    {
+      "trial": 0,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 1,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 2,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 3,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 4,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 5,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 6,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    },
+    {
+      "trial": 7,
+      "truth_bounce_time_s": 0.7,
+      "video_window_s": [
+        0.7,
+        0.75
+      ],
+      "video_only_time_s": 0.725,
+      "video_only_abs_error_s": 0.025000000000000022,
+      "fused_time_s": 0.7,
+      "fused_abs_error_s": 0.0,
+      "association_status": "corroborated",
+      "detected_onset_count": 1,
+      "conflict_count": 0
+    }
+  ],
+  "conflict_scenario": {
+    "summary": {
+      "channel_onset_count": 1,
+      "event_hypothesis_count": 1,
+      "corroborated_events": 0,
+      "unsupported_events": 1,
+      "ambiguous_events": 0,
+      "unmatched_onsets": 1,
+      "conflict_count": 2
+    },
+    "conflicts": [
+      {
+        "kind": "event_without_channel_support",
+        "severity": "medium",
+        "event_id": "bounce-1",
+        "message": "video event hypothesis has no channel onset within tolerance; the channel may be insensitive to this event or the sources disagree"
+      },
+      {
+        "kind": "channel_onset_without_event_support",
+        "severity": "medium",
+        "onset_index": 0,
+        "onset_time_s": 1.05,
+        "message": "channel onset has no video event hypothesis within tolerance; the event may be missing from video or the channel signal may be spurious"
+      }
+    ],
+    "event_associations": [
+      {
+        "event_id": "bounce-1",
+        "event_type": "bounce",
+        "event_status": "confirmed",
+        "window_s": [
+          0.7,
+          0.75
+        ],
+        "center_s": 0.725,
+        "status": "unsupported_by_channel",
+        "matched_onsets": [],
+        "fused_event_time_s": 0.725,
+        "fused_time_shift_from_center_s": 0.0,
+        "fused_time_combined_half_width_s": 0.025000000000000022,
+        "fused_time_basis": "video event-window center only (no corroborating onset)"
+      }
+    ],
+    "onsets": [
+      {
+        "timestamp_s": 1.05,
+        "value": 0.8795845058958401,
+        "relative_height": 1.0,
+        "prominence": 0.9918609276426715,
+        "index": 105,
+        "raw_timestamp_s": 1.05
+      }
+    ]
+  },
+  "limitations": [
+    "the synthetic channel pulse is an idealized onset, not real acoustic propagation",
+    "temporal association is not proof that the channel and video measure the same physical event",
+    "fused timing is a descriptive combination of matched onset time and alignment uncertainty",
+    "conflict detection surfaces disagreement but cannot by itself decide which source is correct"
+  ]
+}

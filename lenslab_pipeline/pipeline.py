@@ -45,7 +45,7 @@ LIMITATIONS = [
     "a single-camera track cannot establish metric scale without calibration",
     "the single-candidate bounce detector may select an apex rather than an impact on periodic footage",
     "multi-object identity association is a Kalman/Hungarian heuristic with nearest-neighbour gating and an appearance cue; it can swap identities when objects cross",
-    "the kernel contract is single-track, so a multi-object run is several independent single-track analyses and each object envelope names its entity track-1",
+    "the kernel contract is single-track, so a multi-object run is several independent single-track analyses; per-object envelopes namespace observation, entity, measurement, relationship, and event IDs with an object-<index>: prefix",
 ]
 
 
@@ -311,6 +311,55 @@ def build_summary_text(output: PipelineOutput) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _namespace_envelope_ids(envelope: dict[str, Any], index: int) -> dict[str, Any]:
+    """Namespace all IDs and references in one multi-object envelope.
+
+    Each object's envelope stays a valid v3 envelope; prefixing IDs makes the
+    envelopes safely combinable without ID collisions while preserving every
+    internal evidence reference.
+    """
+    prefix = f"object-{index}:"
+
+    def rename(value: Any) -> Any:
+        if not isinstance(value, str) or not value:
+            return value
+        return value if value.startswith(prefix) else prefix + value
+
+    def rename_list(values: Any) -> Any:
+        if not isinstance(values, list):
+            return values
+        return [rename(item) for item in values]
+
+    world = envelope.get("world_model")
+    if not isinstance(world, dict):
+        return envelope
+    for item in world.get("observations", []):
+        if isinstance(item, dict):
+            item["id"] = rename(item.get("id"))
+    for item in world.get("entities", []):
+        if isinstance(item, dict):
+            item["id"] = rename(item.get("id"))
+    for item in world.get("calibrations", []):
+        if isinstance(item, dict):
+            item["calibration_id"] = rename(item.get("calibration_id"))
+    for item in world.get("measurements", []):
+        if isinstance(item, dict):
+            item["id"] = rename(item.get("id"))
+            item["evidence_ids"] = rename_list(item.get("evidence_ids"))
+    for item in world.get("relationships", []):
+        if isinstance(item, dict):
+            item["id"] = rename(item.get("id"))
+            item["subject_id"] = rename(item.get("subject_id"))
+            item["object_id"] = rename(item.get("object_id"))
+            item["evidence_observation_ids"] = rename_list(item.get("evidence_observation_ids"))
+    for item in world.get("event_hypotheses", []):
+        if isinstance(item, dict):
+            item["id"] = rename(item.get("id"))
+            item["participant_entity_ids"] = rename_list(item.get("participant_entity_ids"))
+            item["evidence_observation_ids"] = rename_list(item.get("evidence_observation_ids"))
+    return envelope
+
+
 def run_batch(
     video_paths: list[str | Path],
     *,
@@ -499,8 +548,15 @@ def run_pipeline(
             segment_arcs=segment_arcs,
             use_rust=use_rust,
         )
+        if max_objects > 1:
+            envelope = _namespace_envelope_ids(envelope, index)
         objects.append({
             "track_index": index,
+            "entity_ids": [
+                item.get("id")
+                for item in envelope.get("world_model", {}).get("entities", [])
+                if isinstance(item, dict)
+            ],
             "point_count": len(track.points),
             "failure_status": track.failure_status,
             "confirmed_bounce_count": int(derived.get("confirmed_bounce_count", 0)),

@@ -16,6 +16,146 @@ def _world(envelope: dict[str, Any]) -> dict[str, Any]:
     return envelope.get("world_model", {}) or {}
 
 
+def build_world_graph(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Project the envelope's evidence links into a typed property graph.
+
+    Nodes represent observations, entities, measurements, event hypotheses,
+    and calibrations. Edges represent evidence support (observation -> claim),
+    event participation (event -> entity), and entity relationships. This is a
+    deterministic projection of the canonical envelope, not new evidence.
+    """
+    world = _world(envelope)
+    observations = [item for item in world.get("observations", []) if isinstance(item, dict)]
+    entities = [item for item in world.get("entities", []) if isinstance(item, dict)]
+    measurements = [item for item in world.get("measurements", []) if isinstance(item, dict)]
+    events = [item for item in world.get("event_hypotheses", []) if isinstance(item, dict)]
+    relationships = [item for item in world.get("relationships", []) if isinstance(item, dict)]
+    calibrations = [item for item in world.get("calibrations", []) if isinstance(item, dict)]
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    node_ids: set[str] = set()
+
+    def add_node(node_id: str, kind: str, label: str | None, **properties: Any) -> None:
+        if node_id in node_ids:
+            return
+        node_ids.add(node_id)
+        nodes.append({
+            "id": node_id,
+            "kind": kind,
+            "label": label,
+            "properties": properties,
+        })
+
+    def add_edge(
+        edge_id: str,
+        source: str,
+        target: str,
+        predicate: str,
+        evidence_ids: list[str] | None = None,
+    ) -> None:
+        edges.append({
+            "id": edge_id,
+            "source": source,
+            "target": target,
+            "predicate": predicate,
+            "evidence_ids": list(evidence_ids or []),
+        })
+
+    for item in entities:
+        add_node(
+            f"entity:{item.get('id')}", "entity", item.get("label") or item.get("id"),
+            entity_type=item.get("entity_type"),
+        )
+    for item in observations:
+        add_node(
+            f"observation:{item.get('id')}", "observation", item.get("id"),
+            timestamp_s=item.get("timestamp_s"),
+            source_id=item.get("source_id"),
+            coordinate_frame=item.get("coordinate_frame"),
+        )
+    for item in calibrations:
+        add_node(
+            f"calibration:{item.get('calibration_id')}", "calibration",
+            item.get("calibration_id"),
+            meters_per_pixel=item.get("meters_per_pixel"),
+            world_frame=item.get("world_frame"),
+        )
+    for item in measurements:
+        add_node(
+            f"measurement:{item.get('id')}", "measurement", item.get("id"),
+            quantity=item.get("quantity"), unit=item.get("unit"),
+            status=item.get("status"), event_status=item.get("event_status"),
+            value=item.get("value"), uncertainty=item.get("uncertainty"),
+        )
+        for evidence in item.get("evidence_ids", []) or []:
+            source = f"observation:{evidence}"
+            if source in node_ids:
+                add_edge(
+                    f"supports:{source}->measurement:{item.get('id')}",
+                    source,
+                    f"measurement:{item.get('id')}",
+                    "supports",
+                    [evidence],
+                )
+    for item in events:
+        event_node = f"event:{item.get('id')}"
+        add_node(
+            event_node, "event_hypothesis", item.get("id"),
+            event_type=item.get("event_type"),
+            start_time_s=item.get("start_time_s"),
+            end_time_s=item.get("end_time_s"),
+            event_status=item.get("event_status"),
+            confidence=item.get("confidence"),
+        )
+        for evidence in item.get("evidence_observation_ids", []) or []:
+            source = f"observation:{evidence}"
+            if source in node_ids:
+                add_edge(
+                    f"supports:{source}->{event_node}",
+                    source,
+                    event_node,
+                    "supports",
+                    [evidence],
+                )
+        for entity_id in item.get("participant_entity_ids", []) or []:
+            target = f"entity:{entity_id}"
+            if target in node_ids:
+                add_edge(
+                    f"participant:{event_node}->{target}",
+                    event_node,
+                    target,
+                    "participant_entity",
+                    list(item.get("evidence_observation_ids", []) or []),
+                )
+    for item in relationships:
+        source = f"entity:{item.get('subject_id')}"
+        target = f"entity:{item.get('object_id')}"
+        if source in node_ids and target in node_ids:
+            add_edge(
+                f"relationship:{item.get('id')}",
+                source,
+                target,
+                str(item.get("predicate") or "related_to"),
+                list(item.get("evidence_observation_ids", []) or []),
+            )
+    return {
+        "schema_version": 1,
+        "nodes": nodes,
+        "edges": edges,
+        "counts": {
+            "nodes": len(nodes),
+            "edges": len(edges),
+            "observations": len(observations),
+            "entities": len(entities),
+            "measurements": len(measurements),
+            "event_hypotheses": len(events),
+            "relationships": len(relationships),
+            "calibrations": len(calibrations),
+        },
+    }
+
+
 def build_world_view(envelope: dict[str, Any]) -> dict[str, Any]:
     """Project a result envelope into an inspectable world-state view."""
     world = _world(envelope)
@@ -143,6 +283,7 @@ def build_world_view(envelope: dict[str, Any]) -> dict[str, Any]:
         "events": events,
         "hypothesis_groups": hypothesis_groups,
         "evidence_links": evidence_links,
+        "graph": build_world_graph(envelope),
         "counts": {
             "observations": len(observations),
             "entities": len(entities),

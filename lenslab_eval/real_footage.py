@@ -32,6 +32,7 @@ import numpy as np
 
 from lenslab_api.kernel import run_kernel
 from lenslab_api.video_probe import VideoProbeError, probe_video
+from lenslab_eval.versions import runtime_versions
 from lenslab_video.timing import source_timing_from_points
 
 DEFAULT_MIN_TRACK_FRACTION = 0.75
@@ -472,6 +473,7 @@ def _assemble(
     return {
         "schema_version": 1,
         "report_kind": "real_footage_smoke",
+        "versions": runtime_versions(),
         "analysis_id": path.stem,
         "source": {
             "path": str(path),
@@ -562,6 +564,7 @@ def build_real_footage_report(
     return {
         "schema_version": 1,
         "report_kind": "real_footage_smoke_summary",
+        "versions": runtime_versions(),
         "kernel_backend": next((report["kernel_backend"] for report in reports if report["kernel_backend"]), None),
         "method": method,
         "segment_arcs": segment_arcs,

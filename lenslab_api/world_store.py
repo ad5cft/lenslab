@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -19,6 +20,22 @@ from pathlib import Path
 from typing import Any
 
 from .config import data_directory, require_safe_identifier
+
+STORE_SCHEMA_VERSION = 2
+
+
+def _normalize_alias(value: str) -> str:
+    """Normalize an entity alias for case/format-insensitive resolution."""
+    return re.sub(r"[^a-z0-9]+", " ", str(value).strip().lower()).strip()
+
+
+def _validate_entity_id(value: Any, label: str = "canonical_id") -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    cleaned = value.strip()
+    if len(cleaned) > 200 or any(ord(character) < 32 for character in cleaned):
+        raise ValueError(f"{label} must be at most 200 printable characters")
+    return cleaned
 
 
 class WorldStoreError(RuntimeError):
@@ -83,8 +100,74 @@ class WorldStore:
                 );
                 CREATE INDEX IF NOT EXISTS revisions_analysis_idx
                     ON revisions(analysis_id, revision);
+                CREATE TABLE IF NOT EXISTS store_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS entities (
+                    canonical_id TEXT PRIMARY KEY,
+                    entity_type TEXT NOT NULL,
+                    label TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    metadata TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS entity_aliases (
+                    alias_norm TEXT PRIMARY KEY,
+                    alias TEXT NOT NULL,
+                    canonical_id TEXT NOT NULL,
+                    source TEXT,
+                    created_at REAL NOT NULL,
+                    FOREIGN KEY (canonical_id) REFERENCES entities(canonical_id)
+                        ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS world_entity_links (
+                    analysis_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    canonical_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (analysis_id, entity_id),
+                    FOREIGN KEY (analysis_id) REFERENCES analyses(analysis_id)
+                        ON DELETE CASCADE,
+                    FOREIGN KEY (canonical_id) REFERENCES entities(canonical_id)
+                        ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS entity_aliases_canonical_idx
+                    ON entity_aliases(canonical_id);
+                CREATE INDEX IF NOT EXISTS world_entity_links_analysis_idx
+                    ON world_entity_links(analysis_id);
                 """
             )
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Apply idempotent store-schema migrations and record the version.
+
+        Envelope JSON schemas (v3) are immutable; migrations only add SQLite
+        tables/indexes and metadata, so existing world revisions remain valid.
+        """
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT value FROM store_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            current = int(row["value"]) if row is not None else 1
+            if current < 2:
+                # Tables above are created with IF NOT EXISTS; future migrations
+                # should add explicit ALTER/UPDATE steps keyed by this version.
+                self._connection.execute(
+                    "INSERT INTO store_meta(key, value) VALUES ('schema_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(STORE_SCHEMA_VERSION),),
+                )
+            self._connection.execute(f"PRAGMA user_version={STORE_SCHEMA_VERSION}")
+
+    @property
+    def schema_version(self) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT value FROM store_meta WHERE key = 'schema_version'"
+            ).fetchone()
+        return int(row["value"]) if row is not None else STORE_SCHEMA_VERSION
 
     def close(self) -> None:
         with self._lock:
@@ -274,6 +357,292 @@ class WorldStore:
                 results.append(summary)
         return results
 
+    # ------------------------------------------------------------------
+    # Entity-resolution catalog and cross-world links.
+    # ------------------------------------------------------------------
+    def _entity_payload(self, row: sqlite3.Row) -> dict[str, Any]:
+        with self._lock:
+            aliases = self._connection.execute(
+                "SELECT alias FROM entity_aliases WHERE canonical_id = ? ORDER BY alias",
+                (row["canonical_id"],),
+            ).fetchall()
+        return {
+            "canonical_id": row["canonical_id"],
+            "entity_type": row["entity_type"],
+            "label": row["label"],
+            "aliases": [alias["alias"] for alias in aliases],
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+            "metadata": json.loads(row["metadata"] or "{}"),
+        }
+
+    def _add_alias_locked(self, canonical_id: str, alias: str, source: str | None) -> None:
+        if not isinstance(alias, str) or not alias.strip():
+            raise ValueError("entity aliases must be non-empty strings")
+        cleaned = alias.strip()
+        normalized = _normalize_alias(cleaned)
+        if not normalized:
+            raise ValueError("entity alias must contain letters or digits")
+        existing = self._connection.execute(
+            "SELECT canonical_id FROM entity_aliases WHERE alias_norm = ?",
+            (normalized,),
+        ).fetchone()
+        if existing is not None and existing["canonical_id"] != canonical_id:
+            raise WorldConflict(
+                f"alias {cleaned!r} already belongs to entity {existing['canonical_id']!r}"
+            )
+        if existing is None:
+            self._connection.execute(
+                "INSERT INTO entity_aliases(alias_norm, alias, canonical_id, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (normalized, cleaned, canonical_id, source, time.time()),
+            )
+
+    def upsert_entity(
+        self,
+        canonical_id: str,
+        *,
+        entity_type: str = "entity",
+        label: str | None = None,
+        aliases: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]:
+        canonical_id = _validate_entity_id(canonical_id)
+        entity_type = _validate_entity_id(entity_type, "entity_type")
+        if label is not None and not isinstance(label, str):
+            raise ValueError("entity label must be a string or null")
+        if aliases is not None and (
+            not isinstance(aliases, list) or any(not isinstance(item, str) for item in aliases)
+        ):
+            raise ValueError("aliases must be a list of strings")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be an object")
+        now = time.time()
+        metadata_text = json.dumps(metadata or {}, separators=(",", ":"), default=str)
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT canonical_id FROM entities WHERE canonical_id = ?", (canonical_id,)
+            ).fetchone()
+            if row is None:
+                self._connection.execute(
+                    "INSERT INTO entities(canonical_id, entity_type, label, created_at, updated_at, metadata) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (canonical_id, entity_type, label, now, now, metadata_text),
+                )
+            else:
+                self._connection.execute(
+                    "UPDATE entities SET entity_type = ?, label = ?, updated_at = ?, metadata = ? "
+                    "WHERE canonical_id = ?",
+                    (entity_type, label, now, metadata_text, canonical_id),
+                )
+            for alias in aliases or []:
+                self._add_alias_locked(canonical_id, alias, source)
+        return self.get_entity(canonical_id)
+
+    def get_entity(self, canonical_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM entities WHERE canonical_id = ?", (canonical_id,)
+            ).fetchone()
+        if row is None:
+            raise WorldNotFound(f"unknown entity {canonical_id!r}")
+        return self._entity_payload(row)
+
+    def list_entities(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM entities ORDER BY canonical_id LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [self._entity_payload(row) for row in rows]
+
+    def update_entity(self, canonical_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("entity update must be an object")
+        current = self.get_entity(canonical_id)
+        entity_type = payload.get("entity_type", current["entity_type"])
+        label = payload.get("label", current["label"]) if "label" in payload else current["label"]
+        metadata = payload.get("metadata", current["metadata"])
+        aliases = payload.get("add_aliases") or []
+        remove_aliases = payload.get("remove_aliases") or []
+        if not isinstance(aliases, list) or any(not isinstance(item, str) for item in aliases):
+            raise ValueError("add_aliases must be a list of strings")
+        if not isinstance(remove_aliases, list) or any(not isinstance(item, str) for item in remove_aliases):
+            raise ValueError("remove_aliases must be a list of strings")
+        now = time.time()
+        with self._lock:
+            self._connection.execute(
+                "UPDATE entities SET entity_type = ?, label = ?, updated_at = ?, metadata = ? "
+                "WHERE canonical_id = ?",
+                (
+                    _validate_entity_id(entity_type, "entity_type"),
+                    label,
+                    now,
+                    json.dumps(metadata or {}, separators=(",", ":"), default=str),
+                    canonical_id,
+                ),
+            )
+            for alias in remove_aliases:
+                normalized = _normalize_alias(alias)
+                self._connection.execute(
+                    "DELETE FROM entity_aliases WHERE canonical_id = ? AND alias_norm = ?",
+                    (canonical_id, normalized),
+                )
+            for alias in aliases:
+                self._add_alias_locked(canonical_id, alias, payload.get("source"))
+        return self.get_entity(canonical_id)
+
+    def resolve_entity(self, reference: str) -> dict[str, Any]:
+        reference = _validate_entity_id(reference, "reference")
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM entities WHERE canonical_id = ?", (reference,)
+            ).fetchone()
+            match_type = "canonical_id"
+            if row is None:
+                normalized = _normalize_alias(reference)
+                alias_row = self._connection.execute(
+                    "SELECT canonical_id FROM entity_aliases WHERE alias_norm = ?",
+                    (normalized,),
+                ).fetchone()
+                if alias_row is not None:
+                    row = self._connection.execute(
+                        "SELECT * FROM entities WHERE canonical_id = ?",
+                        (alias_row["canonical_id"],),
+                    ).fetchone()
+                    match_type = "alias"
+            if row is None:
+                for candidate in self._connection.execute("SELECT * FROM entities").fetchall():
+                    if _normalize_alias(candidate["canonical_id"]) == _normalize_alias(reference):
+                        row = candidate
+                        match_type = "normalized_canonical_id"
+                        break
+        if row is None:
+            raise WorldNotFound(f"no entity matches {reference!r}")
+        payload = self._entity_payload(row)
+        return {
+            "schema_version": 1,
+            "reference": reference,
+            "resolved": True,
+            "match_type": match_type,
+            "entity": payload,
+            "canonical_id": payload["canonical_id"],
+        }
+
+    def register_world_entities(
+        self, analysis_id: str, mappings: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Link world-local entity IDs to canonical catalog entities."""
+        if not isinstance(mappings, list) or not mappings:
+            raise ValueError("mappings must be a non-empty list")
+        record = self.get_analysis(analysis_id)
+        world_entities = {
+            item.get("id"): item
+            for item in record["result"].get("world_model", {}).get("entities", [])
+            if isinstance(item, dict)
+        }
+        resolved: list[dict[str, Any]] = []
+        now = time.time()
+        for mapping in mappings:
+            if not isinstance(mapping, dict):
+                raise ValueError("each mapping must be an object")
+            entity_id = mapping.get("entity_id")
+            if not isinstance(entity_id, str) or entity_id not in world_entities:
+                raise ValueError(f"unknown world entity_id {entity_id!r} in world {analysis_id!r}")
+            world_entity = world_entities[entity_id]
+            canonical_id = mapping.get("canonical_id") or f"{analysis_id}::{entity_id}"
+            canonical_id = _validate_entity_id(canonical_id)
+            try:
+                entity = self.get_entity(canonical_id)
+            except WorldNotFound:
+                if mapping.get("create_missing", True) is False:
+                    raise WorldNotFound(f"unknown canonical entity {canonical_id!r}")
+                aliases = mapping.get("aliases") if isinstance(mapping.get("aliases"), list) else []
+                generated_alias = f"{analysis_id}::{entity_id}"
+                entity = self.upsert_entity(
+                    canonical_id,
+                    entity_type=str(
+                        mapping.get("entity_type")
+                        or world_entity.get("entity_type")
+                        or "entity"
+                    ),
+                    label=(
+                        mapping.get("label")
+                        if "label" in mapping
+                        else world_entity.get("label")
+                    ),
+                    aliases=[generated_alias, *aliases],
+                    metadata={
+                        "registered_from_world": analysis_id,
+                        "world_entity_id": entity_id,
+                    },
+                    source=analysis_id,
+                )
+            else:
+                if isinstance(mapping.get("aliases"), list):
+                    entity = self.update_entity(
+                        canonical_id,
+                        {"add_aliases": mapping["aliases"], "source": analysis_id},
+                    )
+            with self._lock:
+                self._connection.execute(
+                    "INSERT INTO world_entity_links(analysis_id, entity_id, canonical_id, created_at) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(analysis_id, entity_id) DO UPDATE SET "
+                    "canonical_id = excluded.canonical_id, created_at = excluded.created_at",
+                    (analysis_id, entity_id, canonical_id, now),
+                )
+            resolved.append({
+                "entity_id": entity_id,
+                "canonical_id": canonical_id,
+                "entity": entity,
+            })
+        return {
+            "schema_version": 1,
+            "analysis_id": analysis_id,
+            "mappings": resolved,
+            "count": len(resolved),
+        }
+
+    def world_entities(self, analysis_id: str) -> list[dict[str, Any]]:
+        record = self.get_analysis(analysis_id)
+        world_entities = [
+            item for item in record["result"].get("world_model", {}).get("entities", [])
+            if isinstance(item, dict)
+        ]
+        with self._lock:
+            links = {
+                row["entity_id"]: row["canonical_id"]
+                for row in self._connection.execute(
+                    "SELECT entity_id, canonical_id FROM world_entity_links WHERE analysis_id = ?",
+                    (analysis_id,),
+                ).fetchall()
+            }
+        payload: list[dict[str, Any]] = []
+        for item in world_entities:
+            entity_id = item.get("id")
+            canonical_id = links.get(entity_id)
+            catalog_entity = None
+            if canonical_id is not None:
+                try:
+                    catalog_entity = self.get_entity(canonical_id)
+                except WorldNotFound:
+                    catalog_entity = None
+            payload.append({
+                **item,
+                "canonical_id": canonical_id,
+                "catalog_entity": catalog_entity,
+                "registered": catalog_entity is not None,
+            })
+        return payload
+
+    def delete_entity(self, canonical_id: str) -> bool:
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM entities WHERE canonical_id = ?", (canonical_id,)
+            )
+        return cursor.rowcount > 0
+
     def delete_analysis(self, analysis_id: str) -> bool:
         with self._lock:
             cursor = self._connection.execute(
@@ -283,6 +652,7 @@ class WorldStore:
 
 
 __all__ = [
+    "STORE_SCHEMA_VERSION",
     "WorldConflict",
     "WorldNotFound",
     "WorldStore",

@@ -25,6 +25,7 @@ from typing import Any
 
 from lenslab_domains import analyze_domain
 from lenslab_eval.real_footage import run_real_footage_benchmark
+from lenslab_eval.versions import runtime_versions
 from lenslab_video import probe_wav, track_bright_blob, track_motion_blobs, wav_envelope
 from lenslab_video.timing import source_timing_from_points
 
@@ -764,6 +765,7 @@ def run_real_data_validation(
         "schema_version": 1,
         "report_kind": "real_data_validation",
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "versions": runtime_versions(),
         "cache_directory": str(cache.resolve()),
         "sources": SOURCES,
         "elapsed_s": round(time.perf_counter() - started, 3),

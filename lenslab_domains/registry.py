@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from . import astronomy, biology, chemistry, materials, physics
+from . import astronomy, biology, chemistry, earth, materials, neuroscience, physics
 from .base import DomainError, validate_domain_result
 
 OPERATIONS: dict[str, dict[str, dict[str, Any]]] = {
@@ -29,7 +29,7 @@ OPERATIONS: dict[str, dict[str, dict[str, Any]]] = {
         },
         "michaelis_menten": {
             "function": biology.analyze_michaelis_menten,
-            "description": "Michaelis-Menten Vmax/Km via Lineweaver-Burk linearization with delta-method intervals.",
+            "description": "Michaelis-Menten Vmax/Km via Levenberg-Marquardt nonlinear least squares with Jacobian covariance intervals.",
             "input_columns": "substrate/velocity (or x/y); parameters: confidence_level",
         },
     },
@@ -41,8 +41,8 @@ OPERATIONS: dict[str, dict[str, dict[str, Any]]] = {
         },
         "oscillation": {
             "function": physics.analyze_oscillation,
-            "description": "Oscillation period/frequency from inter-peak intervals plus log-decrement damping estimate.",
-            "input_columns": "time_s/displacement (or x/y); parameters: smooth_window, min_peak_fraction, confidence_level",
+            "description": "Oscillation period/frequency via golden-section-refined sinusoid periodogram with curvature intervals plus log-decrement damping and peak events.",
+            "input_columns": "time_s/displacement (or x/y); parameters: smooth_window, min_peak_fraction, min_period, max_period, frequency_grid, confidence_level",
         },
     },
     "astronomy": {
@@ -57,6 +57,20 @@ OPERATIONS: dict[str, dict[str, dict[str, Any]]] = {
             "function": materials.analyze_stress_strain,
             "description": "Linear elastic modulus (slope) and intercept from a stress-strain window with intervals.",
             "input_columns": "strain/stress (or x/y); parameters: strain_min, strain_max, confidence_level",
+        },
+    },
+    "earth": {
+        "seasonal_trend": {
+            "function": earth.analyze_seasonal_trend,
+            "description": "Linear trend plus fixed-period sinusoidal seasonal component with OLS Student-t/delta-method intervals.",
+            "input_columns": "time_year/year/time_days/value/co2/temperature (or x/y); parameters: period, confidence_level",
+        },
+    },
+    "neuroscience": {
+        "spike_rate": {
+            "function": neuroscience.analyze_spike_rate,
+            "description": "Robust MAD threshold upward-crossing spike detection with Poisson-approximate firing rate and inter-spike-interval statistics.",
+            "input_columns": "time_s/time_ms/voltage/fluorescence (or x/y); parameters: threshold, threshold_sigma, min_interval_s, time_unit, confidence_level",
         },
     },
     "mechanics": {

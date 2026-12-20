@@ -69,6 +69,27 @@ class MultiObjectTests(unittest.TestCase):
             self.assertEqual(result["derived"]["object_count"], 2)
             self.assertEqual(result["derived"]["tracked_points_total"], 120)
             self.assertIn("objects", result["derived"])
+            self.assertEqual(
+                result["objects"][0]["entity_ids"],
+                ["object-0:track-1", "object-0:surface-1"],
+            )
+            self.assertEqual(
+                result["objects"][1]["entity_ids"],
+                ["object-1:track-1", "object-1:surface-1"],
+            )
+            for obj in result["objects"]:
+                envelope = obj["envelope"]
+                prefix = f"object-{obj['track_index']}:"
+                observation_ids = {
+                    item["id"] for item in envelope["world_model"]["observations"]
+                }
+                self.assertTrue(all(item.startswith(prefix) for item in observation_ids))
+                for measurement in envelope["world_model"]["measurements"]:
+                    self.assertTrue(all(item in observation_ids for item in measurement["evidence_ids"]))
+                for event in envelope["world_model"]["event_hypotheses"]:
+                    self.assertTrue(
+                        all(item in observation_ids for item in event["evidence_observation_ids"])
+                    )
             self.assertIn("track-0", output.paths)
             self.assertIn("track-1", output.paths)
             self.assertTrue(Path(output.paths["track-0"]).read_text().startswith("id,source_id"))

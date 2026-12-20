@@ -152,6 +152,29 @@ multi-mode oscillation period estimation, and source-timing diagnostics. See
 [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md) and the committed JSON report
 at `docs/real_data_validation_report.json` (26/26 checks across 7 domains).
 
+## Roadmap Stages 3–7 completion (2026-12-20)
+
+- **Uncertainty and version tracking:** first-order error-budget propagation
+  (`lenslab_analysis/uncertainty.py`) covers calibration scale, timing, and
+  AR(1) correlated tracking components alongside statistical intervals;
+  Monte Carlo coverage validation is committed in
+  `docs/validation_corpus_report.json`. Reports include runtime `versions` and
+  `lenslab-regression-check` flags direction-aware regressions.
+- **World state and entities:** SQLite store schema v2 adds canonical entity
+  catalog/aliases/world links, competing-hypothesis corrections, typed property
+  graph projection (`build_world_graph`), and namespaced multi-object entities.
+- **Cross-modal fusion:** linear/offset channel alignment, relative-threshold
+  onset detection, event corroboration/conflict diagnostics, optional
+  clock-offset search, and prospective experiment
+  (`docs/cross_modal_fusion_report.json`).
+- **Domains and models:** earth `seasonal_trend` and neuroscience `spike_rate`
+  join eight domains; `lenslab_analysis/model_selection.py` compares linear,
+  quadratic, exponential, power-law, and sinusoid fits using AIC/AICc/BIC with
+  residual/assumption diagnostics.
+- **Experiment planning:** uncertainty-driver ranking, Fisher-information
+  D-/A-/c-optimal planning, model-discrimination planning, and prospective
+  planned-vs-random validation (`docs/experiment_planning_report.json`).
+
 ## Production API pattern check (2026-12-20)
 
 The backend hardening follows common open-source FastAPI production templates

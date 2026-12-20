@@ -29,6 +29,10 @@ class AlignedChannel:
     skew_rms_s: float | None
     matched_pairs: tuple[tuple[float, float, float], ...]  # (track_t, series_t, value)
     warnings: tuple[str, ...]
+    interpolation: str = "nearest"
+    clock_offset_s: float = 0.0
+    alignment_uncertainty_s: float | None = None
+    source_interval_median_s: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -43,6 +47,10 @@ class AlignedChannel:
             "skew_rms_s": self.skew_rms_s,
             "matched_pairs": [list(pair) for pair in self.matched_pairs],
             "warnings": list(self.warnings),
+            "interpolation": self.interpolation,
+            "clock_offset_s": self.clock_offset_s,
+            "alignment_uncertainty_s": self.alignment_uncertainty_s,
+            "source_interval_median_s": self.source_interval_median_s,
         }
 
 
@@ -70,22 +78,44 @@ def align_channels(
     *,
     name: str = "sensor",
     max_skew_s: float = 0.05,
+    interpolation: str = "nearest",
+    clock_offset_s: float = 0.0,
 ) -> AlignedChannel:
-    """Align a sensor series to track timestamps by nearest sample in time.
+    """Align a sensor series to track timestamps by time.
 
-    Each track timestamp is matched to its nearest series sample when the
-    absolute time difference is at most ``max_skew_s``. Matching is purely
-    temporal; no interpolation or physical association is performed.
+    ``clock_offset_s`` is added to series timestamps before matching (use it to
+    correct a known sensor-clock offset relative to the video clock).
+    ``interpolation="nearest"`` matches nearest samples within ``max_skew_s``;
+    ``"linear"`` linearly interpolates between bracketing samples and reports
+    the sampling-limited alignment uncertainty. Matching is purely temporal;
+    no physical association is inferred.
     """
     if max_skew_s < 0.0 or not math.isfinite(max_skew_s):
         raise ChannelError("max_skew_s must be a finite non-negative number")
+    if interpolation not in ("nearest", "linear"):
+        raise ChannelError("interpolation must be 'nearest' or 'linear'")
+    if not math.isfinite(clock_offset_s):
+        raise ChannelError("clock_offset_s must be finite")
     if not track_timestamps:
         raise ChannelError("track timestamps must be non-empty")
     if any(not math.isfinite(value) for value in track_timestamps):
         raise ChannelError("track timestamps must be finite")
     ordered_track = sorted(track_timestamps)
-    parsed = _validate_series(series)
+    parsed_raw = _validate_series(series)
+    parsed_times = [pair[0] + float(clock_offset_s) for pair in parsed_raw]
+    parsed = list(zip(parsed_times, [pair[1] for pair in parsed_raw]))
     series_times = [pair[0] for pair in parsed]
+    intervals = [second - first for first, second in zip(series_times, series_times[1:])]
+    if intervals:
+        ordered_intervals = sorted(intervals)
+        middle = len(ordered_intervals) // 2
+        source_interval_median = (
+            ordered_intervals[middle]
+            if len(ordered_intervals) % 2
+            else 0.5 * (ordered_intervals[middle - 1] + ordered_intervals[middle])
+        )
+    else:
+        source_interval_median = None
 
     import bisect
 
@@ -94,6 +124,26 @@ def align_channels(
     matched_series: set[int] = set()
     for timestamp in ordered_track:
         insertion = bisect.bisect_left(series_times, timestamp)
+        if interpolation == "linear":
+            if insertion < len(series_times) and abs(series_times[insertion] - timestamp) <= 1e-12:
+                pairs.append((timestamp, timestamp, parsed[insertion][1]))
+                skews.append(0.0)
+                matched_series.add(insertion)
+                continue
+            if insertion <= 0 or insertion >= len(series_times):
+                continue
+            left = insertion - 1
+            right = insertion
+            t0, t1 = series_times[left], series_times[right]
+            if t1 <= t0:
+                continue
+            fraction = (timestamp - t0) / (t1 - t0)
+            value = parsed[left][1] + fraction * (parsed[right][1] - parsed[left][1])
+            pairs.append((timestamp, timestamp, value))
+            skews.append(0.0)
+            matched_series.add(left)
+            matched_series.add(right)
+            continue
         candidates = []
         if insertion > 0:
             candidates.append(insertion - 1)
@@ -111,6 +161,7 @@ def align_channels(
     warnings: list[str] = []
     median: float | None = None
     skew_rms: float | None = None
+    alignment_uncertainty: float | None = None
     if not pairs:
         warnings.append(
             f"no {name} samples matched within {max_skew_s:g} s; channels are not time-aligned"
@@ -124,11 +175,22 @@ def align_channels(
             else 0.5 * (skews_sorted[middle - 1] + skews_sorted[middle])
         )
         skew_rms = math.sqrt(sum(value * value for value in skews) / len(skews))
-        if skew_rms > 0.5 * max_skew_s:
-            warnings.append(
-                f"alignment skew RMS {skew_rms:.4f} s is more than half the tolerance "
-                f"{max_skew_s:g} s; check clock alignment between channels"
+        if interpolation == "linear":
+            alignment_uncertainty = (
+                0.5 * source_interval_median if source_interval_median is not None else None
             )
+            if alignment_uncertainty is not None and alignment_uncertainty > max_skew_s:
+                warnings.append(
+                    f"interpolated alignment uncertainty {alignment_uncertainty:.4f} s exceeds "
+                    f"tolerance {max_skew_s:g} s; sample the channel more densely or increase max_skew_s"
+                )
+        else:
+            alignment_uncertainty = max(abs(value) for value in skews)
+            if skew_rms > 0.5 * max_skew_s:
+                warnings.append(
+                    f"alignment skew RMS {skew_rms:.4f} s is more than half the tolerance "
+                    f"{max_skew_s:g} s; check clock alignment between channels"
+                )
     return AlignedChannel(
         name=name,
         track_samples=len(ordered_track),
@@ -141,4 +203,8 @@ def align_channels(
         skew_rms_s=skew_rms,
         matched_pairs=tuple(pairs),
         warnings=tuple(warnings),
+        interpolation=interpolation,
+        clock_offset_s=float(clock_offset_s),
+        alignment_uncertainty_s=alignment_uncertainty,
+        source_interval_median_s=source_interval_median,
     )

@@ -25,6 +25,8 @@ import numpy as np
 
 from lenslab_pipeline import run_pipeline
 
+from .versions import runtime_versions
+
 DEFAULT_POSITION_RMSE_PX = 3.0
 DEFAULT_POSITION_MAE_PX = 2.0
 DEFAULT_RELATIVE_METRIC_TOLERANCE = 0.25
@@ -341,6 +343,7 @@ def run_reference_manifest(
         "schema_version": 1,
         "report_kind": "reference_validation",
         "manifest": str(manifest_file),
+        "versions": runtime_versions(),
         "limitations": list(REFERENCE_LIMITATIONS),
         "summary": {
             "clip_count": len(reports),
@@ -367,8 +370,19 @@ def render_bouncing_ball_clip(
     radius: int = 8,
     noise_sigma: float = 0.0,
     seed: int = 0,
+    blur_sigma: float = 0.0,
+    camera_motion_amplitude_px: float = 0.0,
+    camera_motion_frequency_hz: float = 1.0,
+    occlusion_frames: list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Render a deterministic bouncing-ball video and return its ground truth."""
+    """Render a deterministic bouncing-ball video and return its ground truth.
+
+    Perturbation options support the Stage-3 validation corpus: Gaussian blur,
+    sinusoidal camera motion applied to both scene and target truth, and target
+    occlusion (the ball is not drawn on listed frames, so perception must omit
+    or recover rather than invent it). Truth coordinates are displayed pixel
+    coordinates including camera motion; the report records those conditions.
+    """
     try:
         import cv2
     except ImportError as error:  # pragma: no cover
@@ -377,6 +391,13 @@ def render_bouncing_ball_clip(
         raise ValueError("invalid rendered clip dimensions or frame count")
     if gravity <= 0 or apex_height <= 0 or not 0.0 <= restitution <= 1.0:
         raise ValueError("invalid rendered physics parameters")
+    if not math.isfinite(blur_sigma) or blur_sigma < 0.0:
+        raise ValueError("blur_sigma must be finite and non-negative")
+    if not math.isfinite(camera_motion_amplitude_px) or camera_motion_amplitude_px < 0.0:
+        raise ValueError("camera_motion_amplitude_px must be finite and non-negative")
+    if not math.isfinite(camera_motion_frequency_hz) or camera_motion_frequency_hz < 0.0:
+        raise ValueError("camera_motion_frequency_hz must be finite and non-negative")
+    occluded = {int(index) for index in (occlusion_frames or [])}
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     writer = cv2.VideoWriter(
@@ -415,8 +436,33 @@ def render_bouncing_ball_clip(
         speed = bounce_speeds[bounce_index]
         y = floor_y - speed * elapsed + 0.5 * gravity * elapsed * elapsed
         y = min(max(y, float(radius)), float(height - radius - 1))
+        if camera_motion_amplitude_px > 0.0:
+            phase = 2.0 * math.pi * camera_motion_frequency_hz * timestamp
+            camera_dx = camera_motion_amplitude_px * math.sin(phase + 0.3)
+            camera_dy = 0.5 * camera_motion_amplitude_px * math.cos(phase)
+        else:
+            camera_dx = 0.0
+            camera_dy = 0.0
+        displayed_x = float(np.clip(center_x + camera_dx, radius + 1.0, width - radius - 1.0))
+        displayed_y = float(np.clip(y + camera_dy, radius + 1.0, height - radius - 1.0))
         frame = background.copy()
-        cv2.circle(frame, (int(round(center_x)), int(round(y))), int(radius), (255, 255, 255), -1)
+        if camera_motion_amplitude_px > 0.0:
+            frame = np.roll(
+                frame,
+                (int(round(camera_dy)), int(round(camera_dx))),
+                axis=(0, 1),
+            )
+        if frame_index not in occluded:
+            cv2.circle(
+                frame,
+                (int(round(displayed_x)), int(round(displayed_y))),
+                int(radius),
+                (255, 255, 255),
+                -1,
+            )
+        if blur_sigma > 0.0:
+            kernel = max(3, int(round(2.0 * math.ceil(2.0 * blur_sigma) + 1)))
+            frame = cv2.GaussianBlur(frame, (kernel, kernel), float(blur_sigma))
         if noise_sigma > 0.0:
             noisy = frame.astype(np.float32) + rng.normal(0.0, noise_sigma, frame.shape)
             frame = np.clip(noisy, 0, 255).astype(np.uint8)
@@ -424,7 +470,7 @@ def render_bouncing_ball_clip(
         observations.append({
             "id": f"truth-{frame_index}",
             "timestamp_s": timestamp,
-            "coordinates": [center_x, y],
+            "coordinates": [displayed_x, displayed_y],
         })
     writer.release()
     impacts = bounce_times[1:] if restitution >= 1.0 else bounce_times[1:]
@@ -443,6 +489,10 @@ def render_bouncing_ball_clip(
         "bounce_interval_s": float(intervals[0]) if intervals else None,
         "peak_speed_px_s": float(launch_speed),
         "vertical_range_px": float(apex_height),
+        "blur_sigma": float(blur_sigma),
+        "camera_motion_amplitude_px": float(camera_motion_amplitude_px),
+        "camera_motion_frequency_hz": float(camera_motion_frequency_hz),
+        "occlusion_frame_count": len(occluded),
         "observations": observations,
     }
 
@@ -576,6 +626,7 @@ def run_rendered_benchmark(
     return {
         "schema_version": 1,
         "report_kind": "rendered_ground_truth_benchmark",
+        "versions": runtime_versions(),
         "limitations": list(RENDERED_LIMITATIONS),
         "summary": {
             "scenario_count": len(reports),

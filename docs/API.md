@@ -59,6 +59,11 @@ Non-2xx responses always have the shape:
 `empty_audio` (422), `undecodable_audio` (422), `audio_not_found` (404),
 `audio_error` (422), `world_not_found` (404), `revision_not_found` (404),
 `world_conflict` (409), `world_error` (422), `correction_error` (422),
+`uncertainty_error` (422), `fusion_error` (422), `entity_not_found` (404),
+`entity_conflict` (409), `entity_error` (422), `world_or_entity_not_found` (404),
+`model_selection_error` (422), `experiment_planning_error` (422),
+`experiment_validation_error` (422), `domain_not_found` (404),
+`operation_not_found` (404), `domain_error` (422),
 `unauthorized` (401), `internal_error` (500), `http_error` (other).
 
 Unexpected failures return the same JSON envelope (`internal_error`) rather than
@@ -385,12 +390,46 @@ aligned to the track's observation times:
   "max_skew_s": 0.05}}
 ```
 
-Each track timestamp is matched to its nearest series sample within `max_skew_s`.
-The response result gains a `channel_alignment` object with matched pairs,
-`matched_samples`, `unmatched_*` counts, `median_skew_s`, `skew_rms_s`, and
-warnings (for example when no samples match or skew RMS exceeds half the
-tolerance). Alignment is temporal only; LensLab does not claim the channels
-measure the same phenomenon.
+Each track timestamp is matched to its nearest series sample within `max_skew_s`
+by default. Set `"interpolation": "linear"` for bracketing interpolation (with
+`alignment_uncertainty_s` = half median source interval) and/or
+`"clock_offset_s"` to add a clock correction to series timestamps. The response
+result gains a `channel_alignment` object with matched pairs,
+`matched_samples`, `unmatched_*` counts, `median_skew_s`, `skew_rms_s`,
+`interpolation`, `clock_offset_s`, `alignment_uncertainty_s`,
+`source_interval_median_s`, and warnings (for example when no samples match,
+skew RMS exceeds half the tolerance, or interpolation uncertainty exceeds the
+tolerance). `POST /v1/channels/align` accepts the same `channel`/`align_channel`
+spec plus a result envelope or `analysis_id` and returns the alignment directly.
+Alignment is temporal only; LensLab does not claim the channels measure the same
+phenomenon.
+
+### Cross-modal fusion: `POST /v1/channels/fuse`
+
+Request body:
+
+```json
+{
+  "analysis_id": "world-id",
+  "channel": {"type": "audio", "audio_id": "...", "window_s": 0.02},
+  "tolerance_s": 0.1,
+  "estimate_offset": false,
+  "max_abs_offset_s": 0.25,
+  "offset_step_s": 0.01
+}
+```
+
+`channel` may instead be `{"series": [{"timestamp_s": 0, "value": ...}, ...],
+"name": "...", "unit": "..."}`. Parameters may be top-level or under
+`parameters`: `max_skew_s`, `tolerance_s`, `onset_threshold_fraction`,
+`min_onset_separation_s`, `min_prominence_fraction`, `interpolation`,
+`clock_offset_s`, `estimate_offset`, `max_abs_offset_s`, `offset_step_s`.
+Response (`report_kind: "cross_modal_fusion"`) contains `channel` (including
+source provenance/unit), `alignment`, `clock_offset_search`, `onsets`,
+`event_associations` (corroborated / unsupported / ambiguous, matched onsets,
+fused event time and combined half-width), `conflicts`, `warnings`, `summary`,
+`assumptions`, and `limitations`. Conflicts and unmatched evidence are never
+concealed. See [CROSS_MODAL.md](CROSS_MODAL.md).
 
 ## Result semantics callers must respect
 
@@ -424,8 +463,25 @@ GET    /v1/worlds/{analysis_id}/revisions          revision history (metadata/ch
 GET    /v1/worlds/{analysis_id}/revisions/{n}      immutable result at revision n
 POST   /v1/worlds/{analysis_id}/corrections        create corrected revision
 POST   /v1/worlds/{analysis_id}/query              filter observations/claims/evidence
+GET    /v1/worlds/{analysis_id}/graph?revision=    typed world property graph
+GET    /v1/worlds/{analysis_id}/entities           world entities + catalog links
+POST   /v1/worlds/{analysis_id}/entities/resolve   link world entities to canonical catalog IDs
+GET    /v1/worlds/{analysis_id}/uncertainty-budget first-order error budget (query params = uncertainty inputs)
 GET    /v1/worlds/{analysis_id}/advice             active-observation advice
+POST   /v1/entities / GET /v1/entities             cross-world entity catalog
+POST   /v1/entities/resolve                        resolve canonical ID / alias / normalized alias
+GET|PATCH|DELETE /v1/entities/{canonical_id}       entity CRUD + aliases
 ```
+
+Store schema version 2 (idempotent migrations; current version reported as
+`store_schema_version` on `GET /v1/worlds`) adds canonical entities, aliases,
+and world-to-catalog links. See [WORLD_STATE.md](WORLD_STATE.md).
+
+Correction kinds also include competing hypotheses: `add_hypothesis` (with a
+`hypothesis` object containing `event_type`, `start_time_s`, `end_time_s`,
+`participant_entity_ids`, `evidence_observation_ids`, optional confidence and
+uncertainty), `update_hypothesis`, and `remove_hypothesis`. Prior revisions
+remain intact.
 
 Correction bodies support:
 
@@ -473,8 +529,9 @@ POST /v1/domains/{domain}/{operation}             analyze CSV or series -> domai
 
 Domains: `chemistry` (`spectrum`, `calibration`), `biology` (`growth`,
 `michaelis_menten`), `physics` (`decay`, `oscillation`), `astronomy`
-(`periodicity`), `materials` (`stress_strain`), and `mechanics` (served by the
-video `/v1/analyses` and `/v1/pipeline` endpoints). Request body:
+(`periodicity`), `materials` (`stress_strain`), `earth` (`seasonal_trend`),
+`neuroscience` (`spike_rate`), and `mechanics` (served by the video
+`/v1/analyses` and `/v1/pipeline` endpoints). Request body:
 
 ```json
 {"analysis_id": "uvvis-1",
@@ -487,6 +544,49 @@ Input may be `{"type":"csv","csv_text":...}`, `{"type":"csv","path":...}`
 Results follow the evidence-linked domain contract documented in
 [DOMAINS.md](DOMAINS.md) (`schema_version: 1`, `result_kind: "domain_analysis"`).
 Errors: `domain_not_found`/`operation_not_found` (404), `domain_error` (422).
+
+### `POST /v1/uncertainties/propagate`
+
+Payload accepts `{result: <v3 envelope>}`, an envelope directly, or
+`{analysis_id: "..."}`, plus uncertainty parameters either top-level or under
+`uncertainty`: `calibration_relative_uncertainty` (1-sigma relative scale),
+`timing_uncertainty_s`, `tracking_position_uncertainty`,
+`tracking_correlation_time_s` (AR(1) correlation time), and `confidence_level`
+(default 0.95). Returns `report_kind: "error_budget"` per-measurement
+statistical, calibration, timing, and correlated-tracking components combined
+in quadrature with explicit assumptions/limitations. Invalid inputs return
+`422 uncertainty_error`.
+
+### `POST /v1/models/compare`
+
+Payload: `{analysis_id?, input: <series/csv>, parameters?: {min_period,
+max_period, frequency_grid, x_column, y_column}}`. Fits linear, quadratic,
+exponential, power-law, and sinusoid candidates and returns per-model
+parameters, SSE/RMSE/MAE/R², residual series/summary, worst residual,
+assumptions, limitations, AIC/AICc/BIC, weights, `ranking`, `best_model`,
+`plausible_models`, and warnings. Errors: `422 model_selection_error`; CSV paths
+are subject to path confinement.
+
+### Experiment planning: `POST /v1/experiments/plan` and `/v1/experiments/validate`
+
+`/v1/experiments/plan` dispatches by payload:
+
+- Parameter estimation: `{mode: "parameter_estimation", model: "linear"|"quadratic",
+  existing_x: [...], candidate_x? or lower/upper, budget, objective: "D"|"A"|"c",
+  target_parameter: "intercept"|"slope"|"curvature", noise_sigma}` → Fisher
+  information greedy design with D-/A-/c-optimal criteria via Sherman-Morrison
+  updates, variance metrics before/after, assumptions, limitations.
+- Model discrimination: `{mode: "model_discrimination", input or x/y,
+  model_a, model_b, candidate_x?, budget}` → candidate observations ranked by
+  standardized separation of the two fitted models.
+- Uncertainty drivers: supply a result envelope, `world_model`, or `analysis_id`
+  plus error-budget inputs → ranked variance shares per component with suggested
+  actions.
+
+`/v1/experiments/validate` accepts `{model, trials, budget, seed, noise_sigma}`
+and returns prospective planned-vs-random validation with checks and
+limitations. Errors: `422 experiment_planning_error` /
+`experiment_validation_error`.
 
 ## Active-observation advice
 
@@ -518,9 +618,12 @@ Use it in any analysis request with:
 
 The envelope is normalized linear RMS amplitude per window with window-center
 timestamps. `result.channel_alignment` includes the same matched-pair/skew
-diagnostics plus `source` metadata and descriptive `motion_correlation`
-(Pearson r against track speed and vertical velocity). Correlation is
-descriptive only and does not establish physical coupling.
+diagnostics plus `source` metadata (including unit/provenance),
+`interpolation`, `clock_offset_s`, `alignment_uncertainty_s`, and descriptive
+`motion_correlation` (Pearson r against track speed and vertical velocity).
+Correlation is descriptive only and does not establish physical coupling. Use
+`POST /v1/channels/fuse` to detect channel onsets and compare them with event
+hypotheses; see [CROSS_MODAL.md](CROSS_MODAL.md).
 
 ## Camera-motion compensation
 

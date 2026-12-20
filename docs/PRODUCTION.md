@@ -122,8 +122,9 @@ URLs from the documented routes). All errors use the JSON envelope
   binary is missing, the pure-Python mirror runs and adds a warning; CI tests
   both paths.
 - **World-state storage:** `/v1/analyses` and completed analysis jobs persist
-  immutable revisions in `<data dir>/worlds.sqlite3` (SQLite WAL). Back up the
-  database if revisions/corrections must be retained; `LENSLAB_WORLD_DB`
+  immutable revisions in `<data dir>/worlds.sqlite3` (SQLite WAL, store schema
+  v2 with idempotent migrations for entity catalog/aliases/world links). Back up
+  the database if revisions/corrections must be retained; `LENSLAB_WORLD_DB`
   overrides the path.
 - **Benchmarking:** `lenslab-bench --rendered-benchmark` runs the codec-aware
   rendered ground-truth benchmark; `--reference-manifest manifest.json`
@@ -132,30 +133,40 @@ URLs from the documented routes). All errors use the JSON envelope
 - **Real-data validation:** `lenslab-validate-real --output report.json` fetches
   public scientific datasets at runtime and checks LensLab across seven domains;
   see [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md).
+- **Additional reproducible reports:** `lenslab-validate-corpus`,
+  `lenslab-validate-fusion`, and `lenslab-validate-experiments` regenerate the
+  committed validation-corpus, cross-modal, and experiment-planning artifacts;
+  `lenslab-regression-check` compares report metrics across versions.
 
 ## Known boundaries (do not over-claim)
 
 - The current calibration is a planar scale model (`reference_px`,
   `reference_m`, origin); no general camera calibration, pose, depth, or 3D
   reconstruction.
-- Statistical intervals cover OLS model scatter under stated assumptions;
-  calibration, timing, and correlated tracking error are not propagated.
+- Kernel statistical intervals cover OLS model scatter under stated assumptions;
+  systematic calibration/timing/correlated-tracking components are propagated
+  separately on request via `/v1/uncertainties/propagate` as first-order
+  quadrature budgets, not automatically inside every kernel interval.
 - Bounce detection is a single-candidate piecewise-polynomial hypothesis;
   periodic footage uses apex-to-apex arc segmentation in the pipeline. Event
   status is not a probability or ground truth.
 - Identity association for multiple objects is a heuristic (Kalman + Hungarian
-  + appearance cue) and can swap identities during crossings.
+  + appearance cue) and can swap identities during crossings; per-object
+  envelopes use namespaced IDs but remain independent single-track analyses.
 - Perception providers (bright blob, MOG2 motion with optional translation-only
   camera compensation, template, optical flow, MIL/KCF/CSRT, SAM 2 adapter) are
   replaceable baselines, not general object understanding.
 - World-state persistence and revisions are single-node SQLite/JSON-backed;
   there is no distributed queue, S3/object store, multi-tenant authorization,
   or role-based access beyond the shared API key.
-- Audio support is uncompressed PCM WAV RMS-envelope alignment with descriptive
-  motion correlation; it is not speech/event recognition or proven cross-modal
-  fusion.
-- Active-observation advice uses transparent planning heuristics; expected
-  information gain is not a formal Shannon-information or calibrated
-  probability calculation until prospectively validated.
-- Rendered and reference benchmarks validate only the tested clips, conditions,
-  and annotations; they are not a universal accuracy claim.
+- Audio support is uncompressed PCM WAV RMS-envelope alignment with onset/event
+  fusion diagnostics; it is not speech/event recognition, and temporal
+  association is not proof of physical coupling; conflicts and alignment
+  uncertainty are surfaced rather than hidden.
+- Active-observation advice and experiment planning use transparent heuristics
+  and Fisher-information design assumptions; prospective validation is
+  in-silico for linear/quadratic models, and recommendations are not established
+  scientific conclusions.
+- Rendered, corpus, and reference benchmarks validate only the tested clips,
+  conditions, and annotations; they are not a universal accuracy claim. A broad
+  independent annotated real-footage ground-truth corpus remains open.

@@ -15,6 +15,8 @@ from typing import Any
 from lenslab_api.kernel import python_fallback, run_kernel
 from lenslab_api.service import observations_to_csv
 
+from lenslab_eval.versions import runtime_versions
+
 from .metrics import coverage_summary, error_summary, vector_error_summary
 from .scenarios import Scenario, build_scenarios, calibration_error_analysis
 
@@ -212,6 +214,7 @@ def build_report(
         "schema_version": 1,
         "report_kind": "synthetic_evaluation",
         "kernel_backend": backend,
+        "versions": runtime_versions(),
         "limitations": [
             "synthetic scenarios use simplified Gaussian noise and fixed sampling models",
             "interval coverage is measured on model residuals, not correlated tracking error",

@@ -350,6 +350,187 @@ def apply_correction(
         )
         return new_envelope, new_metadata, changes
 
+    if kind in ("add_hypothesis", "hypothesis_add", "add_competing_hypothesis"):
+        updated = copy.deepcopy(envelope)
+        world = updated.get("world_model", {})
+        observations = {
+            item.get("id") for item in world.get("observations", []) if isinstance(item, dict)
+        }
+        entity_ids = {
+            item.get("id") for item in world.get("entities", []) if isinstance(item, dict)
+        }
+        source = correction.get("hypothesis")
+        if source is None:
+            source = correction
+        if not isinstance(source, dict):
+            raise CorrectionError("add_hypothesis requires a hypothesis object")
+        event_type = source.get("event_type")
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise CorrectionError("hypothesis requires a non-empty event_type")
+        start = _finite(source.get("start_time_s"), "start_time_s")
+        end = _finite(source.get("end_time_s"), "end_time_s")
+        if end < start:
+            raise CorrectionError("hypothesis end_time_s must be >= start_time_s")
+        evidence_ids = source.get("evidence_observation_ids")
+        if not isinstance(evidence_ids, list) or not evidence_ids or any(
+            not isinstance(item, str) for item in evidence_ids
+        ):
+            raise CorrectionError("hypothesis requires a non-empty evidence_observation_ids list")
+        unknown = [item for item in evidence_ids if item not in observations]
+        if unknown:
+            raise CorrectionError(f"hypothesis cites unknown observations: {unknown}")
+        participants = source.get("participant_entity_ids", [])
+        if not isinstance(participants, list) or any(not isinstance(item, str) for item in participants):
+            raise CorrectionError("participant_entity_ids must be a list of entity IDs")
+        unknown_entities = [item for item in participants if item not in entity_ids]
+        if unknown_entities:
+            raise CorrectionError(f"hypothesis cites unknown entities: {unknown_entities}")
+        event_status = source.get("event_status", "provisional")
+        if event_status not in ("confirmed", "provisional", "indeterminate"):
+            raise CorrectionError("event_status must be confirmed, provisional, or indeterminate")
+        confidence = source.get("confidence")
+        if confidence is not None:
+            confidence = _finite(confidence, "confidence")
+            if not 0.0 <= confidence <= 1.0:
+                raise CorrectionError("confidence must be within [0, 1]")
+        confidence_basis = source.get("confidence_basis")
+        if confidence is not None and (not isinstance(confidence_basis, str) or not confidence_basis.strip()):
+            confidence_basis = "user-supplied hypothesis correction"
+        if confidence is None and confidence_basis is not None and not isinstance(confidence_basis, str):
+            raise CorrectionError("confidence_basis must be a string or null")
+        uncertainty = source.get("uncertainty")
+        if uncertainty is None:
+            uncertainty = {
+                "status": "not_quantified",
+                "reason": "user-supplied competing hypothesis without computed uncertainty",
+            }
+        if not isinstance(uncertainty, dict) or uncertainty.get("status") not in (
+            "quantified", "not_quantified",
+        ):
+            raise CorrectionError("uncertainty must be a valid uncertainty_status object")
+        if event_status == "confirmed" and uncertainty.get("status") != "quantified":
+            raise CorrectionError("confirmed hypotheses require a quantified uncertainty object")
+        hypotheses = world.setdefault("event_hypotheses", [])
+        existing_ids = {
+            item.get("id") for item in hypotheses if isinstance(item, dict)
+        }
+        hypothesis_id = source.get("id")
+        if hypothesis_id is None:
+            counter = 1
+            while f"hypothesis-{counter}" in existing_ids:
+                counter += 1
+            hypothesis_id = f"hypothesis-{counter}"
+        if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
+            raise CorrectionError("hypothesis id must be a non-empty string")
+        if hypothesis_id in existing_ids:
+            raise CorrectionError(f"hypothesis id {hypothesis_id!r} already exists")
+        event = {
+            "id": hypothesis_id,
+            "event_type": event_type.strip(),
+            "start_time_s": start,
+            "end_time_s": end,
+            "participant_entity_ids": list(participants),
+            "evidence_observation_ids": list(evidence_ids),
+            "confidence": confidence,
+            "confidence_basis": confidence_basis if confidence is not None else None,
+            "event_status": event_status,
+            "uncertainty": uncertainty,
+        }
+        hypotheses.append(event)
+        return updated, copy.deepcopy(metadata), [{
+            "kind": "hypothesis_added",
+            "hypothesis_id": hypothesis_id,
+            "after": copy.deepcopy(event),
+        }]
+
+    if kind in ("update_hypothesis", "hypothesis_update"):
+        updated = copy.deepcopy(envelope)
+        hypothesis_id = correction.get("hypothesis_id") or correction.get("event_id")
+        if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
+            raise CorrectionError("update_hypothesis requires hypothesis_id")
+        target = next(
+            (
+                item for item in updated.get("world_model", {}).get("event_hypotheses", [])
+                if item.get("id") == hypothesis_id
+            ),
+            None,
+        )
+        if target is None:
+            raise CorrectionError(f"unknown hypothesis_id {hypothesis_id!r}")
+        changes = []
+        if "event_status" in correction:
+            before = target.get("event_status")
+            status = correction.get("event_status")
+            if status not in ("confirmed", "provisional", "indeterminate"):
+                raise CorrectionError("event_status must be confirmed, provisional, or indeterminate")
+            if status == "confirmed":
+                uncertainty = correction.get("uncertainty", target.get("uncertainty"))
+                if not isinstance(uncertainty, dict) or uncertainty.get("status") != "quantified":
+                    raise CorrectionError(
+                        "confirmed hypotheses require a quantified uncertainty object"
+                    )
+                target["uncertainty"] = uncertainty
+            target["event_status"] = status
+            changes.append({
+                "kind": "hypothesis_status",
+                "hypothesis_id": hypothesis_id,
+                "before": before,
+                "after": status,
+            })
+        if "confidence" in correction:
+            before = target.get("confidence")
+            confidence = correction.get("confidence")
+            if confidence is not None:
+                confidence = _finite(confidence, "confidence")
+                if not 0.0 <= confidence <= 1.0:
+                    raise CorrectionError("confidence must be within [0, 1]")
+                basis = correction.get("confidence_basis", target.get("confidence_basis"))
+                if not isinstance(basis, str) or not basis.strip():
+                    basis = "user-supplied hypothesis correction"
+                target["confidence_basis"] = basis
+            else:
+                target["confidence_basis"] = None
+            target["confidence"] = confidence
+            changes.append({
+                "kind": "hypothesis_confidence",
+                "hypothesis_id": hypothesis_id,
+                "before": before,
+                "after": confidence,
+            })
+        if "start_time_s" in correction or "end_time_s" in correction:
+            start = _finite(correction.get("start_time_s", target["start_time_s"]), "start_time_s")
+            end = _finite(correction.get("end_time_s", target["end_time_s"]), "end_time_s")
+            if end < start:
+                raise CorrectionError("hypothesis end_time_s must be >= start_time_s")
+            target["start_time_s"] = start
+            target["end_time_s"] = end
+            changes.append({
+                "kind": "hypothesis_window",
+                "hypothesis_id": hypothesis_id,
+                "after": {"start_time_s": start, "end_time_s": end},
+            })
+        if not changes:
+            raise CorrectionError("hypothesis update did not change any supported field")
+        return updated, copy.deepcopy(metadata), changes
+
+    if kind in ("remove_hypothesis", "hypothesis_remove"):
+        updated = copy.deepcopy(envelope)
+        hypothesis_id = correction.get("hypothesis_id") or correction.get("event_id")
+        if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
+            raise CorrectionError("remove_hypothesis requires hypothesis_id")
+        hypotheses = updated.get("world_model", {}).get("event_hypotheses", [])
+        target = next((item for item in hypotheses if item.get("id") == hypothesis_id), None)
+        if target is None:
+            raise CorrectionError(f"unknown hypothesis_id {hypothesis_id!r}")
+        updated["world_model"]["event_hypotheses"] = [
+            item for item in hypotheses if item.get("id") != hypothesis_id
+        ]
+        return updated, copy.deepcopy(metadata), [{
+            "kind": "hypothesis_removed",
+            "hypothesis_id": hypothesis_id,
+            "before": copy.deepcopy(target),
+        }]
+
     raise CorrectionError(f"unsupported correction kind: {kind}")
 
 

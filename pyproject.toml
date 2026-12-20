@@ -26,6 +26,10 @@ lenslab-bench = "lenslab_eval.real_footage:main"
 lenslab-pipeline = "lenslab_pipeline.cli:main"
 lenslab-domains = "lenslab_domains.__main__:main"
 lenslab-validate-real = "lenslab_eval.real_data:main"
+lenslab-regression-check = "lenslab_eval.regression:main"
+lenslab-validate-corpus = "lenslab_eval.corpus:main"
+lenslab-validate-fusion = "lenslab_eval.cross_modal:main"
+lenslab-validate-experiments = "lenslab_eval.experiment_report:main"
 
 [tool.setuptools.packages.find]
 include = ["lenslab_video*", "lenslab_api*", "lenslab_eval*", "lenslab_pipeline*", "lenslab_analysis*", "lenslab_domains*"]

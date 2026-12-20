@@ -83,7 +83,23 @@ with `parameters.x_column` / `y_column` (names or zero-based indices).
 | **Physics** | `oscillation` | Golden-section-refined least-squares sinusoid periodogram for dominant period/frequency with periodogram-curvature Student-t intervals; distance-filtered peak events; logarithmic-decrement damping estimate and mixed-mode warnings. | Single dominant sinusoid model; multi-mode/forced waveforms bias period/damping intervals; noise/aliasing affect peaks. |
 | **Astronomy** | `periodicity` | Vectorized least-squares sinusoid periodogram over uneven sampling; parabolic peak refinement; residual-bootstrap period interval. | Single sinusoid only; no false-alarm probability/red-noise test; cadence aliases require validation. |
 | **Materials** | `stress_strain` | Linear elastic slope (Young's modulus), intercept, R² with intervals inside a caller-selected strain window. | No automatic yield detection; plasticity/fracture/unit consistency are caller responsibilities. |
+| **Earth** | `seasonal_trend` | Linear trend plus fixed-period sinusoidal harmonic via OLS; slope/intercept/amplitude/phase with Student-t/delta-method intervals; residual R² and model coefficients. | Assumes one fixed period and strictly linear trend; cannot model regime shifts, varying seasonal amplitude, or autocorrelated residuals. |
+| **Neuroscience** | `spike_rate` | Robust median/MAD threshold (or explicit threshold) upward-crossing detection with hysteresis; spike events; firing rate with Poisson-normal interval; mean ISI and ISI CV. | Threshold-dependent detection; one event per contiguous burst; not spike sorting/deconvolution; Poisson stationarity assumption; time unit ms/s handled explicitly. |
 | **Mechanics** | video pipeline | `/v1/analyses`, `/v1/pipeline`, `/v1/pipeline-jobs`: observations → Rust measurement kernel → bounce hypotheses → arcs → derived physics → advice/artifacts. | Single-candidate bounce detector; planar scale calibration; multi-object identity heuristic. |
+
+## Model comparison
+
+`POST /v1/models/compare` (and `lenslab_analysis.model_selection.compare_models`)
+fits `linear`, `quadratic`, `exponential`, `power_law`, and `sinusoid` candidate
+models to one x/y series. Each fitted model reports parameters, SSE/RMSE/MAE/R²,
+residual series and summary, worst residual location, lag-1 residual
+autocorrelation, assumptions, and limitations. Models are ranked by AICc when
+valid (otherwise AIC) with AIC/AICc/BIC deltas and normalized weights; a
+`bic_ranking` is also returned. Models with inapplicable domains (for example
+power law with non-positive x/y) are reported as `not_applicable` with reasons,
+never silently dropped. Information criteria compare relative fit only; the
+best model is not proof of mechanism, and parameter/prediction intervals are not
+propagated by this comparison endpoint.
 
 ## Example: chemistry spectrum via HTTP
 
@@ -119,9 +135,10 @@ lenslab-domains analyze biology growth --csv growth.csv \
 5. Add tests for: exact recovery on synthetic ground truth, uncertainty
    containment, indeterminate/failure cases, CSV column selection, API
    validation, and at least one limitation/assumption assertion.
-6. Record the model equation and parameter estimates in `models`; future model
-   comparison should compare candidate `models` in one result rather than
-   silently replacing evidence.
+6. Record the model equation and parameter estimates in `models`; cross-model
+   comparison is available separately via `POST /v1/models/compare` so candidate
+   models are ranked with residual diagnostics and information criteria rather
+   than silently replacing evidence.
 
 ## Open-source ecosystem to integrate next
 

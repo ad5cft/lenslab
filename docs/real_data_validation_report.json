@@ -1,7 +1,14 @@
 {
   "schema_version": 1,
   "report_kind": "real_data_validation",
-  "generated_at_utc": "2026-12-20T04:53:10.078169+00:00",
+  "generated_at_utc": "2026-12-20T06:06:05.870420+00:00",
+  "versions": {
+    "python": "3.15.2",
+    "platform": "Linux-7.3.8-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "numpy": "2.5.5",
+    "opencv": "4.14.0",
+    "lenslab": "0.3.0"
+  },
   "cache_directory": "/home/von/Projects/lenslab/var/real-data",
   "sources": {
     "Rdatasets": {
@@ -40,7 +47,7 @@
       "note": "Real-world video clips for decode/tracking robustness and juggle smoke benchmark."
     }
   },
-  "elapsed_s": 58.593,
+  "elapsed_s": 35.671,
   "summary": {
     "checks_passed": 26,
     "checks_total": 26,
@@ -295,7 +302,7 @@
       "spectra": 196,
       "processed": 196,
       "failures": 0,
-      "elapsed_s": 4.196
+      "elapsed_s": 2.126
     },
     {
       "name": "chemistry_real_peak_fit_consistency",

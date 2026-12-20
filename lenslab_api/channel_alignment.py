@@ -101,6 +101,12 @@ def align_channel_spec(
     except (TypeError, ValueError) as error:
         raise ChannelError("max_skew_s must be a number") from error
 
+    interpolation = str(channel.get("interpolation", "nearest"))
+    try:
+        clock_offset = float(channel.get("clock_offset_s", 0.0))
+    except (TypeError, ValueError) as error:
+        raise ChannelError("clock_offset_s must be a number") from error
+
     channel_type = channel.get("type")
     audio_id = channel.get("audio_id")
     if audio_id is not None or channel_type in ("audio", "audio_wav", "wav"):
@@ -121,7 +127,14 @@ def align_channel_spec(
         except (AudioError, OSError, TypeError, ValueError) as error:
             raise ChannelError(str(error)) from error
         name = str(channel.get("name") or record.get("original_filename") or "audio")
-        aligned = align_channels(timestamps, series, name=name, max_skew_s=max_skew)
+        aligned = align_channels(
+            timestamps,
+            series,
+            name=name,
+            max_skew_s=max_skew,
+            interpolation=interpolation,
+            clock_offset_s=clock_offset,
+        )
         payload = aligned.to_dict()
         payload["source"] = {
             "type": "audio_wav",
@@ -142,8 +155,61 @@ def align_channel_spec(
         channel.get("series"),
         name=str(channel.get("name", "sensor")),
         max_skew_s=max_skew,
+        interpolation=interpolation,
+        clock_offset_s=clock_offset,
     )
     return aligned.to_dict(), list(aligned.warnings)
 
 
-__all__ = ["align_channel_spec"]
+def resolve_channel_for_fusion(
+    channel: Any,
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """Resolve an inline series or stored WAV audio channel for fusion.
+
+    Returns ``(name, series, source_metadata)`` without collapsing the source
+    provenance; callers preserve source metadata in fusion reports.
+    """
+    if not isinstance(channel, dict):
+        raise ChannelError("channel must be an object")
+    channel_type = channel.get("type")
+    audio_id = channel.get("audio_id")
+    if audio_id is not None or channel_type in ("audio", "audio_wav", "wav"):
+        if not isinstance(audio_id, str) or not audio_id.strip():
+            raise ChannelError("audio channel requires audio_id")
+        record = load_audio_record(audio_id)
+        if record is None:
+            raise ChannelError(f"unknown audio_id {audio_id!r}")
+        try:
+            path = resolve_audio_path(record)
+        except AudioLookupError as error:
+            raise ChannelError(str(error)) from error
+        try:
+            window_s = float(channel.get("window_s", 0.02))
+            hop_s = channel.get("hop_s")
+            hop_value = None if hop_s is None else float(hop_s)
+            metadata, series = wav_envelope(path, window_s=window_s, hop_s=hop_value)
+        except (AudioError, OSError, TypeError, ValueError) as error:
+            raise ChannelError(str(error)) from error
+        name = str(channel.get("name") or record.get("original_filename") or "audio")
+        source = {
+            "type": "audio_wav",
+            "audio_id": audio_id,
+            "sample_rate": metadata["sample_rate"],
+            "channels": metadata["channels"],
+            "window_s": metadata["window_s"],
+            "hop_s": metadata["hop_s"],
+            "envelope_points": metadata["envelope_points"],
+            "unit": str(channel.get("unit") or "normalized_rms_amplitude"),
+        }
+        return name, series, source
+    if "series" not in channel:
+        raise ChannelError("channel requires 'series' or an audio_id")
+    source = {
+        "type": "inline_series",
+        "unit": str(channel.get("unit") or "source_units"),
+        "clock_offset_s": float(channel.get("clock_offset_s", 0.0)),
+    }
+    return str(channel.get("name", "sensor")), channel["series"], source
+
+
+__all__ = ["align_channel_spec", "resolve_channel_for_fusion"]

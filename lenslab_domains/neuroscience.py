@@ -1,0 +1,307 @@
+"""Neuroscience domain: threshold-crossing spike detection and firing statistics.
+
+This module provides a transparent baseline for extracellular voltage or
+calcium-indicator traces: robust baseline/threshold estimation, upward
+threshold-crossing event detection, firing rate with a Poisson normal
+approximation, and inter-spike-interval statistics. It is not a spike-sorting
+or deconvolution algorithm and does not claim single-unit isolation.
+"""
+
+from __future__ import annotations
+
+import math
+from statistics import NormalDist
+from typing import Any
+
+import numpy as np
+
+from .base import (
+    DomainError,
+    build_domain_result,
+    make_measurement,
+    not_quantified,
+    quantified,
+    resolve_xy,
+)
+
+TIME_ALIASES = ["time_s", "time_ms", "time", "t", "seconds", "ms", "x"]
+SIGNAL_ALIASES = [
+    "voltage_mv", "voltage", "membrane_potential", "fluorescence", "df_f",
+    "dfof", "calcium", "signal", "amplitude", "y",
+]
+
+
+def analyze_spike_rate(
+    input_spec: Any,
+    *,
+    analysis_id: str,
+    parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    parameters = parameters or {}
+    xs, ys, x_label, y_label = resolve_xy(
+        input_spec, parameters, x_aliases=TIME_ALIASES, y_aliases=SIGNAL_ALIASES
+    )
+    if len(xs) < 5:
+        raise DomainError("spike_rate analysis requires at least five observations")
+    confidence_level = float(parameters.get("confidence_level", 0.95))
+    if not 0.0 < confidence_level < 1.0:
+        raise DomainError("confidence_level must be strictly between 0 and 1")
+    time_unit = str(parameters.get("time_unit") or "").strip().lower()
+    if not time_unit:
+        lowered = x_label.strip().lower()
+        time_unit = "ms" if lowered in ("ms", "time_ms", "milliseconds") or lowered.endswith("_ms") else "s"
+    if time_unit not in ("s", "ms"):
+        raise DomainError("time_unit must be 's' or 'ms'")
+    scale = 0.001 if time_unit == "ms" else 1.0
+    times = [value * scale for value in xs]
+    x_label_seconds = "time_s"
+    order = sorted(range(len(times)), key=lambda index: times[index])
+    times = [times[index] for index in order]
+    ys = [ys[index] for index in order]
+    if any(second <= first for first, second in zip(times, times[1:])):
+        raise DomainError("spike_rate time values must be strictly increasing")
+    duration = times[-1] - times[0]
+    if duration <= 0.0:
+        raise DomainError("spike_rate requires a positive time span")
+    values = np.asarray(ys, dtype=np.float64)
+    baseline = float(np.median(values))
+    deviations = np.abs(values - baseline)
+    mad = float(np.median(deviations))
+    robust_sigma = 1.4826 * mad
+    if robust_sigma <= 0.0:
+        standard_deviation = float(np.std(values))
+        if standard_deviation <= 0.0:
+            raise DomainError("signal is constant; spike threshold cannot be determined")
+        robust_sigma = standard_deviation
+    threshold_parameter = parameters.get("threshold")
+    if threshold_parameter is not None:
+        threshold = float(threshold_parameter)
+        if not math.isfinite(threshold):
+            raise DomainError("threshold must be finite")
+        threshold_method = "user_supplied_threshold"
+    else:
+        threshold_sigma = float(parameters.get("threshold_sigma", 4.5))
+        if not math.isfinite(threshold_sigma) or threshold_sigma <= 0.0:
+            raise DomainError("threshold_sigma must be positive and finite")
+        threshold = baseline + threshold_sigma * robust_sigma
+        threshold_method = f"robust_baseline_plus_{threshold_sigma:g}_sigma_mad"
+    min_interval_s = float(parameters.get("min_interval_s", 0.0))
+    if not math.isfinite(min_interval_s) or min_interval_s < 0.0:
+        raise DomainError("min_interval_s must be finite and non-negative")
+
+    # Upward threshold crossings with a lower re-arm threshold (hysteresis) so
+    # a single noisy burst is not split into multiple events.
+    rearm_threshold = (
+        baseline + 0.5 * (threshold - baseline) if threshold > baseline else threshold
+    )
+    candidates: list[dict[str, Any]] = []
+    index = 1
+    count = len(times)
+    while index < count:
+        if ys[index - 1] <= threshold < ys[index]:
+            crossing_index = index
+            peak_index = index
+            cursor = index
+            while cursor < count and ys[cursor] > rearm_threshold:
+                if ys[cursor] > ys[peak_index]:
+                    peak_index = cursor
+                cursor += 1
+            candidates.append({
+                "peak_index": peak_index,
+                "crossing_index": crossing_index,
+                "time_s": float(times[peak_index]),
+                "peak_value": float(ys[peak_index]),
+                "crossing_time_s": float(
+                    times[crossing_index - 1]
+                    + (threshold - ys[crossing_index - 1])
+                    / max(ys[crossing_index] - ys[crossing_index - 1], 1e-12)
+                    * (times[crossing_index] - times[crossing_index - 1])
+                ),
+            })
+            index = cursor
+            continue
+        index += 1
+    spikes: list[dict[str, Any]] = []
+    for candidate in sorted(candidates, key=lambda item: item["time_s"]):
+        if spikes and candidate["time_s"] - spikes[-1]["time_s"] < min_interval_s:
+            if candidate["peak_value"] > spikes[-1]["peak_value"]:
+                spikes[-1] = candidate
+            continue
+        spikes.append(candidate)
+    spike_count = len(spikes)
+    firing_rate = spike_count / duration
+    z_value = NormalDist().inv_cdf(0.5 + 0.5 * confidence_level)
+    if spike_count > 0:
+        rate_half_width = float(z_value * math.sqrt(spike_count) / duration)
+        rate_status = quantified(
+            "poisson_normal_approximation",
+            confidence_level,
+            [
+                "spike counts follow a stationary Poisson process over the observation window",
+                "detections are complete above the fixed threshold (no false positives/negatives)",
+                "intervals use a normal approximation to the Poisson rate",
+            ],
+        )
+    else:
+        rate_half_width = None
+        rate_status = not_quantified(
+            "zero spikes observed; Poisson upper confidence limit is not reported by the normal approximation"
+        )
+    inter_spike_intervals = [
+        later["time_s"] - earlier["time_s"] for earlier, later in zip(spikes, spikes[1:])
+    ]
+    mean_isi = sum(inter_spike_intervals) / len(inter_spike_intervals) if inter_spike_intervals else None
+    mean_isi_half_width = None
+    if len(inter_spike_intervals) >= 2 and mean_isi is not None:
+        variance = sum((value - mean_isi) ** 2 for value in inter_spike_intervals) / (
+            len(inter_spike_intervals) - 1
+        )
+        isi_from_t = _student_t_critical(1.0 - confidence_level, len(inter_spike_intervals) - 1)
+        mean_isi_half_width = float(isi_from_t * math.sqrt(variance / len(inter_spike_intervals)))
+    isi_cv = None
+    if len(inter_spike_intervals) >= 2 and mean_isi is not None and mean_isi > 0.0:
+        variance = sum((value - mean_isi) ** 2 for value in inter_spike_intervals) / len(
+            inter_spike_intervals
+        )
+        isi_cv = math.sqrt(variance) / mean_isi
+    observations = [f"obs-{index}" for index in range(count)]
+    events: list[dict[str, Any]] = []
+    for number, spike in enumerate(spikes, start=1):
+        peak = int(spike["peak_index"])
+        local = observations[max(0, peak - 1): min(count, peak + 2)]
+        events.append({
+            "id": f"spike-{number}",
+            "event_type": "spike",
+            "time": spike["time_s"],
+            "crossing_time_s": spike["crossing_time_s"],
+            "peak_value": spike["peak_value"],
+            "threshold": threshold,
+            "event_status": "provisional",
+            "confidence": None,
+            "confidence_basis": None,
+            "evidence_observation_ids": local,
+        })
+    warnings: list[str] = []
+    if spike_count == 0:
+        warnings.append(
+            "no upward threshold crossings detected; zero firing rate depends on the chosen threshold"
+        )
+    if spike_count > 0 and spike_count < 5:
+        warnings.append(
+            f"only {spike_count} spike event(s) detected; rate interval and ISI statistics are unstable"
+        )
+    if count < 10:
+        warnings.append("short trace; firing-rate stationarity is not testable")
+    measurements = [
+        make_measurement(
+            "spike-count", "neuroscience.spike_count", [float(spike_count)],
+            uncertainty_status=not_quantified("detected event count is threshold-dependent, not a sampled continuous quantity"),
+            unit="events", method=threshold_method,
+            evidence_ids=observations,
+            limitations=[
+                "count depends on threshold, sampling rate, and minimum-interval setting",
+                "one event is assigned to each contiguous supra-threshold interval",
+            ],
+        ),
+        make_measurement(
+            "firing-rate", "neuroscience.firing_rate", [float(firing_rate)],
+            uncertainty=[rate_half_width] if rate_half_width is not None else None,
+            uncertainty_status=rate_status,
+            unit="Hz", method="threshold_crossing_count_over_duration_poisson_normal",
+            evidence_ids=observations,
+            limitations=[
+                "assumes stationary Poisson firing and complete detection above threshold",
+                "normal approximation is poor for very small spike counts",
+                "threshold-dependent detection; no spike sorting or deconvolution is performed",
+            ],
+        ),
+    ]
+    if mean_isi is not None:
+        measurements.append(make_measurement(
+            "mean-isi", "neuroscience.mean_inter_spike_interval", [float(mean_isi)],
+            uncertainty=[mean_isi_half_width] if mean_isi_half_width is not None else None,
+            uncertainty_status=(
+                quantified(
+                    "student_t_interval_over_inter_spike_intervals", confidence_level,
+                    ["consecutive inter-spike intervals are independent and identically distributed"],
+                )
+                if mean_isi_half_width is not None else
+                not_quantified("at least two inter-spike intervals are required for an interval")
+            ),
+            unit="s", method="difference_of_consecutive_detected_spike_times",
+            evidence_ids=observations,
+            limitations=["event times are peak-sample times on the input sampling grid"],
+        ))
+        measurements.append(make_measurement(
+            "isi-cv", "neuroscience.isi_coefficient_of_variation", [float(isi_cv)] if isi_cv is not None else None,
+            uncertainty_status=not_quantified("ISI coefficient of variation is descriptive without a sampling interval here"),
+            unit="dimensionless", method="population_std_over_mean_isi",
+            evidence_ids=observations,
+            limitations=["small spike counts bias ISI CV downward/upward; no confidence interval is reported"],
+        ))
+    else:
+        measurements.append(make_measurement(
+            "mean-isi", "neuroscience.mean_inter_spike_interval", None,
+            uncertainty_status=not_quantified("fewer than two spikes detected"),
+            unit="s", method="difference_of_consecutive_detected_spike_times",
+            evidence_ids=observations,
+            limitations=["inter-spike intervals require at least two detected spikes"],
+        ))
+        measurements.append(make_measurement(
+            "isi-cv", "neuroscience.isi_coefficient_of_variation", None,
+            uncertainty_status=not_quantified("fewer than two spikes detected"),
+            unit="dimensionless", method="population_std_over_mean_isi",
+            evidence_ids=observations,
+            limitations=["inter-spike interval variability requires at least two detected spikes"],
+        ))
+    return build_domain_result(
+        analysis_id=analysis_id,
+        domain="neuroscience",
+        operation="spike_rate",
+        x=times,
+        y=ys,
+        x_label=x_label_seconds,
+        y_label=y_label,
+        parameters={**parameters, "time_unit": time_unit, "resolved_threshold": threshold},
+        measurements=measurements,
+        models=[{
+            "model": "threshold_crossing_spike_detector",
+            "baseline": baseline,
+            "robust_sigma_mad": robust_sigma,
+            "threshold": threshold,
+            "threshold_method": threshold_method,
+            "min_interval_s": min_interval_s,
+            "duration_s": duration,
+            "spike_count": spike_count,
+            "firing_rate_hz": firing_rate,
+            "mean_isi_s": mean_isi,
+            "isi_cv": isi_cv,
+            "observation_count": count,
+            "nominal_sampling_interval_s": (
+                float(np.median(np.diff(np.asarray(times, dtype=np.float64))))
+                if count > 1 else None
+            ),
+            "confidence_level": confidence_level,
+        }],
+        events=events,
+        warnings=warnings,
+        limitations=[
+            "threshold-crossing detection is sensitive to baseline drift, noise, and threshold choice",
+            "a calcium indicator/voltage trace is not ground-truth single-unit spiking; deconvolution/sorting are out of scope",
+            "firing-rate interval assumes stationary Poisson counts; bursty/refractory dynamics violate this",
+            "time_unit inference defaults to seconds unless ms is explicit in parameters or column label",
+        ],
+        provenance={"estimator": "mad_threshold_upward_crossings", "time_unit": time_unit},
+    )
+
+
+def _student_t_critical(alpha: float, degrees_of_freedom: int) -> float:
+    from lenslab_api.kernel import KernelError, _t_critical_two_sided
+
+    try:
+        return _t_critical_two_sided(alpha, float(degrees_of_freedom))
+    except KernelError as error:
+        raise DomainError(str(error)) from error
+
+
+__all__ = ["SIGNAL_ALIASES", "TIME_ALIASES", "analyze_spike_rate"]

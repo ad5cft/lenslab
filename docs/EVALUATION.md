@@ -50,16 +50,25 @@ runs a 300-trial Monte Carlo check that nominal 95% Student-t intervals cover
 roughly 95% of true slopes (`0.88 < coverage < 0.99`) for Gaussian noise.
 
 Coverage being near nominal validates the *statistical* interval under the OLS
-independence assumption only. It does not validate against correlated tracking
-error, timing jitter, or calibration error.
+independence assumption only. `lenslab_analysis.uncertainty.propagate_error_budget`
+and `POST /v1/uncertainties/propagate` add first-order systematic components
+(calibration scale, timing, AR(1) correlated tracking) in quadrature on request;
+the validation corpus injects a 3% calibration scale error and checks empirical
+coverage of the combined budget (`docs/validation_corpus_report.json`:
+0.9375 combined vs 0.5125 statistical-only over 80 seeded trials). Nonlinear
+misspecification and cross-axis covariance remain outside this model.
 
 ## Calibration error
 
-The kernel reports calibration uncertainty as not propagated. The report
-therefore includes `calibration_error_analysis`: with a uniform planar scale
-calibration, a 5% reference-length error produces exactly a 5% bias in metric
-velocity (`relative_velocity_error = 0.05`). Any future calibration-uncertainty
-propagation must reproduce this linear result.
+The kernel does not automatically propagate calibration uncertainty into its
+statistical intervals. The synthetic report includes
+`calibration_error_analysis`: with a uniform planar scale calibration, a 5%
+reference-length error produces exactly a 5% bias in metric velocity
+(`relative_velocity_error = 0.05`). The error-budget endpoint propagates a
+stated relative calibration uncertainty as a first-order normal component
+(`critical_value * relative_uncertainty * |value|`), which reproduces that
+linear sensitivity and combines with residual statistical intervals in
+quadrature.
 
 ## Codec-aware rendered ground-truth benchmark
 
@@ -105,6 +114,31 @@ nearest-timestamp matched position errors (RMSE/MAE/max/p95/bias/coverage),
 relative errors for supplied metrics, nearest event-time error, and explicit
 limitations. Results are only as trustworthy as the supplied annotations and
 do not constitute a general accuracy claim.
+
+## Validation corpus, regression tracking, cross-modal, and planning reports
+
+- `lenslab-validate-corpus` (`python -m lenslab_eval.corpus`) runs the
+  perturbation validation corpus: synthetic kinematics plus rendered blur,
+  sinusoidal camera motion, and occlusion clips, and Monte Carlo error-budget
+  coverage with injected calibration scale error. Committed result:
+  [`validation_corpus_report.json`](validation_corpus_report.json) (8/8 checks,
+  13 cases; combined budget coverage 0.9375 vs statistical-only 0.5125).
+- `lenslab-validate-fusion` (`python -m lenslab_eval.cross_modal`) measures
+  video-only vs fused event-time error against known bounce times and verifies
+  conflict exposure. Committed result:
+  [`cross_modal_fusion_report.json`](cross_modal_fusion_report.json) (3/3 checks;
+  mean abs error 0.0250 s → 0.0000 s; shifted-channel scenario exposes 2
+  conflicts).
+- `lenslab-validate-experiments` (`python -m lenslab_eval.experiment_report`)
+  validates D-optimal sampling prospectively against random sampling for linear
+  and quadratic models. Committed result:
+  [`experiment_planning_report.json`](experiment_planning_report.json) (6/6
+  checks).
+- `lenslab-regression-check --baseline old.json --current new.json` compares
+  report numeric metrics with direction-aware regression classification and
+  exits non-zero on regressions. Reports include `versions` runtime metadata.
+- `docs/ROADMAP_COMPLETION.md` maps every Stage 3–7 requirement to code, tests,
+  and reports, with honest remaining limits.
 
 ## Real-data multi-domain validation
 

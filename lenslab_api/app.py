@@ -66,7 +66,7 @@ from .audio_store import (
     resolve_audio_path,
     write_audio_metadata,
 )
-from .channel_alignment import align_channel_spec
+from .channel_alignment import align_channel_spec, resolve_channel_for_fusion
 from .config import (
     api_key as configured_api_key,
     atomic_write_text,
@@ -88,10 +88,22 @@ from .jobs import JobError, JobRecord, JobStore, analyze_request, start_job_thre
 from .kernel import KernelError, find_kernel_binary, parse_csv
 from .routes import VideoLookupError, load_video_record as load_video_record_from_disk, resolve_video_path
 from .service import _validate_calibration, execute_analysis, summarize_result
-from .world import build_world_view, evidence_lookup, query_world
+from .world import build_world_graph, build_world_view, evidence_lookup, query_world
 from .world_store import WorldConflict, WorldNotFound, WorldStore, WorldStoreError
 from .video_probe import VideoProbeError, probe_video
-from lenslab_analysis import build_advice
+from lenslab_analysis import (
+    ExperimentError,
+    FusionError,
+    ModelSelectionError,
+    UncertaintyError,
+    build_advice,
+    compare_models,
+    fuse_events,
+    plan_from_payload,
+    propagate_error_budget,
+    resolve_model_input,
+    run_prospective_validation,
+)
 from lenslab_domains import DomainError, analyze_domain, describe_domains
 from lenslab_domains.registry import OPERATIONS
 from lenslab_video.audio import AudioError, probe_wav, wav_envelope
@@ -183,6 +195,9 @@ def create_app(
         "corrections_total": 0,
         "audio_uploads_total": 0,
         "domain_analyses_total": 0,
+        "model_comparisons_total": 0,
+        "experiment_plans_total": 0,
+        "experiment_validations_total": 0,
     }
     metrics_lock = threading.Lock()
 
@@ -351,6 +366,15 @@ def create_app(
             "# HELP lenslab_domain_analyses_total Scientific domain analyses.",
             "# TYPE lenslab_domain_analyses_total counter",
             f"lenslab_domain_analyses_total {snapshot.get('domain_analyses_total', 0)}",
+            "# HELP lenslab_model_comparisons_total Candidate model comparisons.",
+            "# TYPE lenslab_model_comparisons_total counter",
+            f"lenslab_model_comparisons_total {snapshot.get('model_comparisons_total', 0)}",
+            "# HELP lenslab_experiment_plans_total Experiment planning requests.",
+            "# TYPE lenslab_experiment_plans_total counter",
+            f"lenslab_experiment_plans_total {snapshot.get('experiment_plans_total', 0)}",
+            "# HELP lenslab_experiment_validations_total Prospective experiment validations.",
+            "# TYPE lenslab_experiment_validations_total counter",
+            f"lenslab_experiment_validations_total {snapshot.get('experiment_validations_total', 0)}",
         ]
         for status, count in sorted(statuses.items()):
             lines.append(f'lenslab_http_responses_total{{status="{status}"}} {count}')
@@ -1328,6 +1352,82 @@ def create_app(
         return {"deleted": True, "audio_id": audio_id}
 
     # ------------------------------------------------------------------
+    # Cross-channel alignment and fusion endpoints.
+    # ------------------------------------------------------------------
+    def envelope_from_fusion_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        envelope = payload.get("result")
+        if envelope is None and isinstance(payload.get("analysis_id"), str):
+            envelope = world_or_404(str(payload["analysis_id"]))["result"]
+        if envelope is None and isinstance(payload.get("world_model"), dict):
+            envelope = payload
+        if not isinstance(envelope, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "request requires a result envelope or analysis_id",
+                    }
+                },
+            )
+        return envelope
+
+    @app.post("/v1/channels/align")
+    def align_channel_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        envelope = envelope_from_fusion_payload(payload)
+        channel = payload.get("align_channel", payload.get("channel"))
+        try:
+            alignment, warnings = align_channel_spec(channel, envelope)
+        except (ChannelError, TypeError, ValueError, AudioError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+        return {"schema_version": 1, "analysis_id": envelope.get("analysis_id"),
+                "alignment": alignment, "warnings": warnings}
+
+    @app.post("/v1/channels/fuse")
+    def fuse_channel_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        envelope = envelope_from_fusion_payload(payload)
+        channel = payload.get("channel")
+        try:
+            name, series, source = resolve_channel_for_fusion(channel)
+        except (ChannelError, AudioError, OSError, TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": str(error)}},
+            ) from error
+        options = dict(payload.get("parameters") or {}) if isinstance(payload.get("parameters"), dict) else {}
+        for key in (
+            "max_skew_s", "tolerance_s", "onset_threshold_fraction",
+            "min_onset_separation_s", "min_prominence_fraction", "interpolation",
+            "clock_offset_s", "estimate_offset", "max_abs_offset_s", "offset_step_s",
+        ):
+            if key in payload:
+                options[key] = payload[key]
+            elif isinstance(channel, dict) and key in channel and key not in options:
+                options[key] = channel[key]
+        try:
+            report = fuse_events(envelope, series, name=name, **options)
+        except (FusionError, TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "fusion_error", "message": str(error)}},
+            ) from error
+        report["channel"]["source"] = source
+        return report
+
+    # ------------------------------------------------------------------
     # World-state store, revisions, corrections, queries, advice.
     # ------------------------------------------------------------------
     def world_or_404(analysis_id: str) -> dict[str, Any]:
@@ -1385,7 +1485,12 @@ def create_app(
         limit = max(1, min(limit, 200))
         offset = max(offset, 0)
         worlds = app.state.world_store.list_analyses(limit, offset)
-        return {"schema_version": 1, "count": len(worlds), "worlds": worlds}
+        return {
+            "schema_version": 1,
+            "store_schema_version": app.state.world_store.schema_version,
+            "count": len(worlds),
+            "worlds": worlds,
+        }
 
     @app.get("/v1/worlds/{analysis_id}")
     def get_world(analysis_id: str) -> dict[str, Any]:
@@ -1399,6 +1504,64 @@ def create_app(
                 detail={"error": {"code": "world_not_found", "message": f"unknown world {analysis_id!r}"}},
             )
         return {"deleted": True, "analysis_id": analysis_id}
+
+    @app.get("/v1/worlds/{analysis_id}/entities")
+    def world_entities_endpoint(analysis_id: str) -> dict[str, Any]:
+        try:
+            entities = app.state.world_store.world_entities(analysis_id)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_not_found", "message": str(error)}},
+            ) from error
+        return {
+            "schema_version": 1,
+            "analysis_id": analysis_id,
+            "count": len(entities),
+            "entities": entities,
+        }
+
+    @app.post("/v1/worlds/{analysis_id}/entities/resolve")
+    def resolve_world_entities_endpoint(analysis_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        mappings = payload.get("mappings") if isinstance(payload, dict) else None
+        try:
+            return app.state.world_store.register_world_entities(analysis_id, mappings)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_or_entity_not_found", "message": str(error)}},
+            ) from error
+        except WorldConflict as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "entity_conflict", "message": str(error)}},
+            ) from error
+        except (WorldStoreError, ValueError, TypeError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "entity_error", "message": str(error)}},
+            ) from error
+
+    @app.get("/v1/worlds/{analysis_id}/graph")
+    def world_graph_endpoint(analysis_id: str, revision: int | None = None) -> dict[str, Any]:
+        try:
+            if revision is not None:
+                envelope = app.state.world_store.get_revision(
+                    analysis_id, revision, include_result=True
+                )["result"]
+            else:
+                envelope = world_or_404(analysis_id)["result"]
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "world_not_found", "message": str(error)}},
+            ) from error
+        graph = build_world_graph(envelope)
+        return {
+            **graph,
+            "analysis_id": analysis_id,
+            "revision": revision,
+        }
 
     @app.get("/v1/worlds/{analysis_id}/revisions")
     def world_revisions(analysis_id: str) -> dict[str, Any]:
@@ -1420,6 +1583,99 @@ def create_app(
                 status_code=404,
                 detail={"error": {"code": "revision_not_found", "message": str(error)}},
             ) from error
+
+    # ------------------------------------------------------------------
+    # Entity-resolution catalog (cross-world canonical entities and aliases).
+    # ------------------------------------------------------------------
+    @app.get("/v1/entities")
+    def list_entities(limit: int = 100, offset: int = 0) -> dict[str, Any]:
+        limit = max(1, min(limit, 500))
+        offset = max(offset, 0)
+        entities = app.state.world_store.list_entities(limit, offset)
+        return {"schema_version": 1, "count": len(entities), "entities": entities}
+
+    @app.post("/v1/entities", status_code=201)
+    def create_entity(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "entity_error", "message": "request body must be a JSON object"}},
+            )
+        try:
+            entity = app.state.world_store.upsert_entity(
+                payload.get("canonical_id"),
+                entity_type=str(payload.get("entity_type") or "entity"),
+                label=payload.get("label"),
+                aliases=payload.get("aliases"),
+                metadata=payload.get("metadata"),
+                source="api",
+            )
+        except WorldConflict as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "entity_conflict", "message": str(error)}},
+            ) from error
+        except (ValueError, TypeError, WorldStoreError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "entity_error", "message": str(error)}},
+            ) from error
+        return entity
+
+    @app.post("/v1/entities/resolve")
+    def resolve_entity_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        reference = payload.get("reference") if isinstance(payload, dict) else None
+        try:
+            return app.state.world_store.resolve_entity(reference)
+        except (WorldNotFound, ValueError) as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "entity_not_found", "message": str(error)}},
+            ) from error
+
+    @app.get("/v1/entities/{canonical_id}")
+    def get_entity_endpoint(canonical_id: str) -> dict[str, Any]:
+        try:
+            return app.state.world_store.get_entity(canonical_id)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "entity_not_found", "message": str(error)}},
+            ) from error
+
+    @app.patch("/v1/entities/{canonical_id}")
+    def update_entity_endpoint(canonical_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return app.state.world_store.update_entity(canonical_id, payload)
+        except WorldNotFound as error:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"code": "entity_not_found", "message": str(error)}},
+            ) from error
+        except WorldConflict as error:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": {"code": "entity_conflict", "message": str(error)}},
+            ) from error
+        except (ValueError, TypeError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "entity_error", "message": str(error)}},
+            ) from error
+
+    @app.delete("/v1/entities/{canonical_id}")
+    def delete_entity_endpoint(canonical_id: str) -> dict[str, Any]:
+        if not app.state.world_store.delete_entity(canonical_id):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "code": "entity_not_found",
+                        "message": f"unknown entity {canonical_id!r}",
+                    }
+                },
+            )
+        return {"deleted": True, "canonical_id": canonical_id}
 
     @app.post("/v1/worlds/{analysis_id}/corrections")
     def correct_world(analysis_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1488,6 +1744,71 @@ def create_app(
         record = world_or_404(analysis_id)
         return build_advice(record["result"])
 
+    @app.get("/v1/worlds/{analysis_id}/uncertainty-budget")
+    def world_uncertainty_budget(
+        analysis_id: str,
+        calibration_relative_uncertainty: float = 0.0,
+        timing_uncertainty_s: float = 0.0,
+        tracking_position_uncertainty: float = 0.0,
+        tracking_correlation_time_s: float = 0.0,
+        confidence_level: float = 0.95,
+    ) -> dict[str, Any]:
+        record = world_or_404(analysis_id)
+        try:
+            return propagate_error_budget(
+                record["result"],
+                calibration_relative_uncertainty=calibration_relative_uncertainty,
+                timing_uncertainty_s=timing_uncertainty_s,
+                tracking_position_uncertainty=tracking_position_uncertainty,
+                tracking_correlation_time_s=tracking_correlation_time_s,
+                confidence_level=confidence_level,
+            )
+        except UncertaintyError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "uncertainty_error", "message": str(error)}},
+            ) from error
+
+    @app.post("/v1/uncertainties/propagate")
+    def uncertainty_propagate(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        envelope = payload.get("result")
+        if envelope is None and isinstance(payload.get("analysis_id"), str):
+            envelope = world_or_404(str(payload["analysis_id"]))["result"]
+        if envelope is None and isinstance(payload.get("world_model"), dict):
+            envelope = payload
+        if not isinstance(envelope, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "uncertainty propagation requires a result envelope or analysis_id",
+                    }
+                },
+            )
+        uncertainty = payload.get("uncertainty")
+        if uncertainty is not None and not isinstance(uncertainty, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "uncertainty must be an object"}},
+            )
+        source = uncertainty if isinstance(uncertainty, dict) else payload
+        try:
+            return propagate_error_budget(
+                envelope,
+                calibration_relative_uncertainty=source.get("calibration_relative_uncertainty", 0.0),
+                timing_uncertainty_s=source.get("timing_uncertainty_s", 0.0),
+                tracking_position_uncertainty=source.get("tracking_position_uncertainty", 0.0),
+                tracking_correlation_time_s=source.get("tracking_correlation_time_s", 0.0),
+                confidence_level=source.get("confidence_level", 0.95),
+            )
+        except UncertaintyError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "uncertainty_error", "message": str(error)}},
+            ) from error
+
     @app.post("/v1/advice")
     def advice_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload if isinstance(payload, dict) else {}
@@ -1514,8 +1835,115 @@ def create_app(
             ) from error
 
     # ------------------------------------------------------------------
+    # Candidate model comparison and experiment planning (Stages 6-7).
+    # ------------------------------------------------------------------
+    def resolve_domain_input_spec(input_spec: Any) -> dict[str, Any]:
+        if not isinstance(input_spec, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request requires an 'input' object"}},
+            )
+        resolved = dict(input_spec)
+        if resolved.get("type", "csv") == "csv" and resolved.get("csv_text") is None and resolved.get("path"):
+            try:
+                csv_path = resolve_confined_path(str(resolved["path"]))
+            except PermissionError as error:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"code": "path_not_allowed", "message": str(error)}},
+                ) from error
+            except FileNotFoundError as error:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"error": {"code": "file_not_found", "message": str(error)}},
+                ) from error
+            try:
+                resolved["csv_text"] = csv_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "domain_error", "message": f"could not read CSV input: {error}"}},
+                ) from error
+        return resolved
+
+    @app.post("/v1/models/compare")
+    def compare_models_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        parameters = payload.get("parameters") or {}
+        if not isinstance(parameters, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "parameters must be an object"}},
+            )
+        input_spec = resolve_domain_input_spec(payload.get("input"))
+        try:
+            x, y, _, _ = resolve_model_input(input_spec, parameters)
+            result = compare_models(
+                x, y,
+                analysis_id=validated_analysis_id(payload),
+                min_period=parameters.get("min_period"),
+                max_period=parameters.get("max_period"),
+                frequency_grid=int(parameters.get("frequency_grid", 800)),
+            )
+        except (ModelSelectionError, ValueError, TypeError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "model_selection_error", "message": str(error)}},
+            ) from error
+        increment_metric("model_comparisons_total")
+        return result
+
+    @app.post("/v1/experiments/plan")
+    def plan_experiment_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        envelope = None
+        if isinstance(payload.get("result"), dict):
+            envelope = payload["result"]
+        elif isinstance(payload.get("world_model"), dict):
+            envelope = payload
+        elif (
+            isinstance(payload.get("analysis_id"), str)
+            and "existing_x" not in payload
+            and "input" not in payload
+            and payload.get("mode") is None
+        ):
+            envelope = world_or_404(str(payload["analysis_id"]))["result"]
+        try:
+            report = plan_from_payload(payload, envelope=envelope)
+        except (ExperimentError, UncertaintyError, ModelSelectionError, TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "experiment_planning_error", "message": str(error)}},
+            ) from error
+        increment_metric("experiment_plans_total")
+        return report
+
+    @app.post("/v1/experiments/validate")
+    def validate_experiment_endpoint(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            report = run_prospective_validation(
+                model=str(payload.get("model") or "linear"),
+                trials=int(payload.get("trials", 120)),
+                budget=int(payload.get("budget", 2)),
+                seed=int(payload.get("seed", 11)),
+                noise_sigma=float(payload.get("noise_sigma", 0.05)),
+            )
+        except (ExperimentError, TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "experiment_validation_error", "message": str(error)}},
+            ) from error
+        increment_metric("experiment_validations_total")
+        return report
+
+    # ------------------------------------------------------------------
     # Scientific domain modules (chemistry, biology, physics, astronomy,
-    # materials; mechanics remains served by analyses/pipeline).
+    # materials, earth, neuroscience; mechanics served by analyses/pipeline).
     # ------------------------------------------------------------------
     @app.get("/v1/domains")
     def list_domains() -> dict[str, Any]:
