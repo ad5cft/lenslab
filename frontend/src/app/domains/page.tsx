@@ -174,7 +174,7 @@ export default function DomainsPage() {
                     "card-lift group relative overflow-hidden rounded-2xl border p-3.5 text-left backdrop-blur transition-all animate-fade-up",
                     `stagger-${Math.min(index + 1, 5)}`,
                     active
-                      ? "border-[#7db4ff]/45 bg-[#1b1e25]/90 shadow-[0_0_40px_-24px_rgba(125,180,255,0.7)]"
+                      ? "border-white/35 bg-[#1b1e25]/90 shadow-[0_0_40px_-24px_rgba(255,255,255,0.3)]"
                       : "border-white/[0.07] bg-[#18181b]/80 hover:border-white/[0.15] hover:bg-[#1c1c20]",
                   )}
                 >
@@ -226,7 +226,7 @@ export default function DomainsPage() {
                     className={cn(
                       "rounded-full border px-3 py-1 text-[11px] transition-colors",
                       operation === item
-                        ? "border-[#7db4ff]/45 bg-[#7db4ff]/10 text-[#b7d0ff]"
+                        ? "border-white/35 bg-white/10 text-white/80"
                         : "border-white/[0.07] bg-white/[0.02] text-white/45 hover:text-white/80",
                     )}
                   >

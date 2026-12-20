@@ -448,6 +448,24 @@ def compute_arc_fits(
         and arc["gravity_magnitude"] > 0
     ]
     credible_indices = {arc["arc_index"] for arc in credible}
+    # Consensus guard: a "bounce-free" tail (e.g. a ball rolling along the
+    # floor) can fit a long, high-R² parabola with near-zero acceleration.
+    # Drop arcs that disagree wildly with the median credible arc.
+    if len(credible) >= 3:
+        consensus = list(credible)
+        for _ in range(3):
+            median_g = float(np.median([arc["gravity_magnitude"] for arc in consensus]))
+            if median_g <= 0:
+                break
+            kept = [
+                arc for arc in consensus
+                if 0.25 * median_g <= arc["gravity_magnitude"] <= 4.0 * median_g
+            ]
+            if len(kept) == len(consensus) or not kept:
+                break
+            consensus = kept
+        credible = consensus
+        credible_indices = {arc["arc_index"] for arc in credible}
     gravity_fit: dict[str, Any] | None = None
     if credible:
         values = np.asarray([arc["gravity_magnitude"] for arc in credible], dtype=np.float64)

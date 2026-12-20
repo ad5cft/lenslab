@@ -134,7 +134,7 @@ export default function HistoryPage() {
           </div>
         ) : items.length === 0 ? (
           <div className="mt-10 flex flex-col items-center justify-center rounded-[24px] border border-dashed border-white/[0.1] bg-[#141416]/70 px-6 py-16 text-center backdrop-blur animate-fade-up">
-            <div className="flex size-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
+            <div className="flex size-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.04] text-white/70">
               <Film className="size-6" />
             </div>
             <h2 className="mt-4 text-lg font-medium text-white">Nothing saved yet</h2>
@@ -229,7 +229,7 @@ export default function HistoryPage() {
                         <span className="inline-flex items-center gap-1">
                           <Clock className="size-3" /> {savedLabel(item.saved_at)}
                         </span>
-                        <span className="inline-flex items-center gap-1 text-white/35 transition-colors group-hover:text-[#9bb9ff]">
+                        <span className="inline-flex items-center gap-1 text-white/35 transition-colors group-hover:text-white/70">
                           Open <ArrowUpRight className="size-3" />
                         </span>
                       </div>

@@ -152,7 +152,7 @@ export default function MediaPage() {
                 type="button"
                 onClick={() => videoInputRef.current?.click()}
                 disabled={Boolean(busy)}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#7db4ff] px-3.5 py-1.5 text-[11px] font-medium text-[#0c1424] transition-colors hover:bg-[#99c4ff] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-[11px] font-medium text-[#0c1424] transition-colors hover:bg-white/90 disabled:opacity-50"
               >
                 {busy === "video" ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
                 Upload video
@@ -162,7 +162,7 @@ export default function MediaPage() {
                 type="button"
                 onClick={() => audioInputRef.current?.click()}
                 disabled={Boolean(busy)}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#7db4ff] px-3.5 py-1.5 text-[11px] font-medium text-[#0c1424] transition-colors hover:bg-[#99c4ff] disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-[11px] font-medium text-[#0c1424] transition-colors hover:bg-white/90 disabled:opacity-50"
               >
                 {busy === "audio" ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
                 Upload WAV
@@ -235,7 +235,7 @@ export default function MediaPage() {
             {!loading && videos.length === 0 ? (
               <div className="col-span-full rounded-[22px] border border-dashed border-white/[0.09] bg-[#141416]/60 px-5 py-12 text-center text-xs text-white/40">
                 No videos yet. Upload one above, or{" "}
-                <Link href="/lab" className="text-[#9bb9ff] hover:underline">
+                <Link href="/lab" className="text-white/70 hover:underline">
                   analyze a clip in the Lab
                 </Link>
                 .

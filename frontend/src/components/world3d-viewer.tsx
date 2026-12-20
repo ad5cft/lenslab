@@ -427,7 +427,7 @@ export function World3DViewer({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex size-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
+            <div className="flex size-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-white/70">
               <Box className="size-3.5" />
             </div>
             <h3 className="text-sm font-semibold tracking-tight text-white/90">3D world reconstruction</h3>
@@ -461,7 +461,7 @@ export function World3DViewer({
               onClick={() => setShowPoints((value) => !(value ?? false))}
               className={`rounded-lg border px-2 py-1 text-[10px] transition-colors ${
                 effectiveShowPoints
-                  ? "border-[#7db4ff]/40 bg-[#7db4ff]/10 text-[#a8c8ff]"
+                  ? "border-white/30 bg-white/10 text-white/80"
                   : "border-white/[0.08] bg-white/[0.03] text-white/50 hover:text-white"
               }`}
             >
@@ -473,7 +473,7 @@ export function World3DViewer({
             onClick={() => setAutoRotate((value) => !value)}
             className={`rounded-lg border px-2 py-1 text-[10px] transition-colors ${
               autoRotate
-                ? "border-[#7db4ff]/40 bg-[#7db4ff]/10 text-[#a8c8ff]"
+                ? "border-white/30 bg-white/10 text-white/80"
                 : "border-white/[0.08] bg-white/[0.03] text-white/50 hover:text-white"
             }`}
           >
@@ -521,7 +521,7 @@ export function World3DViewer({
           />
           <div className="pointer-events-none absolute left-3 top-3 flex flex-col gap-1 text-[10px]">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-2 py-0.5 text-white/65 backdrop-blur">
-              <span className="size-1.5 rounded-full bg-[#7db4ff]" /> scene surface / cloud
+              <span className="size-1.5 rounded-full bg-white" /> scene surface / cloud
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-2 py-0.5 text-white/65 backdrop-blur">
               <span className="size-1.5 rounded-full bg-gradient-to-r from-[#7dd3fc] to-[#f472b6]" /> object trajectory (time)

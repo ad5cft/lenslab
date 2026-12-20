@@ -84,7 +84,7 @@ export default function AnalysisPage() {
           <div className="rounded-[22px] border border-white/[0.07] bg-[#161619]/88 p-4 backdrop-blur animate-fade-up">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-[12px] font-medium text-white/85">
-                <Table2 className="size-4 text-[#9bb9ff]" /> Your data
+                <Table2 className="size-4 text-white/70" /> Your data
               </div>
               <div className="flex items-center gap-2">
                 <input
@@ -115,7 +115,7 @@ export default function AnalysisPage() {
               value={csv}
               onChange={(event) => setCsv(event.target.value)}
               spellCheck={false}
-              className="scrollbar-thin mt-3 h-[280px] w-full resize-none rounded-xl border border-white/[0.07] bg-black/30 p-3 font-mono text-[10.5px] leading-relaxed text-white/65 outline-none focus:border-[#7db4ff]/40"
+              className="scrollbar-thin mt-3 h-[280px] w-full resize-none rounded-xl border border-white/[0.07] bg-black/30 p-3 font-mono text-[10.5px] leading-relaxed text-white/65 outline-none focus:border-white/30"
             />
             {error ? (
               <div className="mt-3 rounded-xl border border-rose-400/25 bg-rose-400/10 px-3 py-2 text-[11px] text-rose-200">{error}</div>
@@ -124,7 +124,7 @@ export default function AnalysisPage() {
               type="button"
               onClick={() => void run()}
               disabled={loading}
-              className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#7db4ff] px-4 py-2.5 text-[12px] font-medium text-[#0c1424] transition-colors hover:bg-[#99c4ff] disabled:opacity-50"
+              className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-white px-4 py-2.5 text-[12px] font-medium text-[#0c1424] transition-colors hover:bg-white/90 disabled:opacity-50"
             >
               {loading ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
               {loading ? "Analyzing…" : "Analyze data"}

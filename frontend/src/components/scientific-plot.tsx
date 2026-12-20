@@ -294,7 +294,7 @@ export function ScientificPlot({
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold tracking-tight text-white/90">{graph.title}</h3>
             {graph.recommended ? (
-              <span className="rounded-full border border-[#7db4ff]/25 bg-[#7db4ff]/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-[#a8c8ff]">
+              <span className="rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-white/80">
                 AI-selected recipe
               </span>
             ) : null}

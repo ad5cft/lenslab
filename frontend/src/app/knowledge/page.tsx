@@ -126,7 +126,7 @@ export default function KnowledgePage() {
                   className={cn(
                     "w-full rounded-xl border px-3 py-2 text-left transition-colors",
                     selectedId === item.analysis_id
-                      ? "border-[#7db4ff]/45 bg-[#7db4ff]/[0.08]"
+                      ? "border-white/35 bg-white/[0.07]"
                       : "border-white/[0.05] bg-white/[0.02] hover:border-white/[0.12]",
                   )}
                 >

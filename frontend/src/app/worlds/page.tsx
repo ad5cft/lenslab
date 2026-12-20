@@ -83,7 +83,7 @@ export default function WorldsPage() {
             </button>
             <Link
               href="/lab"
-              className="rounded-full bg-[#7db4ff] px-3.5 py-1.5 text-[11px] font-medium text-[#0c1424] transition-colors hover:bg-[#99c4ff]"
+              className="rounded-full bg-white px-3.5 py-1.5 text-[11px] font-medium text-[#0c1424] transition-colors hover:bg-white/90"
             >
               New scene
             </Link>

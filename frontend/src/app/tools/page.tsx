@@ -120,7 +120,7 @@ export default function ToolsPage() {
                   "card-lift group relative overflow-hidden rounded-[22px] border p-4 text-left backdrop-blur transition-all disabled:opacity-70 animate-fade-up",
                   `stagger-${index + 1}`,
                   selected
-                    ? "border-[#7db4ff]/45 bg-[#1b1e25]/90 shadow-[0_0_40px_-24px_rgba(125,180,255,0.7)]"
+                    ? "border-white/35 bg-[#1b1e25]/90 shadow-[0_0_40px_-24px_rgba(255,255,255,0.3)]"
                     : "border-white/[0.07] bg-[#18181b]/85 hover:border-white/[0.15]",
                 )}
               >

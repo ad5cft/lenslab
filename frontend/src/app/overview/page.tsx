@@ -99,7 +99,7 @@ export default function StatusPage() {
                 key={item.label}
                 className={`rounded-[20px] border border-white/[0.07] bg-[#18181b]/85 p-4 backdrop-blur animate-fade-up stagger-${index + 1}`}
               >
-                <div className="flex size-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03] text-[#9bb9ff]">
+                <div className="flex size-8 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.03] text-white/70">
                   <Icon className="size-4" />
                 </div>
                 <div className="mt-3 text-[10px] uppercase tracking-wide text-white/35">{item.label}</div>

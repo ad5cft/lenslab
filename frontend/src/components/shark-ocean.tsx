@@ -15,15 +15,17 @@ export function SharkOcean({ className }: { className?: string }) {
       engine = new OceanEngine(
         canvas,
         [
-          { kind: "classic", size: 1 },
-          { kind: "classic", size: 0.66 },
+          { kind: "classic", size: 0.72 },
+          { kind: "classic", size: 0.48 },
+          { kind: "classic", size: 0.6 },
+          { kind: "classic", size: 0.42 },
         ],
         {
           fish: 10,
           theme: "dark",
           stage: "full",
           pointer: false,
-          clearCentre: false,
+          clearCentre: true,
           contain: true,
           alwaysAnimate: true,
           speed: 1.8,

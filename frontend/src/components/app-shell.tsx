@@ -31,7 +31,7 @@ const NAV: Array<{
   accent?: boolean;
 }> = [
   { href: "/", label: "Home", icon: Home },
-  { href: "/lab", label: "Analyze", icon: Film, accent: true },
+  { href: "/lab", label: "Analyze", icon: Film },
   { href: "/history", label: "History", icon: HistoryIcon },
   { href: "/explore", label: "Explore", icon: Compass },
   { href: "/developers", label: "Developers", icon: Code2 },
@@ -137,7 +137,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <div className={cn("flex items-center py-4", collapsed ? "justify-center px-2" : "justify-between px-4")}>
           <Link href="/" className="flex items-center gap-2.5" onClick={() => setMobileOpen(false)}>
-            <div className="flex size-8 items-center justify-center rounded-[10px] bg-gradient-to-br from-[#8fb4ff] to-[#5a7df0] text-[15px] font-bold tracking-tight text-[#0b0f1d] shadow-[0_0_22px_-6px] shadow-[#6f98ff]/60">
+            <div className="flex size-8 items-center justify-center rounded-[10px] bg-gradient-to-br from-white to-white/75 text-[15px] font-bold tracking-tight text-[#0b0b0d] shadow-[0_0_24px_-8px_rgba(255,255,255,0.55)]">
               L
             </div>
             {!collapsed ? (
@@ -179,7 +179,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               collapsed ? "justify-center px-2 py-2.5" : "px-3 py-2.5",
             )}
           >
-            <Plus className="size-4 shrink-0 text-[#9bb9ff]" />
+            <Plus className="size-4 shrink-0 text-white/70" />
             {!collapsed ? "New analysis" : null}
           </Link>
         </div>
@@ -212,7 +212,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         <Icon
                           className={cn(
                             "size-4 shrink-0",
-                            active ? "text-[#9bb9ff]" : "text-white/45 group-hover:text-white/75",
+                            active ? "text-white/70" : "text-white/45 group-hover:text-white/75",
                           )}
                         />
                         {!collapsed ? <span className="truncate">{item.label}</span> : null}
@@ -261,7 +261,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         <Link
                           href="/history"
                           onClick={() => setMobileOpen(false)}
-                          className="block px-2 py-1.5 text-[10px] font-medium text-[#9bb9ff]/75 transition-colors hover:text-[#9bb9ff]"
+                          className="block px-2 py-1.5 text-[10px] font-medium text-white/70/75 transition-colors hover:text-white/70"
                         >
                           View all history →
                         </Link>
@@ -287,11 +287,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <Icon
                     className={cn(
                       "size-4 shrink-0",
-                      active
-                        ? item.accent
-                          ? "text-emerald-300"
-                          : "text-[#9bb9ff]"
-                        : "text-white/45 group-hover:text-white/75",
+                      active ? "text-white/85" : "text-white/45 group-hover:text-white/75",
                     )}
                   />
                   {!collapsed ? <span className="truncate">{item.label}</span> : null}
@@ -417,7 +413,7 @@ export function PageHeader({
     <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
       <div className="flex items-start gap-3">
         {Icon ? (
-          <div className="mt-0.5 flex size-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
+          <div className="mt-0.5 flex size-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-white/70">
             <Icon className="size-4" />
           </div>
         ) : null}

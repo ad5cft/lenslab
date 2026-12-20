@@ -10,19 +10,19 @@
   --card-foreground: oklch(0.965 0.003 270);
   --popover: oklch(0.205 0.005 270);
   --popover-foreground: oklch(0.965 0.003 270);
-  --primary: oklch(0.74 0.125 252);
-  --primary-foreground: oklch(0.14 0.02 260);
+  --primary: oklch(0.96 0 0);
+  --primary-foreground: oklch(0.15 0 0);
   --secondary: oklch(0.235 0.006 270);
   --secondary-foreground: oklch(0.94 0.004 270);
   --muted: oklch(0.23 0.005 270);
   --muted-foreground: oklch(0.67 0.008 270);
-  --accent: oklch(0.25 0.018 255);
+  --accent: oklch(0.25 0 0);
   --accent-foreground: oklch(0.97 0.003 270);
   --destructive: oklch(0.66 0.19 24);
   --destructive-foreground: oklch(0.98 0.004 270);
   --border: oklch(0.285 0.006 270);
   --input: oklch(0.32 0.007 270);
-  --ring: oklch(0.74 0.125 252);
+  --ring: oklch(0.72 0 0);
   --success: oklch(0.78 0.14 158);
   --warning: oklch(0.82 0.14 82);
 }
@@ -34,19 +34,19 @@
   --card-foreground: oklch(0.965 0.003 270);
   --popover: oklch(0.205 0.005 270);
   --popover-foreground: oklch(0.965 0.003 270);
-  --primary: oklch(0.74 0.125 252);
-  --primary-foreground: oklch(0.14 0.02 260);
+  --primary: oklch(0.96 0 0);
+  --primary-foreground: oklch(0.15 0 0);
   --secondary: oklch(0.235 0.006 270);
   --secondary-foreground: oklch(0.94 0.004 270);
   --muted: oklch(0.23 0.005 270);
   --muted-foreground: oklch(0.67 0.008 270);
-  --accent: oklch(0.25 0.018 255);
+  --accent: oklch(0.25 0 0);
   --accent-foreground: oklch(0.97 0.003 270);
   --destructive: oklch(0.66 0.19 24);
   --destructive-foreground: oklch(0.98 0.004 270);
   --border: oklch(0.285 0.006 270);
   --input: oklch(0.32 0.007 270);
-  --ring: oklch(0.74 0.125 252);
+  --ring: oklch(0.72 0 0);
   --success: oklch(0.78 0.14 158);
   --warning: oklch(0.82 0.14 82);
 }
@@ -93,7 +93,7 @@
     @apply bg-background text-foreground antialiased;
     background-color: #0b0b0d;
     background-image:
-      radial-gradient(ellipse 70% 45% at 50% -18%, rgba(108, 145, 255, 0.07), transparent 70%);
+      radial-gradient(ellipse 70% 45% at 50% -18%, rgba(255, 255, 255, 0.045), transparent 70%);
     background-attachment: fixed;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
@@ -143,6 +143,18 @@
   0% { background-position: -200% 0; }
   100% { background-position: 200% 0; }
 }
+@keyframes ll-marquee {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(-50%, 0, 0); }
+}
+@keyframes ll-breathe {
+  0%, 100% { opacity: 0.28; transform: scale(1); }
+  50% { opacity: 0.6; transform: scale(1.06); }
+}
+@keyframes ll-rise {
+  from { opacity: 0; transform: translateY(14px) scale(0.995); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
 @layer utilities {
   .animate-fade-up { animation: ll-fade-up 0.55s cubic-bezier(0.22, 1, 0.36, 1) both; }
   .stagger-1 { animation-delay: 60ms; }
@@ -159,8 +171,19 @@
     transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.35s ease, border-color 0.25s ease, background-color 0.25s ease, opacity 0.25s ease;
   }
   .card-lift:hover { transform: translateY(-3px); }
+  .animate-rise { animation: ll-rise 0.7s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .animate-breathe { animation: ll-breathe 5.5s ease-in-out infinite; }
+  .marquee-track {
+    animation: ll-marquee 46s linear infinite;
+    will-change: transform;
+  }
+  .marquee-shell:hover .marquee-track { animation-play-state: paused; }
+  .edge-fade {
+    mask-image: linear-gradient(90deg, transparent, black 7%, black 93%, transparent);
+    -webkit-mask-image: linear-gradient(90deg, transparent, black 7%, black 93%, transparent);
+  }
   @media (prefers-reduced-motion: reduce) {
-    .animate-fade-up, .shimmer { animation: none !important; }
+    .animate-fade-up, .animate-rise, .animate-breathe, .shimmer, .marquee-track { animation: none !important; }
     .card-lift:hover { transform: none; }
   }
 }

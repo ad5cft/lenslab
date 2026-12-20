@@ -3,10 +3,12 @@
 import * as React from "react";
 import {
   Activity,
+  Box,
   Check,
   ChevronDown,
   Clock,
   Download,
+  FileText,
   Film,
   LineChart,
   Loader2,
@@ -194,6 +196,7 @@ export function VideoLab() {
   const [contextError, setContextError] = React.useState<string | null>(null);
   const [activeChart, setActiveChart] = React.useState("");
   const [activeGraphRecipe, setActiveGraphRecipe] = React.useState("");
+  const [activeTab, setActiveTab] = React.useState<"summary" | "graphs" | "physics" | "world" | "details">("summary");
   const [autoAppliedNote, setAutoAppliedNote] = React.useState<string | null>(null);
   const [savedResult, setSavedResult] = React.useState(false);
   const [playing, setPlaying] = React.useState(false);
@@ -315,6 +318,7 @@ export function VideoLab() {
     setJobId(null);
     setActiveChart("");
     setActiveGraphRecipe("");
+    setActiveTab("summary");
     setAutoAppliedNote(null);
     autoAppliedRef.current = null;
     userAdjustedRef.current = false;
@@ -453,6 +457,7 @@ export function VideoLab() {
     setAutoAppliedNote(null);
     setResult(record);
     setSavedResult(true);
+    setActiveTab("summary");
     setActiveChart(record.charts?.[0]?.id ?? "");
     const nextGraphs = record.graphs ?? [];
     const focusGraph = nextGraphs.find(
@@ -877,6 +882,7 @@ export function VideoLab() {
       const response = await api<VideoLabResult>(`/v1/lab/jobs/${created.id}/result`);
       setResult(response);
       setSavedResult(true);
+      setActiveTab("summary");
       if (typeof window !== "undefined") {
         window.history.replaceState(null, "", `/lab?analysis_id=${encodeURIComponent(response.analysis_id)}`);
         window.dispatchEvent(new Event("lenslab:analyses-updated"));
@@ -1043,28 +1049,46 @@ export function VideoLab() {
     | undefined;
   const oscillationModel = oscillationResult?.models?.[0];
 
+  const hasWorld = Boolean(result?.world3d && result.world3d.status !== "disabled");
+  const resultTabs: Array<{
+    id: "summary" | "graphs" | "physics" | "world" | "details";
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: "summary", label: "Summary", icon: Activity },
+    ...(graphList.length > 0 ? [{ id: "graphs" as const, label: "Graphs", icon: LineChart }] : []),
+    ...(motionModel || oscillationModel ? [{ id: "physics" as const, label: "Physics", icon: Sparkles }] : []),
+    ...(hasWorld ? [{ id: "world" as const, label: "3D", icon: Box }] : []),
+    { id: "details", label: "Details", icon: FileText },
+  ];
+  const currentTab = resultTabs.some((tab) => tab.id === activeTab) ? activeTab : "summary";
+
   return (
-    <div className="mx-auto w-full max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex size-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
-            <Film className="size-4.5" />
+    <div className="relative -mx-4 -my-5 flex flex-col px-4 py-3 sm:-mx-6 sm:px-6 lg:-mx-8 lg:-my-7 lg:h-screen lg:overflow-hidden lg:px-8 lg:py-4">
+      <div className="flex shrink-0 items-center justify-between gap-3 pb-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-white/70">
+            <Film className="size-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <h1 className="text-xl font-semibold tracking-tight text-white">Video Lab</h1>
+              <h1 className="text-[17px] font-semibold tracking-tight text-white">Video Lab</h1>
               {savedResult && result ? (
-                <span className="rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-emerald-300">
-                  Saved
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-emerald-300">
+                  <Check className="size-2.5" /> Saved
                 </span>
               ) : null}
             </div>
-            <p className="text-[11px] text-white/40">Upload · select · measure · graph · reconstruct</p>
+            {videoSrc ? (
+              <p className="max-w-[42vw] truncate text-[10.5px] text-white/35">{videoName}</p>
+            ) : (
+              <p className="text-[10.5px] text-white/35">Drop a clip, select an object, get evidence-backed numbers and graphs.</p>
+            )}
           </div>
         </div>
         {videoSrc ? (
-          <Button variant="ghost" size="sm" onClick={resetVideo} className="text-white/60 hover:text-white">
-            <RotateCcw className="size-4" /> New video
+          <Button variant="ghost" size="sm" onClick={resetVideo} className="h-8 shrink-0 text-[11px] text-white/55 hover:text-white">
+            <RotateCcw className="size-3.5" /> New video
           </Button>
         ) : null}
       </div>
@@ -1082,87 +1106,55 @@ export function VideoLab() {
       />
 
       {!videoSrc ? (
-        <div
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragActive(false);
-            const next = event.dataTransfer.files?.[0];
-            if (next) chooseFile(next);
-          }}
-          className={cn(
-            "flex min-h-[380px] flex-col items-center justify-center rounded-[26px] border border-dashed px-6 py-12 text-center transition-all",
-            dragActive
-              ? "border-[#7db4ff]/70 bg-[#7db4ff]/[0.07] shadow-[0_0_60px_-24px] shadow-[#7db4ff]/50"
-              : "border-white/[0.09] bg-[#151518]/70 hover:border-white/[0.18]",
-          )}
-        >
-          <div className="flex size-16 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff] shadow-sm">
-            <Upload className="size-6" />
-          </div>
-          <h2 className="mt-5 text-xl font-medium tracking-tight text-white">Drop a video</h2>
-          <p className="mt-1 text-xs text-white/40">MP4 · MOV · WebM · AVI — get measurements, graphs and 3D context</p>
-          <Button className="mt-5 bg-[#7db4ff] text-[#0c1424] hover:bg-[#99c4ff]" onClick={() => fileInputRef.current?.click()}>
-            <Upload className="size-4" /> Choose file
-          </Button>
-          {recentVideos.length > 0 ? (
-            <div className="mt-8 flex max-w-xl flex-wrap items-center justify-center gap-2">
-              <span className="text-[11px] text-muted-foreground">Recent</span>
-              {recentVideos.map((video) => (
-                <button
-                  key={video.video_id}
-                  type="button"
-                  onClick={() => chooseRecent(video)}
-                  className="max-w-[220px] truncate rounded-full border bg-background/50 px-3 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-                >
-                  {video.original_filename || video.video_id}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {error ? (
-        <div className="flex items-start justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/8 px-4 py-3 text-xs text-destructive">
-          <span className="break-words">{error}</span>
-          <button type="button" onClick={() => setError(null)} className="shrink-0 opacity-70 hover:opacity-100">
-            ×
-          </button>
-        </div>
-      ) : null}
-
-      {autoAppliedNote ? (
-        <div className="flex items-start justify-between gap-3 rounded-xl border border-[#7db4ff]/25 bg-[#7db4ff]/[0.06] px-4 py-2.5 text-xs leading-relaxed text-[#b7d0ff]">
-          <span className="inline-flex items-start gap-2">
-            <Sparkles className="mt-0.5 size-3.5 shrink-0" />
-            {autoAppliedNote}
-          </span>
-          <button
-            type="button"
-            onClick={() => setAutoAppliedNote(null)}
-            className="shrink-0 opacity-60 transition-opacity hover:opacity-100"
-            aria-label="Dismiss suggestion note"
+        <div className="flex flex-1 items-center justify-center pb-4">
+          <div
+            onDragOver={(event) => {
+              event.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(event) => {
+              event.preventDefault();
+              setDragActive(false);
+              const next = event.dataTransfer.files?.[0];
+              if (next) chooseFile(next);
+            }}
+            className={cn(
+              "flex w-full max-w-2xl flex-col items-center justify-center rounded-[28px] border border-dashed px-6 py-12 text-center transition-all",
+              dragActive
+                ? "border-white/50 bg-white/[0.06] shadow-[0_0_60px_-24px_rgba(255,255,255,0.22)]"
+                : "border-white/[0.1] bg-[#151518]/75 hover:border-white/[0.2] hover:bg-[#18181b]/80",
+            )}
           >
-            ×
-          </button>
+            <div className="flex size-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.04] text-white/70">
+              {busyStage ? <Loader2 className="size-5 animate-spin" /> : <Upload className="size-5" />}
+            </div>
+            <h2 className="mt-4 text-lg font-medium tracking-tight text-white">
+              {busyStage ?? "Drop a video to analyze"}
+            </h2>
+            <p className="mt-1 max-w-sm text-[11.5px] leading-relaxed text-white/40">
+              Bouncing ball, pendulum, plant growth or any short clip. Everything runs locally and is saved to History automatically.
+            </p>
+            <Button
+              className="mt-5 bg-white text-[#0c1424] hover:bg-white/90"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={Boolean(busyStage)}
+            >
+              <Upload className="size-4" /> Choose a video
+            </Button>
+            <p className="mt-3 text-[10px] text-white/25">MP4 · MOV · WebM · AVI · a 3–10 s clip works best</p>
+          </div>
         </div>
       ) : null}
 
       {videoSrc ? (
-        <div className="grid gap-5 lg:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.75fr)]">
-          <div className="space-y-3">
-            <div
-              className="mx-auto w-full overflow-hidden rounded-2xl border bg-black/80 shadow-2xl shadow-black/30"
-              style={natural ? { maxWidth: `calc(50vh * ${natural.width} / ${natural.height})` } : undefined}
-            >
+        <div className="grid min-h-0 flex-1 gap-3.5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+          {/* RIGHT: video + compact controls (first on mobile) */}
+          <div className="flex min-h-0 flex-col gap-2.5 lg:order-2">
+            <div className="flex shrink-0 justify-center rounded-2xl border border-white/[0.07] bg-black/80 p-2 shadow-2xl shadow-black/30">
               <div
-                className="relative w-full bg-black"
-                style={natural ? { aspectRatio: `${natural.width} / ${natural.height}` } : { minHeight: 320 }}
+                className="relative w-full overflow-hidden rounded-xl bg-black"
+                style={natural ? { aspectRatio: `${natural.width} / ${natural.height}`, maxWidth: `calc(40vh * ${natural.width} / ${natural.height})` } : { minHeight: 200 }}
               >
                 <video
                   ref={videoRef}
@@ -1191,233 +1183,39 @@ export function VideoLab() {
                   onPointerCancel={onPointerCancel}
                 />
                 {!selection && !draft && mode !== "particles" ? (
-                  <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/65 px-3 py-1 text-[11px] text-white/85 backdrop-blur">
+                  <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border border-white/10 bg-black/65 px-2.5 py-1 text-[10px] text-white/85 backdrop-blur">
                     Scrub to a clear frame, then drag over the object
                   </div>
                 ) : null}
-                <div className="pointer-events-none absolute left-3 top-3 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[10px] text-white/70 backdrop-blur">
-                  {videoName}
-                </div>
-              </div>
-              <div className="flex items-center gap-3 border-t border-border/70 px-3 py-2">
-                <Button size="icon" variant="ghost" className="size-8" onClick={togglePlay} aria-label="Play or pause">
-                  {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
-                </Button>
-                <span className="w-24 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {currentTime.toFixed(2)} / {duration > 0 ? duration.toFixed(2) : "—"} s
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={duration > 0 ? duration : 0}
-                  step={0.01}
-                  value={Math.min(currentTime, duration || 0)}
-                  onChange={(event) => {
-                    const next = Number(event.target.value);
-                    const video = videoRef.current;
-                    if (video) video.currentTime = next;
-                    setCurrentTime(next);
-                  }}
-                  className="h-1 flex-1 cursor-pointer accent-[color:var(--primary)]"
-                  aria-label="Video time"
-                />
               </div>
             </div>
 
-            <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1 rounded-full border bg-background/40 px-2.5 py-1">
-                <SelectedModeIcon className="size-3 text-primary" />
-                {result ? result.mode : mode}
+            <div className="flex shrink-0 items-center gap-2 rounded-xl border border-white/[0.06] bg-[#151518]/80 px-2 py-1.5">
+              <Button size="icon" variant="ghost" className="size-7" onClick={togglePlay} aria-label="Play or pause">
+                {playing ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+              </Button>
+              <span className="w-[86px] shrink-0 font-mono text-[10px] tabular-nums text-white/45">
+                {currentTime.toFixed(2)} / {duration > 0 ? duration.toFixed(2) : "—"} s
               </span>
-              {selection ? (
-                <span className="font-mono">
-                  {selection.x},{selection.y} · {selection.w}×{selection.h}px · from {selectionTime.toFixed(2)}s
-                </span>
-              ) : null}
-              {result ? (
-                <Badge variant={result.tracking.status === "ok" ? "success" : "warning"}>
-                  {result.tracking.tracked_frame_count}/
-                  {result.tracking.sampled_frame_count ?? result.tracking.frame_count} frames
-                  {result.tracking.frame_stride && result.tracking.frame_stride > 1
-                    ? ` · 1/${result.tracking.frame_stride}`
-                    : ""}
-                  {result.tracking.start_time_s && result.tracking.start_time_s > 0
-                    ? ` · from ${result.tracking.start_time_s.toFixed(2)}s`
-                    : ""}
-                  {result.tracking.stop_reason && result.tracking.stop_reason !== "end_of_video"
-                    ? ` · ${result.tracking.stop_reason.replace(/_/g, " ")}`
-                    : ""}
-                </Badge>
-              ) : null}
+              <input
+                type="range"
+                min={0}
+                max={duration > 0 ? duration : 0}
+                step={0.01}
+                value={Math.min(currentTime, duration || 0)}
+                onChange={(event) => {
+                  const next = Number(event.target.value);
+                  const video = videoRef.current;
+                  if (video) video.currentTime = next;
+                  setCurrentTime(next);
+                }}
+                className="h-1 min-w-0 flex-1 cursor-pointer accent-[color:var(--primary)]"
+                aria-label="Video time"
+              />
             </div>
-          </div>
 
-          <div className="space-y-3">
-            {contextLoading && !context ? (
-              <div className="flex items-center gap-2 rounded-2xl border bg-card/30 px-4 py-3 text-xs text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" /> Inspecting the observation and estimating context…
-              </div>
-            ) : context ? (
-              <div className="rounded-2xl border bg-card/45 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-                    <Sparkles className="size-3 text-primary" /> Observation context
-                  </div>
-                  <span className={`rounded-full border px-2 py-0.5 text-[10px] ${confidenceTone(context.confidence_label)}`}>
-                    {context.confidence_label} confidence
-                  </span>
-                </div>
-                <div className="mt-2 text-sm font-medium capitalize">
-                  {context.content_type.replace(/_/g, " ")}
-                </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{context.summary}</p>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
-                  <Badge variant="outline">{context.recommended_domain}</Badge>
-                  <Badge variant="outline">suggests: {context.suggested_mode}</Badge>
-                  {context.suggested_operation ? (
-                    <Badge variant="outline">check: {context.suggested_operation}</Badge>
-                  ) : null}
-                  <span className="font-mono text-muted-foreground/80">{context.provider.replace("openai_compatible:", "vision API: ")}</span>
-                </div>
-                {context.graph_profile || (context.suggested_graphs && context.suggested_graphs.length > 0) ? (
-                  <div className="mt-2 rounded-lg border border-[#7db4ff]/20 bg-[#7db4ff]/[0.05] px-2.5 py-1.5 text-[10px] leading-relaxed text-white/50">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <LineChart className="size-3 text-[#9bb9ff]" />
-                      <span className="text-white/70">Planned graphs:</span>
-                      {context.graph_profile ? (
-                        <span className="rounded-full border border-white/10 px-1.5 py-0.5 font-mono text-[9px] text-white/55">
-                          {context.graph_profile.replace(/_/g, " ")}
-                        </span>
-                      ) : null}
-                      <span className="text-[9px] text-white/30">
-                        {context.graph_selection_source
-                          ? `chosen by ${context.graph_selection_source.replace("openai_compatible:", "AI · ").replace("openrouter_decisions:", "AI decisions · ")}`
-                          : ""}
-                      </span>
-                    </div>
-                    {context.suggested_graphs && context.suggested_graphs.length > 0 ? (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {context.suggested_graphs.slice(0, 7).map((recipe) => (
-                          <span key={recipe} className="rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-white/45">
-                            {recipe.replace(/_/g, " ")}
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-                    <div className="mt-1 text-[9px] text-white/30">AI only selects recipes; the app computes every point on CPU.</div>
-                  </div>
-                ) : null}
-                {context.suggested_mode === "motion" && context.suggested_operation === "oscillation" ? (
-                  <p className="mt-2 rounded-lg border border-primary/25 bg-primary/5 px-2.5 py-1.5 text-[10px] leading-relaxed text-muted-foreground">
-                    Periodic object motion detected. Motion mode runs the oscillation check automatically and reports period / frequency when a clear cycle is present.
-                  </p>
-                ) : null}
-                {context.requires_confirmation ? (
-                  <div className="mt-2 rounded-lg border border-amber-400/25 bg-amber-400/5 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200/90">
-                    Classification is ambiguous. Confirm the observation type before relying on the suggested mode.
-                  </div>
-                ) : null}
-                {context.candidates && context.candidates.length > 1 ? (
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {context.candidates.slice(0, 3).map((candidate) => (
-                      <button
-                        key={`${candidate.mode}-${candidate.content_type}`}
-                        type="button"
-                        onClick={() => {
-                          userAdjustedRef.current = true;
-                          setMode(candidate.mode);
-                          clearAnalysis();
-                        }}
-                        className={cn(
-                          "rounded-full border px-2.5 py-1 text-[10px] transition-colors",
-                          candidate.mode === mode
-                            ? "border-primary/50 bg-primary/10 text-primary"
-                            : "border-border/70 text-muted-foreground hover:border-primary/40 hover:text-foreground",
-                        )}
-                        title={candidate.basis}
-                      >
-                        {candidate.mode} · {Math.round(candidate.confidence * 100)}%
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-                <div className="mt-2.5 flex flex-wrap gap-2">
-                  {context.suggested_mode !== mode ? (
-                    <Button size="sm" variant="secondary" onClick={applySuggestedMode}>
-                      <Check className="size-3.5" /> Use suggested mode
-                    </Button>
-                  ) : null}
-                  {(!selection && context.suggested_bbox) || context.suggested_start_time_s > 0 && !selection ? (
-                    <Button size="sm" variant="secondary" onClick={applySuggestedSelection}>
-                      <Clock className="size-3.5" /> Jump to suggested frame
-                      {context.suggested_start_time_s > 0 ? ` (${context.suggested_start_time_s.toFixed(1)}s)` : ""}
-                    </Button>
-                  ) : null}
-                </div>
-                {context.estimates.length > 0 ? (
-                  <div className="mt-3 space-y-2 border-t border-border/60 pt-3">
-                    <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-muted-foreground">
-                      AI/heuristic estimates · not measurements
-                    </div>
-                    {context.estimates.slice(0, 5).map((estimate) => (
-                      <div key={estimate.id} className="rounded-lg border border-border/60 bg-background/35 px-2.5 py-2">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-[11px] font-medium leading-snug">{estimate.label}</div>
-                            <div className="mt-0.5 text-[10px] text-muted-foreground">
-                              {estimate.category.replace(/_/g, " ")}
-                              {estimateValue(estimate) ? ` · ${estimateValue(estimate)}` : ""}
-                              {estimate.range ? " (assumed prior range)" : ""}
-                            </div>
-                          </div>
-                          <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] uppercase ${confidenceTone(estimate.confidence_label)}`}>
-                            {estimate.confidence_label}
-                          </span>
-                        </div>
-                        {estimate.basis ? (
-                          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">{estimate.basis}</p>
-                        ) : null}
-                        {estimate.category === "mass_kg" && estimate.range && estimate.range.length === 2 ? (
-                          <button
-                            type="button"
-                            onClick={() => applySuggestedMass(estimate)}
-                            className="mt-1.5 rounded-md border border-border/70 px-2 py-1 text-[10px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-                            title="Assumed prior midpoint, not a measured mass"
-                          >
-                            Apply midpoint as assumed mass
-                          </button>
-                        ) : null}
-                      </div>
-                    ))}
-                    <details className="text-[10px] text-muted-foreground">
-                      <summary className="cursor-pointer select-none">Assumptions &amp; limitations</summary>
-                      <ul className="mt-1.5 list-disc space-y-1 pl-4 leading-relaxed">
-                        {context.estimates.flatMap((estimate) => estimate.limitations.slice(0, 1).map((item) => `${estimate.category}: ${item}`)).slice(0, 4).map((item, index) => (
-                          <li key={`${item}-${index}`}>{item}</li>
-                        ))}
-                        {context.limitations.map((item) => (
-                          <li key={item}>{item}</li>
-                        ))}
-                      </ul>
-                    </details>
-                  </div>
-                ) : null}
-              </div>
-            ) : contextError ? (
-              <div className="rounded-2xl border border-border/60 bg-background/25 px-4 py-2.5 text-[11px] text-muted-foreground">
-                Context estimate unavailable: {contextError}
-              </div>
-            ) : null}
-            <div className="rounded-2xl border bg-card/45 p-4">
-              <div className="flex items-center justify-between">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Mode</div>
-                {context?.suggested_mode ? (
-                  <span className="text-[10px] text-muted-foreground">
-                    suggested: <span className="text-primary">{context.suggested_mode}</span>
-                  </span>
-                ) : null}
-              </div>
-              <div className="mt-2.5 grid grid-cols-3 gap-2">
+            <div className="shrink-0 rounded-2xl border border-white/[0.07] bg-[#151518]/85 p-2.5">
+              <div className="grid grid-cols-5 gap-1">
                 {MODES.map((item) => {
                   const Icon = item.icon;
                   const active = mode === item.id;
@@ -1431,30 +1229,67 @@ export function VideoLab() {
                         clearAnalysis();
                       }}
                       className={cn(
-                        "flex flex-col items-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-medium transition-all",
+                        "flex flex-col items-center gap-0.5 rounded-lg border px-1 py-1.5 text-[10px] font-medium transition-all",
                         active
-                          ? "border-primary/55 bg-primary/10 text-primary shadow-[0_0_24px_-12px] shadow-primary/70"
-                          : context?.suggested_mode === item.id
-                            ? "border-primary/25 bg-primary/5 text-foreground/90 hover:border-primary/45"
-                            : "border-transparent bg-background/35 text-muted-foreground hover:border-border hover:text-foreground",
+                          ? "border-primary/55 bg-primary/10 text-primary"
+                          : "border-transparent bg-white/[0.025] text-white/40 hover:border-white/[0.1] hover:text-white/75",
                       )}
+                      title={item.label}
                     >
-                      <Icon className="size-4" />
+                      <Icon className="size-3.5" />
                       {item.label}
                     </button>
                   );
                 })}
               </div>
 
-              <details className="group mt-3 rounded-xl border border-border/70 bg-background/30">
-                <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
-                  <Ruler className="size-3.5" />
-                  Scale &amp; mass
-                  <ChevronDown className="ml-auto size-3.5 transition-transform group-open:rotate-180" />
+              <div className="mt-2.5 flex items-center gap-2">
+                <div className="min-w-0 flex-1 text-[10px] leading-snug text-white/38">
+                  {selection ? (
+                    <span className="font-mono">
+                      {selection.x},{selection.y} · {selection.w}×{selection.h}px · {selectionTime.toFixed(2)}s
+                    </span>
+                  ) : mode === "particles" ? (
+                    "Particles scan the full frame."
+                  ) : (
+                    "Draw a box around the object on the video."
+                  )}
+                </div>
+                <Button
+                  className="h-8 shrink-0 px-3 text-[11px] shadow-[0_0_28px_-14px] shadow-primary/70"
+                  onClick={() => void analyze()}
+                  disabled={(!selection && requiresSelection) || Boolean(busyStage)}
+                >
+                  {busyStage ? (
+                    <>
+                      <Loader2 className="size-3.5 animate-spin" /> Analyzing…
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="size-3.5" />
+                      {mode === "particles"
+                        ? selection ? "Analyze region" : "Analyze frame"
+                        : selection ? "Analyze" : "Select object"}
+                    </>
+                  )}
+                </Button>
+              </div>
+
+              {busyStage ? (
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-white/40">
+                  <span className="truncate">{describeStage(busyProgress, busyStage)}</span>
+                  {elapsed >= 1 ? <span className="font-mono tabular-nums opacity-70">{elapsed.toFixed(1)}s</span> : null}
+                </div>
+              ) : null}
+
+              <details className="group mt-2 rounded-lg border border-white/[0.05] bg-white/[0.015]">
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-[10px] text-white/35 hover:text-white/60">
+                  <Ruler className="size-3" /> Scale &amp; mass (optional)
+                  <ChevronDown className="ml-auto size-3 transition-transform group-open:rotate-180" />
                 </summary>
-                <div className="grid grid-cols-2 gap-2 border-t border-border/60 p-3">
+                <div className="grid grid-cols-2 gap-2 border-t border-white/[0.05] p-2.5">
                   <label className="space-y-1">
-                    <span className="block text-[10px] uppercase tracking-wide text-muted-foreground">px / m</span>
+                    <span className="block text-[9px] uppercase tracking-wide text-white/35">px / metre</span>
                     <input
                       value={pixelsPerMeter}
                       onChange={(event) => {
@@ -1463,11 +1298,11 @@ export function VideoLab() {
                       }}
                       inputMode="decimal"
                       placeholder="optional"
-                      className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs outline-none focus:border-primary/60"
+                      className="h-7 w-full rounded-lg border border-input bg-background/70 px-2 text-[11px] outline-none focus:border-primary/60"
                     />
                   </label>
                   <label className="space-y-1">
-                    <span className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted-foreground">
+                    <span className="flex items-center gap-1 text-[9px] uppercase tracking-wide text-white/35">
                       <Weight className="size-3" /> mass kg
                     </span>
                     <input
@@ -1477,464 +1312,565 @@ export function VideoLab() {
                         if (result) clearAnalysis();
                       }}
                       inputMode="decimal"
-                      placeholder="not supplied"
-                      className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs outline-none focus:border-primary/60"
+                      placeholder="optional"
+                      className="h-7 w-full rounded-lg border border-input bg-background/70 px-2 text-[11px] outline-none focus:border-primary/60"
                     />
                   </label>
-                  <p className="col-span-2 text-[10px] leading-relaxed text-muted-foreground">
-                    Mass is never invented: leaving it blank reports momentum, impulse and energy as indeterminate.
+                  <p className="col-span-2 text-[9.5px] leading-relaxed text-white/30">
+                    Blank values are never guessed — mass-dependent momentum and energy stay indeterminate.
                   </p>
                 </div>
               </details>
 
-              <Button
-                className="mt-3 w-full shadow-[0_0_36px_-16px] shadow-primary/70"
-                size="lg"
-                onClick={() => void analyze()}
-                disabled={(!selection && requiresSelection) || Boolean(busyStage)}
-              >
-                {busyStage ? (
-                  <>
-                    <Loader2 className="size-4 animate-spin" /> {busyStage}
-                    {elapsed >= 1 ? <span className="font-mono text-[11px] opacity-80">{elapsed.toFixed(1)}s</span> : null}
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="size-4" />
-                    {mode === "particles"
-                      ? selection
-                        ? "Analyze region"
-                        : "Analyze full frame"
-                      : selection
-                        ? "Analyze selection"
-                        : "Select an object"}
-                  </>
-                )}
-              </Button>
-              {busyStage ? (
-                <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
-                  <span>{describeStage(busyProgress, busyStage)}</span>
-                  {jobId ? <span className="font-mono opacity-70">job {jobId.slice(0, 8)}</span> : null}
+              {autoAppliedNote ? (
+                <div className="mt-2 flex items-start justify-between gap-2 rounded-lg border border-white/15 bg-white/[0.05] px-2.5 py-1.5 text-[10px] leading-relaxed text-white/80">
+                  <span className="inline-flex items-start gap-1.5">
+                    <Sparkles className="mt-0.5 size-3 shrink-0" /> {autoAppliedNote}
+                  </span>
+                  <button type="button" onClick={() => setAutoAppliedNote(null)} className="shrink-0 opacity-60 hover:opacity-100" aria-label="Dismiss">
+                    ×
+                  </button>
+                </div>
+              ) : null}
+
+              {contextError ? (
+                <p className="mt-2 text-[10px] text-white/30">Scene estimate unavailable: {contextError}</p>
+              ) : context ? (
+                <details className="group mt-2 rounded-lg border border-white/[0.05] bg-white/[0.015]">
+                  <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 text-[10px] text-white/45 hover:text-white/70">
+                    <Sparkles className="size-3 shrink-0 text-primary" />
+                    <span className="min-w-0 flex-1 truncate">
+                      Scene estimate: {context.content_type.replace(/_/g, " ")} · suggests {context.suggested_mode}
+                    </span>
+                    <span className={cn("shrink-0 rounded-full border px-1.5 py-0.5 text-[9px]", confidenceTone(context.confidence_label))}>
+                      {Math.round(context.confidence * 100)}%
+                    </span>
+                  </summary>
+                  <div className="space-y-2 border-t border-white/[0.05] px-2.5 py-2 text-[10px] leading-relaxed text-white/45">
+                    <p>{context.summary}</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {context.suggested_mode !== mode ? (
+                        <button type="button" onClick={applySuggestedMode} className="rounded-md border border-white/[0.09] bg-white/[0.04] px-2 py-1 text-[10px] text-white/70 hover:text-white">
+                          Use suggested mode
+                        </button>
+                      ) : null}
+                      {!selection && context.suggested_bbox ? (
+                        <button type="button" onClick={applySuggestedSelection} className="rounded-md border border-white/[0.09] bg-white/[0.04] px-2 py-1 text-[10px] text-white/70 hover:text-white">
+                          Jump to suggested frame
+                        </button>
+                      ) : null}
+                    </div>
+                    {context.estimates.length > 0 ? (
+                      <div className="space-y-1 border-t border-white/[0.05] pt-2">
+                        <div className="text-[9px] uppercase tracking-wide text-white/25">Estimates, not measurements</div>
+                        {context.estimates.slice(0, 4).map((estimate) => (
+                          <div key={estimate.id} className="flex items-start justify-between gap-2">
+                            <span className="min-w-0">
+                              <span className="block truncate text-white/55">{estimate.label}</span>
+                              {estimateValue(estimate) ? <span className="text-white/35">{estimateValue(estimate)}</span> : null}
+                            </span>
+                            <span className={cn("shrink-0 rounded-full border px-1.5 py-0.5 text-[8.5px] uppercase", confidenceTone(estimate.confidence_label))}>
+                              {estimate.confidence_label}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <p className="text-[9px] text-white/25">AI only suggests modes and graph recipes; every plotted value is computed on CPU.</p>
+                  </div>
+                </details>
+              ) : contextLoading ? (
+                <div className="mt-2 flex items-center gap-1.5 text-[10px] text-white/30">
+                  <Loader2 className="size-3 animate-spin" /> Estimating scene context…
                 </div>
               ) : null}
             </div>
+          </div>
 
-            {result ? (
-              <div className="rounded-2xl border bg-card/45 p-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-                    Readout
+          {/* LEFT: data panel with horizontal tabs */}
+          <div className="flex min-h-[420px] flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-[#151518]/85 lg:order-1 lg:min-h-0">
+            <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-white/[0.06] px-2 py-1.5">
+              {result ? (
+                resultTabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = currentTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-medium transition-colors",
+                        active
+                          ? "bg-white/[0.08] text-white"
+                          : "text-white/40 hover:bg-white/[0.04] hover:text-white/75",
+                      )}
+                    >
+                      <Icon className={cn("size-3.5", active ? "text-white/70" : "")} />
+                      {tab.label}
+                    </button>
+                  );
+                })
+              ) : (
+                <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-white/60">
+                  <SelectedModeIcon className="size-3.5 text-primary" /> {selectedMode.label} · ready to analyze
+                </div>
+              )}
+              {result ? (
+                <span className="ml-auto shrink-0 pr-2 text-[9.5px] text-white/25">
+                  {result.source.width}×{result.source.height}
+                </span>
+              ) : null}
+            </div>
+
+            {error ? (
+              <div className="mx-3 mt-2.5 flex shrink-0 items-start justify-between gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-3 py-2 text-[11px] text-rose-200">
+                <span className="break-words">{error}</span>
+                <button type="button" onClick={() => setError(null)} className="shrink-0 opacity-70 hover:opacity-100">×</button>
+              </div>
+            ) : null}
+
+            <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto p-3.5">
+              {!result ? (
+                <div className="flex h-full flex-col justify-center">
+                  {busyStage ? (
+                    <div className="flex flex-col items-center justify-center py-14 text-center">
+                      <div className="flex size-12 items-center justify-center rounded-2xl border border-primary/25 bg-primary/10 text-primary">
+                        <Loader2 className="size-5 animate-spin" />
+                      </div>
+                      <div className="mt-3 text-[13px] font-medium text-white/85">{busyStage}</div>
+                      <div className="mt-1 max-w-sm text-[11px] text-white/40">{describeStage(busyProgress, "Working on the video…")}</div>
+                      {jobId ? <div className="mt-2 font-mono text-[9.5px] text-white/25">job {jobId.slice(0, 8)} · {elapsed.toFixed(1)}s</div> : null}
+                    </div>
+                  ) : (
+                    <div className="mx-auto w-full max-w-md py-3">
+                      <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/30">How it works</div>
+                      <h2 className="mt-1.5 text-[17px] font-medium tracking-tight text-white">Three quick steps</h2>
+                      <div className="mt-4 space-y-2.5">
+                        {[
+                          ["1", "Select the object", "Scrub the video on the right, then drag a box around the ball, plant or region."],
+                          ["2", "Check the mode", "Motion, Growth, Colour, Particles or Light — auto-suggested when clear."],
+                          ["3", "Press Analyze", "Numbers, fit quality and graphs appear here in seconds."],
+                        ].map(([step, title, hint]) => (
+                          <div key={step} className="flex items-start gap-3 rounded-xl border border-white/[0.05] bg-white/[0.02] px-3 py-2.5">
+                            <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-white/[0.06] text-[10px] font-medium text-white/55">{step}</span>
+                            <div>
+                              <div className="text-[12px] font-medium text-white/80">{title}</div>
+                              <div className="mt-0.5 text-[10.5px] leading-relaxed text-white/35">{hint}</div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      {selection ? (
+                        <div className="mt-4 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] px-3 py-2.5 text-[11px] text-emerald-200/85">
+                          Object selected · {selection.w}×{selection.h}px at {selectionTime.toFixed(2)}s · mode {mode}. Press Analyze.
+                        </div>
+                      ) : (
+                        <div className="mt-4 rounded-xl border border-dashed border-white/[0.09] px-3 py-2.5 text-[11px] text-white/35">
+                          {mode === "particles"
+                            ? "No box needed for Particles — press Analyze when ready."
+                            : "Nothing selected yet. A confident AI suggestion is applied automatically, or you can drag a box on the video."}
+                        </div>
+                      )}
+                      {context ? (
+                        <div className="mt-3 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-white/35">
+                              <Sparkles className="size-3 text-primary" /> Scene estimate
+                            </div>
+                            <span className={cn("rounded-full border px-2 py-0.5 text-[9px]", confidenceTone(context.confidence_label))}>
+                              {Math.round(context.confidence * 100)}% · {context.confidence_label}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 text-[12px] font-medium capitalize text-white/85">
+                            {context.content_type.replace(/_/g, " ")}
+                          </div>
+                          <p className="mt-1 text-[10.5px] leading-relaxed text-white/40">{context.summary}</p>
+                          {context.estimates.length > 0 ? (
+                            <div className="mt-2 grid grid-cols-2 gap-1.5">
+                              {context.estimates.slice(0, 4).map((estimate) => (
+                                <div key={estimate.id} className="rounded-lg border border-white/[0.05] bg-black/20 px-2 py-1.5">
+                                  <div className="truncate text-[9px] uppercase tracking-wide text-white/30">{estimate.label}</div>
+                                  <div className="truncate text-[11px] text-white/70">{estimateValue(estimate) || "not identified"}</div>
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                          <p className="mt-2 text-[9px] text-white/25">Advisory estimate only — never used as a measurement.</p>
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              ) : currentTab === "summary" ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/30">Key measurements</div>
+                      <div className="mt-0.5 text-[10.5px] text-white/35">
+                        {result.mode} · {result.tracking.tracked_frame_count} frames analyzed
+                        {result.tracking.status !== "ok" ? ` · ${result.tracking.status}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-full border border-white/[0.07] bg-white/[0.03] px-2 py-0.5 text-[9.5px] text-white/45">
+                        Computed locally on CPU
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => downloadResult("csv", result)}
+                        className="rounded-md border border-white/[0.08] px-2 py-0.5 text-[9.5px] text-white/45 transition-colors hover:text-white"
+                      >
+                        CSV
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <Badge variant="outline">{result.mode}</Badge>
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {orderedMeasurements.slice(0, 6).map((measurement) => (
+                      <div
+                        key={measurement.id}
+                        className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5"
+                        title={measurement.note ?? undefined}
+                      >
+                        <div className="truncate text-[9.5px] uppercase tracking-wide text-white/35">{measurement.label}</div>
+                        <div className="mt-0.5 break-words text-[19px] font-semibold tabular-nums leading-tight text-white/90">
+                          {metricValue(measurement.value)}
+                        </div>
+                        <div className="mt-0.5 truncate text-[9.5px] text-white/35">
+                          {measurement.unit}
+                          {measurement.uncertainty !== null ? ` · ±${metricValue(measurement.uncertainty)}` : ""}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {orderedMeasurements.length > 6 ? (
+                    <details className="rounded-xl border border-white/[0.05] bg-white/[0.02] px-3 py-2 text-[10.5px] text-white/45">
+                      <summary className="cursor-pointer select-none hover:text-white/70">More values ({orderedMeasurements.length - 6})</summary>
+                      <div className="mt-2 space-y-1.5">
+                        {orderedMeasurements.slice(6).map((measurement) => (
+                          <div key={measurement.id} className="flex items-baseline justify-between gap-3">
+                            <span>{measurement.label}</span>
+                            <span className="font-mono tabular-nums text-white/80">
+                              {metricValue(measurement.value)} {measurement.unit}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  ) : null}
+
+                  {motionModel ? (
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Gravity fit</div>
+                        <div className="mt-0.5 truncate text-[13px] font-medium tabular-nums text-white/85">
+                          {motionModel.gravity_fit?.value !== undefined
+                            ? `${formatNumber(motionModel.gravity_fit.value, 1)} ${motionModel.gravity_fit.unit ?? motionModel.acceleration_unit ?? "px/s²"}`
+                            : "—"}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Restitution</div>
+                        <div className="mt-0.5 text-[13px] font-medium tabular-nums text-white/85">
+                          {motionModel.restitution_fit?.value !== undefined ? formatNumber(motionModel.restitution_fit.value, 3) : "—"}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Credible arcs</div>
+                        <div className="mt-0.5 text-[13px] font-medium tabular-nums text-white/85">{credibleArcs.length}</div>
+                      </div>
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Graphs</div>
+                        <div className="mt-0.5 text-[13px] font-medium tabular-nums text-white/85">{graphList.length}</div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <a
                       href={`/knowledge?analysis_id=${encodeURIComponent(result.analysis_id)}`}
-                      className="rounded-md border border-border/70 px-1.5 py-0.5 text-[9px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-                      title="Open evidence, derivation DAG and scientific claims"
+                      className="rounded-full border border-white/[0.07] bg-white/[0.02] px-2.5 py-1 text-[10px] text-white/45 transition-colors hover:text-white"
                     >
-                      knowledge
+                      Evidence &amp; claims
                     </a>
                     <button
                       type="button"
                       onClick={() => downloadResult("json", result)}
-                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground"
-                      title="Download JSON"
+                      className="rounded-full border border-white/[0.07] bg-white/[0.02] px-2.5 py-1 text-[10px] text-white/45 transition-colors hover:text-white"
                     >
-                      <Download className="size-3" />
+                      Download JSON
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => downloadResult("csv", result)}
-                      className="rounded-md px-1 py-0.5 font-mono text-[9px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground"
-                      title="Download measurements CSV"
-                    >
-                      CSV
-                    </button>
+                    {savedResult ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/20 bg-emerald-400/[0.06] px-2.5 py-1 text-[10px] text-emerald-300/85">
+                        <Check className="size-3" /> Saved — reopening from History will not re-run AI
+                      </span>
+                    ) : null}
                   </div>
+
+                  {orderedMeasurements.some((item) => item.note) ? (
+                    <details className="rounded-xl border border-white/[0.05] bg-white/[0.02] px-3 py-2 text-[10px] leading-relaxed text-white/40">
+                      <summary className="cursor-pointer select-none hover:text-white/65">How to read these numbers</summary>
+                      <div className="mt-2 space-y-1.5">
+                        {orderedMeasurements.filter((item) => item.note).slice(0, 6).map((item) => (
+                          <div key={item.id}>
+                            <span className="text-white/65">{item.label}:</span> {item.note}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  ) : null}
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {orderedMeasurements.slice(0, 6).map((measurement) => (
-                    <div
-                      key={measurement.id}
-                      className="rounded-xl border border-border/70 bg-background/45 p-3"
-                      title={measurement.note ?? undefined}
-                    >
-                      <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                        {measurement.label}
+              ) : currentTab === "graphs" ? (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[13px] font-medium tracking-tight text-white/90">Scientific graphs</div>
+                      <p className="mt-0.5 text-[10px] leading-relaxed text-white/35">
+                        Every point is computed from the track on CPU. Click a time-axis graph to seek the video.
+                      </p>
+                    </div>
+                    <span className="rounded-full border border-white/[0.07] bg-white/[0.03] px-2 py-0.5 text-[9px] text-white/40">
+                      {result.graph_selection?.graph_profile?.replace(/_/g, " ") || `${graphList.length} recipes`}
+                    </span>
+                  </div>
+
+                  {featuredGraphs.length > 0 ? (
+                    <div>
+                      <div className="mb-2 text-[9.5px] font-medium uppercase tracking-[0.16em] text-white/30">
+                        {result.mode === "motion" ? "Core Newtonian kinematics · v–t · a–t · v–s · a–s" : "Recommended graphs"}
                       </div>
-                      <div className="mt-0.5 break-words text-xl font-semibold tabular-nums leading-tight">
-                        {metricValue(measurement.value)}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-muted-foreground">
-                        {measurement.unit}
-                        {measurement.uncertainty !== null ? ` · ±${metricValue(measurement.uncertainty)}` : ""}
+                      <div className="space-y-3">
+                        {featuredGraphs.map((graph) => (
+                          <ScientificPlot
+                            key={graph.recipe_id}
+                            graph={graph}
+                            height={result.mode === "motion" ? 245 : 250}
+                            onSeek={seekForGraph(graph)}
+                          />
+                        ))}
                       </div>
                     </div>
-                  ))}
+                  ) : null}
+
+                  {otherGraphs.length > 0 ? (
+                    <div>
+                      <div className="mb-2 text-[9.5px] font-medium uppercase tracking-[0.16em] text-white/30">
+                        More graphs
+                      </div>
+                      <div className="mb-2.5 flex flex-wrap gap-1.5">
+                        {otherGraphs.map((graph) => (
+                          <button
+                            key={graph.recipe_id}
+                            type="button"
+                            onClick={() => setActiveGraphRecipe(graph.recipe_id)}
+                            className={cn(
+                              "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[10px] transition-colors",
+                              activeGraph?.recipe_id === graph.recipe_id
+                                ? "border-white/35 bg-white/10 text-white/80"
+                                : graph.status === "indeterminate"
+                                  ? "border-transparent text-white/25 hover:bg-white/[0.04] hover:text-white/50"
+                                  : "border-white/[0.06] text-white/50 hover:bg-white/[0.04] hover:text-white/85",
+                            )}
+                            title={graph.title}
+                          >
+                            {graph.recommended ? <span className="size-1.5 rounded-full bg-white" /> : null}
+                            {graph.short_label}
+                            {graph.status === "indeterminate" ? <span className="text-[8.5px] opacity-60">n/a</span> : null}
+                          </button>
+                        ))}
+                      </div>
+                      {activeGraph ? <ScientificPlot graph={activeGraph} height={300} onSeek={graphSeek} /> : null}
+                    </div>
+                  ) : null}
                 </div>
-                {orderedMeasurements.length > 6 ? (
-                  <details className="mt-3 text-[11px] text-muted-foreground">
-                    <summary className="cursor-pointer select-none">More values</summary>
-                    <div className="mt-2 space-y-1.5">
-                      {orderedMeasurements.slice(6).map((measurement) => (
-                        <div key={measurement.id} className="flex items-baseline justify-between gap-3">
-                          <span>{measurement.label}</span>
-                          <span className="font-mono tabular-nums text-foreground/90">
-                            {metricValue(measurement.value)} {measurement.unit}
-                          </span>
+              ) : currentTab === "physics" ? (
+                <div className="space-y-3">
+                  <div>
+                    <div className="text-[13px] font-medium tracking-tight text-white/90">Newtonian physics model</div>
+                    <p className="mt-0.5 text-[10px] leading-relaxed text-white/35">
+                      Each free-flight arc is fit as y(t) = y₀ + v_y0·t + ½a_y t²; image y points down. Fit windows are clamped at impacts.
+                    </p>
+                  </div>
+
+                  {motionModel ? (
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Fitted |a| free flight</div>
+                        <div className="mt-0.5 text-[17px] font-semibold tabular-nums text-white/90">
+                          {motionModel.gravity_fit?.value !== undefined
+                            ? formatNumber(motionModel.gravity_fit.value, Math.abs(motionModel.gravity_fit.value) >= 100 ? 1 : 3)
+                            : "—"}
                         </div>
-                      ))}
+                        <div className="mt-0.5 text-[9.5px] text-white/35">
+                          {String(motionModel.gravity_fit?.unit ?? motionModel.acceleration_unit ?? "px/s²")}
+                          {motionModel.gravity_fit?.r_squared_median !== undefined
+                            ? ` · R² ${formatNumber(motionModel.gravity_fit.r_squared_median, 3)}`
+                            : ""}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Credible arcs</div>
+                        <div className="mt-0.5 text-[17px] font-semibold tabular-nums text-white/90">
+                          {motionModel.gravity_fit?.arc_count ?? credibleArcs.length}
+                        </div>
+                        <div className="mt-0.5 text-[9.5px] text-white/35">{motionModel.bounce_times_s?.length ?? 0} impacts</div>
+                      </div>
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Restitution</div>
+                        <div className="mt-0.5 text-[17px] font-semibold tabular-nums text-white/90">
+                          {motionModel.restitution_fit?.value !== undefined
+                            ? formatNumber(motionModel.restitution_fit.value, 3)
+                            : "—"}
+                        </div>
+                        <div className="mt-0.5 text-[9.5px] text-white/35">
+                          {motionModel.restitution_fit?.count ? `${motionModel.restitution_fit.count} impact(s)` : "needs 2 credible arcs"}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] px-3 py-2.5">
+                        <div className="text-[9px] uppercase tracking-wide text-white/30">Spike repair</div>
+                        <div className="mt-0.5 text-[15px] font-medium tabular-nums text-white/85">
+                          {Number(motionModel.outlier_cleaning?.repaired_count ?? 0)} fixed
+                        </div>
+                        <div className="mt-0.5 text-[9.5px] leading-snug text-white/35">
+                          v window {String(motionModel.smoothing?.velocity_window_samples ?? "—")} · a window{" "}
+                          {String(motionModel.smoothing?.acceleration_window_samples ?? "—")}
+                        </div>
+                      </div>
                     </div>
-                  </details>
-                ) : null}
-                {orderedMeasurements.some((item) => item.note) ? (
-                  <div className="mt-2.5 space-y-1 text-[10px] leading-relaxed text-muted-foreground">
-                    {orderedMeasurements
-                      .filter((item) => item.note)
-                      .slice(0, 3)
-                      .map((item) => (
-                        <div key={item.id}>{item.note}</div>
-                      ))}
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <div className="rounded-2xl border border-dashed border-border/70 bg-background/20 px-4 py-6 text-center text-xs text-muted-foreground">
-                {mode === "particles"
-                  ? "No box needed — analyses full frame."
-                  : selection
-                    ? "Ready."
-                    : "Scrub to a meaningful frame, then draw a box over the object."}
-              </div>
-            )}
-          </div>
-        </div>
-      ) : null}
+                  ) : null}
 
-      {result && graphList.length > 0 ? (
-        <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
-          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex size-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
-                  <LineChart className="size-3.5" />
-                </div>
-                <h2 className="text-sm font-semibold tracking-tight text-white/90">Scientific graphs</h2>
-                <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[9px] text-white/45">
-                  {result.graph_selection?.graph_selection_source
-                    ? `selected by ${result.graph_selection.graph_selection_source.replace("openai_compatible:", "AI · ").replace("openrouter_decisions:", "AI decisions · ")}`
-                    : "local heuristics"}
-                </span>
-                {result.graph_selection?.graph_profile ? (
-                  <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[9px] text-white/45">
-                    {result.graph_selection.graph_profile.replace(/_/g, " ")}
-                  </span>
-                ) : null}
-              </div>
-              <p className="mt-1 text-[10px] text-white/35">
-                The AI selects recipe families; every plotted value is computed locally on CPU from the tracked series and ballistic fits. Click a time-axis graph to seek the video.
-              </p>
-            </div>
-            <span className="text-[10px] text-white/35">
-              {result.source.width}×{result.source.height} · {result.source.fps ? formatNumber(result.source.fps, 2) : "—"} fps
-            </span>
-          </div>
-
-          {featuredGraphs.length > 0 ? (
-            <div>
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[10px] font-medium uppercase tracking-[0.16em] text-white/35">
-                  {result.mode === "motion" ? "Core Newtonian kinematics · v–t · a–t · v–s · a–s" : "Recommended graphs"}
-                </div>
-                <div className="text-[10px] text-white/30">{featuredGraphs.length} computed locally</div>
-              </div>
-              <div className={cn("grid gap-3", featuredGraphs.length > 1 && "lg:grid-cols-2")}>
-                {featuredGraphs.map((graph) => (
-                  <ScientificPlot
-                    key={graph.recipe_id}
-                    graph={graph}
-                    height={result.mode === "motion" ? 270 : 285}
-                    onSeek={seekForGraph(graph)}
-                  />
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {otherGraphs.length > 0 ? (
-            <div className={cn(featuredGraphs.length > 0 && "mt-4")}>
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[10px] font-medium uppercase tracking-[0.16em] text-white/35">
-                  More scientific graphs
-                </div>
-                <span className="text-[10px] text-white/30">
-                  {result.mode === "motion" ? "position, phase portrait, energy/momentum, fit residuals & oscillation" : "additional recipes"}
-                </span>
-              </div>
-              <div className="mb-3 flex flex-wrap gap-1.5">
-                {otherGraphs.map((graph) => (
-                  <button
-                    key={graph.recipe_id}
-                    type="button"
-                    onClick={() => setActiveGraphRecipe(graph.recipe_id)}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] transition-colors",
-                      activeGraph?.recipe_id === graph.recipe_id
-                        ? "border-[#7db4ff]/45 bg-[#7db4ff]/10 text-[#b7d0ff]"
-                        : graph.status === "indeterminate"
-                          ? "border-transparent text-white/30 hover:bg-white/[0.04] hover:text-white/55"
-                          : "border-transparent text-white/50 hover:bg-white/[0.04] hover:text-white/85",
-                    )}
-                    title={graph.title}
-                  >
-                    {graph.recommended ? <span className="size-1.5 rounded-full bg-[#7db4ff]" /> : null}
-                    {graph.short_label}
-                    {graph.status === "indeterminate" ? <span className="text-[9px] opacity-60">n/a</span> : null}
-                  </button>
-                ))}
-              </div>
-              {activeGraph ? <ScientificPlot graph={activeGraph} height={330} onSeek={graphSeek} /> : null}
-            </div>
-          ) : null}
-
-          <details className="mt-3 text-[10px] text-white/35">
-            <summary className="cursor-pointer select-none hover:text-white/60">
-              All graph recipes &amp; why mass-dependent plots may be indeterminate
-            </summary>
-            <div className="mt-2 grid gap-1 sm:grid-cols-2">
-              {graphList.map((graph) => (
-                <button
-                  key={`all-${graph.recipe_id}`}
-                  type="button"
-                  onClick={() => {
-                    if (!featuredGraphs.some((featured) => featured.recipe_id === graph.recipe_id)) {
-                      setActiveGraphRecipe(graph.recipe_id);
-                    }
-                  }}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-1.5 text-left text-[10px] text-white/45 transition-colors hover:text-white/80"
-                >
-                  <span>{graph.title}</span>
-                  <span className={graph.status === "computed" ? "text-emerald-300/70" : "text-amber-300/70"}>
-                    {graph.status}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </details>
-        </div>
-      ) : result && result.charts.length > 0 ? (
-        <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {result.charts.map((chart) => (
-                <button
-                  key={chart.id}
-                  type="button"
-                  onClick={() => setActiveChart(chart.id)}
-                  className={cn(
-                    "rounded-full border px-3 py-1 text-xs transition-colors",
-                    chartDefinition?.id === chart.id
-                      ? "border-primary/50 bg-primary/12 text-primary"
-                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  {credibleArcs.length > 0 ? (
+                    <div className="overflow-x-auto rounded-xl border border-white/[0.06] bg-[#101013]">
+                      <table className="w-full min-w-[560px] text-left text-[10.5px]">
+                        <thead className="border-b border-white/[0.06] text-[9px] uppercase tracking-wider text-white/30">
+                          <tr>
+                            <th className="px-2.5 py-2 font-medium">Arc</th>
+                            <th className="px-2.5 py-2 font-medium">Flight window</th>
+                            <th className="px-2.5 py-2 font-medium">|a_y| fit</th>
+                            <th className="px-2.5 py-2 font-medium">R²</th>
+                            <th className="px-2.5 py-2 font-medium">Horizontal v</th>
+                            <th className="px-2.5 py-2 font-medium">RMS</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {credibleArcs.slice(0, 12).map((arc) => (
+                            <tr key={arc.arc_index} className="border-b border-white/[0.04] last:border-0">
+                              <td className="px-2.5 py-1.5 font-mono text-white/55">#{arc.arc_index}</td>
+                              <td className="px-2.5 py-1.5 font-mono text-white/50">
+                                {arc.start_time_s.toFixed(2)}–{arc.end_time_s.toFixed(2)} s
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono text-white/85">
+                                {formatNumber(arc.gravity_magnitude, 1)} {arc.acceleration_unit}
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono text-emerald-300/80">{formatNumber(arc.r_squared_y, 3)}</td>
+                              <td className="px-2.5 py-1.5 font-mono text-white/50">
+                                {formatNumber(arc.velocity_x_mean, 1)} {arc.speed_unit}
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono text-white/40">
+                                {formatNumber(arc.residual_rms, 2)} {motionModel?.length_unit ?? ""}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : oscillationModel ? (
+                    <div className="rounded-xl border border-white/[0.06] bg-[#101013] px-3 py-2.5 text-[11px] text-white/55">
+                      Periodic motion detected — ballistic arcs were skipped. Dominant sinusoid period{" "}
+                      {oscillationModel.period !== undefined ? `${formatNumber(Number(oscillationModel.period), 3)} s` : "unresolved"}
+                      {oscillationModel.r_squared !== undefined
+                        ? ` · fit R² ${formatNumber(Number(oscillationModel.r_squared), 3)}`
+                        : ""}
+                      .
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-white/[0.07] bg-white/[0.02] px-3 py-3 text-[11px] leading-relaxed text-white/40">
+                      No credible free-flight arc was resolved yet. For a bouncing ball, record a clip with at least one visible impact and free flight.
+                    </div>
                   )}
-                >
-                  {chart.label}
-                </button>
-              ))}
-            </div>
-            <span className="text-[10px] text-muted-foreground">
-              {result.source.width}×{result.source.height} · {result.source.fps ? formatNumber(result.source.fps, 2) : "—"} fps
-            </span>
-          </div>
-          {chartDefinition ? (
-            <MotionPlot
-              series={chartSeries}
-              xLabel={chartDefinition.x_label}
-              yLabel={chartDefinition.y_label}
-              markers={chartMarkers}
-              height={270}
-              onSeek={
-                chartDefinition.id !== "msd" &&
-                chartDefinition.id !== "speed-distribution" &&
-                chartDefinition.x_label.toLowerCase().includes("time")
-                  ? (x) => {
-                      const video = videoRef.current;
-                      const next = Math.max(0, Math.min(duration || x, x));
-                      if (video) video.currentTime = next;
-                      setCurrentTime(next);
-                    }
-                  : undefined
-              }
-            />
-          ) : null}
-        </div>
-      ) : null}
 
-      {motionModel ? (
-        <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex size-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
-                  <Activity className="size-3.5" />
+                  {motionModel ? (
+                    <p className="text-[9.5px] leading-relaxed text-white/25">
+                      Frame: {motionModel.coordinate_frame === "planar_calibrated" ? "calibrated planar" : "image pixels"} ·{" "}
+                      {String(motionModel.algorithm_version ?? "lenslab_kinematics.v1")}
+                    </p>
+                  ) : null}
                 </div>
-                <h2 className="text-sm font-semibold tracking-tight text-white/90">Newtonian physics model</h2>
-                <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[9px] text-white/45">
-                  {motionModel.coordinate_frame === "planar_calibrated" ? "calibrated planar frame" : "image pixel frame"}
-                </span>
-                {motionModel.gravity_fit ? (
-                  <span className="rounded-full border border-emerald-400/20 bg-emerald-400/10 px-2 py-0.5 text-[9px] text-emerald-200">
-                    free-flight fits credible
-                  </span>
-                ) : null}
-              </div>
-              <p className="mt-1 text-[10px] leading-relaxed text-white/35">
-                Per-arc ballistic fits model each free-flight segment as y(t) = y₀ + v_y0·t + ½a_y t² (image y increases downward); velocity is the local quadratic derivative with fit windows clamped at impacts.
-              </p>
-            </div>
-            {typeof motionModel.smoothing?.algorithm_version === "string" ? (
-              <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[9px] text-white/35">
-                {String(motionModel.smoothing.algorithm_version)}
-              </span>
-            ) : null}
-          </div>
-
-          <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
-              <div className="text-[10px] uppercase tracking-wide text-white/35">Fitted |a| (free flight)</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums text-white/90">
-                {motionModel.gravity_fit?.value !== undefined
-                  ? formatNumber(motionModel.gravity_fit.value, Math.abs(motionModel.gravity_fit.value) >= 100 ? 1 : 3)
-                  : "—"}
-              </div>
-              <div className="mt-0.5 text-[10px] text-white/40">
-                {String(motionModel.gravity_fit?.unit ?? motionModel.acceleration_unit ?? "px/s²")}
-                {motionModel.gravity_fit?.r_squared_median !== undefined
-                  ? ` · median R² ${formatNumber(motionModel.gravity_fit.r_squared_median, 3)}`
-                  : ""}
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
-              <div className="text-[10px] uppercase tracking-wide text-white/35">Credible free-flight arcs</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums text-white/90">
-                {motionModel.gravity_fit?.arc_count ?? credibleArcs.length}
-              </div>
-              <div className="mt-0.5 text-[10px] text-white/40">
-                {motionModel.bounce_times_s?.length ?? 0} impact candidates detected
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
-              <div className="text-[10px] uppercase tracking-wide text-white/35">Restitution (fit)</div>
-              <div className="mt-1 text-xl font-semibold tabular-nums text-white/90">
-                {motionModel.restitution_fit?.value !== undefined
-                  ? formatNumber(motionModel.restitution_fit.value, 3)
-                  : "—"}
-              </div>
-              <div className="mt-0.5 text-[10px] text-white/40">
-                {motionModel.restitution_fit?.count
-                  ? `post/pre vertical speed · ${motionModel.restitution_fit.count} impact(s)`
-                  : "requires two credible arcs around an impact"}
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
-              <div className="text-[10px] uppercase tracking-wide text-white/35">Track cleaning &amp; smoothing</div>
-              <div className="mt-1 text-sm font-medium tabular-nums text-white/85">
-                {Number(motionModel.outlier_cleaning?.repaired_count ?? 0)} spike(s) repaired
-              </div>
-              <div className="mt-0.5 text-[10px] leading-relaxed text-white/40">
-                v window {String(motionModel.smoothing?.velocity_window_samples ?? "—")} samples · a window{" "}
-                {String(motionModel.smoothing?.acceleration_window_samples ?? "—")} samples
-              </div>
-            </div>
-          </div>
-
-          {credibleArcs.length > 0 ? (
-            <div className="mt-3 overflow-x-auto rounded-xl border border-white/[0.06] bg-[#101013]">
-              <table className="w-full min-w-[620px] text-left text-[11px]">
-                <thead className="border-b border-white/[0.06] text-[9px] uppercase tracking-wider text-white/35">
-                  <tr>
-                    <th className="px-3 py-2 font-medium">Arc</th>
-                    <th className="px-3 py-2 font-medium">Flight window</th>
-                    <th className="px-3 py-2 font-medium">|a_y| fit</th>
-                    <th className="px-3 py-2 font-medium">R²</th>
-                    <th className="px-3 py-2 font-medium">Horizontal v</th>
-                    <th className="px-3 py-2 font-medium">Residual RMS</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {credibleArcs.slice(0, 10).map((arc) => (
-                    <tr key={arc.arc_index} className="border-b border-white/[0.04] last:border-0">
-                      <td className="px-3 py-2 font-mono text-white/60">#{arc.arc_index}</td>
-                      <td className="px-3 py-2 font-mono text-white/55">
-                        {arc.start_time_s.toFixed(2)}–{arc.end_time_s.toFixed(2)} s
-                      </td>
-                      <td className="px-3 py-2 font-mono text-white/85">
-                        {formatNumber(arc.gravity_magnitude, 1)} {arc.acceleration_unit}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-emerald-300/80">{formatNumber(arc.r_squared_y, 3)}</td>
-                      <td className="px-3 py-2 font-mono text-white/55">
-                        {formatNumber(arc.velocity_x_mean, 1)} {arc.speed_unit}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-white/45">
-                        {formatNumber(arc.residual_rms, 2)} {motionModel.length_unit ?? ""}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : oscillationModel ? (
-            <div className="mt-3 rounded-xl border border-white/[0.06] bg-[#101013] px-3 py-2.5 text-[11px] text-white/55">
-              Periodic/oscillatory motion detected — ballistic arc fitting was suppressed. Dominant sinusoid period{" "}
-              {oscillationModel.period !== undefined ? `${formatNumber(Number(oscillationModel.period), 3)} s` : "unresolved"}
-              {oscillationModel.r_squared !== undefined
-                ? ` · fit R² ${formatNumber(Number(oscillationModel.r_squared), 3)}`
-                : ""}
-              .
-            </div>
-          ) : (
-            <div className="mt-3 rounded-xl border border-dashed border-white/[0.07] bg-white/[0.02] px-3 py-2.5 text-[11px] text-white/40">
-              No credible free-flight arc was resolved yet. For a bouncing ball, record a clip with at least one visible impact and free flight; for an oscillator, the periodic sinusoid model is used instead.
-            </div>
-          )}
-        </div>
-      ) : null}
-
-      {result?.world3d && result.world3d.status !== "disabled" ? (
-        <World3DViewer payload={result.world3d} height={360} />
-      ) : null}
-
-      {result ? (
-        <details className="rounded-2xl border bg-card/25 px-4 py-3 text-xs text-muted-foreground">
-          <summary className="cursor-pointer select-none">Method, limitations &amp; raw result</summary>
-          <div className="mt-3 grid gap-4 lg:grid-cols-2">
-            <div>
-              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-foreground/80">
-                Limitations
-              </div>
-              <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-                {result.limitations.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-              {result.warnings.length > 0 ? (
-                <>
-                  <div className="mb-1.5 mt-3 text-[10px] font-semibold uppercase tracking-wide text-foreground/80">
-                    Warnings
+              ) : currentTab === "world" && result.world3d ? (
+                <World3DViewer payload={result.world3d} height={520} />
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[13px] font-medium tracking-tight text-white/90">Method &amp; limits</div>
+                      <div className="mt-0.5 text-[10px] text-white/35">
+                        {result.analysis_id} · revision data saved locally
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => downloadResult("json", result)}
+                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] px-2 py-1 text-[10px] text-white/50 transition-colors hover:text-white"
+                      >
+                        <Download className="size-3" /> JSON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadResult("csv", result)}
+                        className="rounded-md border border-white/[0.08] px-2 py-1 text-[10px] text-white/50 transition-colors hover:text-white"
+                      >
+                        CSV
+                      </button>
+                    </div>
                   </div>
-                  <ul className="list-disc space-y-1 pl-4 leading-relaxed text-amber-300/90">
-                    {result.warnings.slice(0, 8).map((item, index) => (
-                      <li key={`${item}-${index}`}>{item}</li>
-                    ))}
-                  </ul>
-                </>
-              ) : null}
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+                      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wide text-white/40">Limitations</div>
+                      <ul className="list-disc space-y-1 pl-4 text-[10.5px] leading-relaxed text-white/45">
+                        {result.limitations.slice(0, 10).map((item) => (
+                          <li key={item}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+                      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wide text-white/40">Warnings</div>
+                      {result.warnings.length > 0 ? (
+                        <ul className="list-disc space-y-1 pl-4 text-[10.5px] leading-relaxed text-amber-200/80">
+                          {result.warnings.slice(0, 10).map((item, index) => (
+                            <li key={`${item}-${index}`}>{item}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-[10.5px] text-white/35">None — tracking and fitting were clean.</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <details className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-[10px] text-white/40">
+                    <summary className="cursor-pointer select-none hover:text-white/65">Raw result JSON</summary>
+                    <pre className="scrollbar-thin mt-2 max-h-64 overflow-auto rounded-lg border border-white/[0.06] bg-black/30 p-3 font-mono text-[9.5px] leading-relaxed">
+                      {JSON.stringify(result, null, 2)}
+                    </pre>
+                  </details>
+
+                  <div className="text-[10px] leading-relaxed text-white/30">
+                    Tracking: {result.tracking.provider} · {result.tracking.tracked_frame_count}/
+                    {result.tracking.sampled_frame_count ?? result.tracking.frame_count} frames
+                    {result.tracking.frame_stride && result.tracking.frame_stride > 1 ? ` · stride 1/${result.tracking.frame_stride}` : ""}
+                    {result.tracking.start_time_s && result.tracking.start_time_s > 0 ? ` · from ${result.tracking.start_time_s.toFixed(2)}s` : ""}
+                    {result.tracking.stop_reason && result.tracking.stop_reason !== "end_of_video"
+                      ? ` · ${result.tracking.stop_reason.replace(/_/g, " ")}`
+                      : ""}
+                  </div>
+                </div>
+              )}
             </div>
-            <pre className="scrollbar-thin max-h-72 overflow-auto rounded-xl border bg-background/60 p-3 font-mono text-[10px] leading-relaxed">
-              {JSON.stringify(result, null, 2)}
-            </pre>
           </div>
-        </details>
+        </div>
       ) : null}
     </div>
   );
