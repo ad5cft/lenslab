@@ -30,18 +30,30 @@ cp .env.example .env.local
 
 ## Run locally
 
-Requires Node.js 20+ (developed against Node 22).
+Requires Node.js 20+ (developed against Node 22). From the repository root,
+`scripts/dev.sh` starts both the FastAPI backend and this console:
+
+```sh
+scripts/dev.sh    # API on :8000, console on :3000
+```
+
+Or run just the frontend (the backend must already be running at the API base):
 
 ```bash
 npm install
 npm run dev        # http://localhost:3000
 ```
 
-Start the backend from the repository root first:
+Start the backend from the repository root if it is not already running:
 
 ```bash
-uvicorn lenslab_api.app:create_app --factory --host 0.0.0.0 --port 8000
+lenslab-api
+# or: uvicorn lenslab_api.app:create_app --factory --host 0.0.0.0 --port 8000
 ```
+
+If the dashboard reports "Could not reach LensLab at http://localhost:8000",
+start the backend and press **Refresh** (or update the API base under
+**Connection settings**).
 
 ## Typecheck and production build
 

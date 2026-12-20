@@ -174,7 +174,13 @@ cat var/real-footage/juggle.lenslab/summary.txt
 
 ### Reference API console (optional)
 
-Start the backend first, then run the Next.js reference console:
+The quickest way to run both the API and the console together:
+
+```sh
+scripts/dev.sh    # API on :8000, console on :3000
+```
+
+Or start the backend first, then the Next.js console:
 
 ```sh
 lenslab-api    # http://localhost:8000
@@ -191,6 +197,10 @@ index), `/analysis` (sync analyses, jobs, pipeline), `/domains`, `/media`
 (video/audio/alignment), `/worlds` (revisions, corrections, entities, advice),
 and `/tools` (model comparison, uncertainty propagation, experiment planning).
 See [`frontend/README.md`](frontend/README.md). Requires Node.js 20+.
+
+If the console shows "Could not reach LensLab at http://localhost:8000", the API
+is not running or the configured base URL is wrong; start it with `lenslab-api`
+(or `scripts/dev.sh`) and press **Refresh**.
 
 ### Chemistry spectrum example (HTTP)
 

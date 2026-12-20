@@ -259,10 +259,15 @@ export default function DashboardPage() {
         <div className="mb-5 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">
           <div className="mb-1 font-semibold">Some backend calls failed</div>
           <ul className="list-disc space-y-1 pl-4 font-mono">
-            {errors.slice(0, 4).map((error, index) => (
+            {errors.map((error, index) => (
               <li key={index}>{error}</li>
             ))}
           </ul>
+          <div className="mt-2 text-destructive/80">
+            Start the API with <code className="font-mono">lenslab-api</code> or{" "}
+            <code className="font-mono">scripts/dev.sh</code>, or change the URL under
+            Connection settings.
+          </div>
         </div>
       )}
 
