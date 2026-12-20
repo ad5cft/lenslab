@@ -24,6 +24,10 @@ Every spatial result must specify its frame, such as image pixels, camera coordi
 
 The first kernel calibration is explicitly a **planar scale calibration**: a known image length maps to a known physical length, and image points are scaled relative to a chosen origin. It assumes the measured motion lies on the calibrated plane and perspective distortion is negligible or already corrected. It does not recover depth, camera pose, arbitrary 3D coordinates, or perspective-correct metric geometry. Results must not be described as general 3D reconstruction.
 
+Video Lab now also attaches an optional advisory `world3d` object from external 3D projects (LingBot-Map, VGGT, DUSt3R/MASt3R/CUT3R, Map2SLAM, COLMAP via a command adapter) or a built-in OpenCV multi-view CPU fallback. Reconstructed coordinates are scale-ambiguous (`scale_calibrated: false`) and never alter 2D measurement units or become physics parameters silently. Degenerate static-camera footage is reported as `static_camera_bearing_only` with a fronto-parallel bearing projection rather than fabricated depth.
+
+Scientific `graphs` are derived, CPU-computed visualizations of existing tracked series and domain models. The vision model may select only a graph profile/recipe IDs from a fixed catalog; it does not compute graph values. Graphs with missing prerequisites (for example kinetic energy without mass) are marked `indeterminate` with notes and are never converted into measurements.
+
 Temporal measurements must use source timestamps when available. Frame index alone is not a reliable clock when frame rate is variable, frames are dropped, or metadata is inaccurate.
 
 ## Estimation, not naive differencing

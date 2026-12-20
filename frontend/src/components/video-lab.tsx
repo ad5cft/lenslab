@@ -8,6 +8,7 @@ import {
   Clock,
   Download,
   Film,
+  LineChart,
   Loader2,
   Microscope,
   Palette,
@@ -33,6 +34,8 @@ import type {
   VideoRecord,
 } from "@/lib/types";
 import { MotionPlot, type MotionSeries } from "@/components/motion-plot";
+import { ScientificPlot } from "@/components/scientific-plot";
+import { World3DViewer } from "@/components/world3d-viewer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn, formatNumber } from "@/lib/utils";
@@ -125,6 +128,8 @@ function describeStage(progress: Record<string, unknown> | null | undefined, fal
       return `Computing scientific measurements…${tracked ? ` (${tracked} samples)` : ""}`;
     case "estimating_context":
       return "Estimating scene context & properties…";
+    case "reconstructing_3d":
+      return "Reconstructing 3D world & computing graphs…";
     case "complete":
       return "Finalising result…";
     case "failed":
@@ -182,6 +187,7 @@ export function VideoLab() {
   const [contextLoading, setContextLoading] = React.useState(false);
   const [contextError, setContextError] = React.useState<string | null>(null);
   const [activeChart, setActiveChart] = React.useState("");
+  const [activeGraphRecipe, setActiveGraphRecipe] = React.useState("");
   const [playing, setPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);
   const [duration, setDuration] = React.useState(0);
@@ -291,6 +297,7 @@ export function VideoLab() {
     setBusyProgress(null);
     setJobId(null);
     setActiveChart("");
+    setActiveGraphRecipe("");
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -345,6 +352,7 @@ export function VideoLab() {
     setBusyProgress(null);
     setJobId(null);
     setActiveChart("");
+    setActiveGraphRecipe("");
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
@@ -374,10 +382,35 @@ export function VideoLab() {
     setBusyProgress(null);
     setJobId(null);
     setActiveChart("");
+    setActiveGraphRecipe("");
     setPlaying(false);
     setCurrentTime(0);
     setDuration(0);
   };
+
+  // Deep-link from the sidebar/home recent list: /lab?video_id=...
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const requested = new URLSearchParams(window.location.search).get("video_id");
+    if (!requested || uploadedVideoId === requested) return;
+    const existing = recentVideos.find((item) => item.video_id === requested);
+    if (existing) {
+      chooseRecent(existing);
+      return;
+    }
+    let cancelled = false;
+    api<{ videos: VideoRecord[] }>("/v1/videos", { query: { limit: 200 } })
+      .then((response) => {
+        if (cancelled) return;
+        const found = (response.videos ?? []).find((item) => item.video_id === requested);
+        if (found) chooseRecent(found);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recentVideos, uploadedVideoId]);
 
   const naturalPoint = (event: React.PointerEvent<HTMLCanvasElement>): Point | null => {
     const canvas = canvasRef.current;
@@ -697,6 +730,7 @@ export function VideoLab() {
       setResult(response);
       if (response.context) setContext(response.context);
       setActiveChart(response.charts[0]?.id ?? "");
+      setActiveGraphRecipe(response.graphs?.[0]?.recipe_id ?? "");
       setBusyStage(null);
       setBusyProgress(null);
       const startTime = response.path[0]?.[0] ?? selectionTime;
@@ -764,6 +798,23 @@ export function VideoLab() {
     return chartDefinition.markers.map((x) => ({ x }));
   }, [chartDefinition]);
 
+  const activeGraph = React.useMemo(() => {
+    if (!result?.graphs || result.graphs.length === 0) return null;
+    return result.graphs.find((graph) => graph.recipe_id === activeGraphRecipe) ?? result.graphs[0];
+  }, [result, activeGraphRecipe]);
+
+  const graphSeek = React.useMemo(() => {
+    if (!activeGraph) return undefined;
+    const timeAxis = activeGraph.x_unit === "s" && activeGraph.x_label.toLowerCase().includes("time");
+    if (!timeAxis || activeGraph.status !== "computed") return undefined;
+    return (x: number) => {
+      const video = videoRef.current;
+      const next = Math.max(0, Math.min(duration || x, x));
+      if (video) video.currentTime = next;
+      setCurrentTime(next);
+    };
+  }, [activeGraph, duration]);
+
   const selectedMode = MODES.find((item) => item.id === mode) ?? MODES[0];
   const SelectedModeIcon = selectedMode.icon;
 
@@ -808,17 +859,17 @@ export function VideoLab() {
   return (
     <div className="mx-auto w-full max-w-6xl space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex size-9 items-center justify-center rounded-xl bg-primary/12 text-primary ring-1 ring-primary/25">
+        <div className="flex items-center gap-3">
+          <div className="flex size-9 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
             <Film className="size-4.5" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold tracking-tight">Video Lab</h1>
-            <p className="text-[11px] text-muted-foreground">Upload · select · measure</p>
+            <h1 className="text-xl font-semibold tracking-tight text-white">Video Lab</h1>
+            <p className="text-[11px] text-white/40">Upload · select · measure · graph · reconstruct</p>
           </div>
         </div>
         {videoSrc ? (
-          <Button variant="ghost" size="sm" onClick={resetVideo}>
+          <Button variant="ghost" size="sm" onClick={resetVideo} className="text-white/60 hover:text-white">
             <RotateCcw className="size-4" /> New video
           </Button>
         ) : null}
@@ -850,18 +901,18 @@ export function VideoLab() {
             if (next) chooseFile(next);
           }}
           className={cn(
-            "flex min-h-[420px] flex-col items-center justify-center rounded-3xl border border-dashed px-6 py-12 text-center transition-all",
+            "flex min-h-[380px] flex-col items-center justify-center rounded-[26px] border border-dashed px-6 py-12 text-center transition-all",
             dragActive
-              ? "border-primary bg-primary/10 shadow-[0_0_60px_-20px] shadow-primary/50"
-              : "border-border/80 bg-card/30 hover:border-primary/45",
+              ? "border-[#7db4ff]/70 bg-[#7db4ff]/[0.07] shadow-[0_0_60px_-24px] shadow-[#7db4ff]/50"
+              : "border-white/[0.09] bg-[#151518]/70 hover:border-white/[0.18]",
           )}
         >
-          <div className="flex size-16 items-center justify-center rounded-2xl border bg-background/60 text-primary shadow-sm">
+          <div className="flex size-16 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff] shadow-sm">
             <Upload className="size-6" />
           </div>
-          <h2 className="mt-5 text-xl font-medium tracking-tight">Drop a video</h2>
-          <p className="mt-1 text-xs text-muted-foreground">MP4 · MOV · WebM</p>
-          <Button className="mt-5" onClick={() => fileInputRef.current?.click()}>
+          <h2 className="mt-5 text-xl font-medium tracking-tight text-white">Drop a video</h2>
+          <p className="mt-1 text-xs text-white/40">MP4 · MOV · WebM · AVI — get measurements, graphs and 3D context</p>
+          <Button className="mt-5 bg-[#7db4ff] text-[#0c1424] hover:bg-[#99c4ff]" onClick={() => fileInputRef.current?.click()}>
             <Upload className="size-4" /> Choose file
           </Button>
           {recentVideos.length > 0 ? (
@@ -1014,6 +1065,34 @@ export function VideoLab() {
                   ) : null}
                   <span className="font-mono text-muted-foreground/80">{context.provider.replace("openai_compatible:", "vision API: ")}</span>
                 </div>
+                {context.graph_profile || (context.suggested_graphs && context.suggested_graphs.length > 0) ? (
+                  <div className="mt-2 rounded-lg border border-[#7db4ff]/20 bg-[#7db4ff]/[0.05] px-2.5 py-1.5 text-[10px] leading-relaxed text-white/50">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <LineChart className="size-3 text-[#9bb9ff]" />
+                      <span className="text-white/70">Planned graphs:</span>
+                      {context.graph_profile ? (
+                        <span className="rounded-full border border-white/10 px-1.5 py-0.5 font-mono text-[9px] text-white/55">
+                          {context.graph_profile.replace(/_/g, " ")}
+                        </span>
+                      ) : null}
+                      <span className="text-[9px] text-white/30">
+                        {context.graph_selection_source
+                          ? `chosen by ${context.graph_selection_source.replace("openai_compatible:", "AI · ").replace("openrouter_decisions:", "AI decisions · ")}`
+                          : ""}
+                      </span>
+                    </div>
+                    {context.suggested_graphs && context.suggested_graphs.length > 0 ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {context.suggested_graphs.slice(0, 7).map((recipe) => (
+                          <span key={recipe} className="rounded-md bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-white/45">
+                            {recipe.replace(/_/g, " ")}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="mt-1 text-[9px] text-white/30">AI only selects recipes; the app computes every point on CPU.</div>
+                  </div>
+                ) : null}
                 {context.suggested_mode === "motion" && context.suggested_operation === "oscillation" ? (
                   <p className="mt-2 rounded-lg border border-primary/25 bg-primary/5 px-2.5 py-1.5 text-[10px] leading-relaxed text-muted-foreground">
                     Periodic object motion detected. Motion mode runs the oscillation check automatically and reports period / frequency when a clear cycle is present.
@@ -1316,8 +1395,78 @@ export function VideoLab() {
         </div>
       ) : null}
 
-      {result && result.charts.length > 0 ? (
-        <div className="rounded-2xl border bg-card/45 p-4">
+      {result && (result.graphs?.length ?? 0) > 0 ? (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
+          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex size-7 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#9bb9ff]">
+                  <LineChart className="size-3.5" />
+                </div>
+                <h2 className="text-sm font-semibold tracking-tight text-white/90">Scientific graphs</h2>
+                <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[9px] text-white/45">
+                  {result.graph_selection?.graph_selection_source
+                    ? `selected by ${result.graph_selection.graph_selection_source.replace("openai_compatible:", "AI · ").replace("openrouter_decisions:", "AI decisions · ")}`
+                    : "local heuristics"}
+                </span>
+                {result.graph_selection?.graph_profile ? (
+                  <span className="rounded-full border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[9px] text-white/45">
+                    {result.graph_selection.graph_profile.replace(/_/g, " ")}
+                  </span>
+                ) : null}
+              </div>
+              <p className="mt-1 text-[10px] text-white/35">
+                The AI picks recipe families; every plotted value is computed locally from the tracked series. Click a time-axis graph to seek the video.
+              </p>
+            </div>
+            <span className="text-[10px] text-white/35">
+              {result.source.width}×{result.source.height} · {result.source.fps ? formatNumber(result.source.fps, 2) : "—"} fps
+            </span>
+          </div>
+          <div className="mb-3 flex flex-wrap gap-1.5">
+            {(result.graphs ?? []).map((graph) => (
+              <button
+                key={graph.recipe_id}
+                type="button"
+                onClick={() => setActiveGraphRecipe(graph.recipe_id)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] transition-colors",
+                  activeGraph?.recipe_id === graph.recipe_id
+                    ? "border-[#7db4ff]/45 bg-[#7db4ff]/10 text-[#b7d0ff]"
+                    : graph.status === "indeterminate"
+                      ? "border-transparent text-white/30 hover:bg-white/[0.04] hover:text-white/55"
+                      : "border-transparent text-white/50 hover:bg-white/[0.04] hover:text-white/85",
+                )}
+                title={graph.title}
+              >
+                {graph.recommended ? <span className="size-1.5 rounded-full bg-[#7db4ff]" /> : null}
+                {graph.short_label}
+                {graph.status === "indeterminate" ? <span className="text-[9px] opacity-60">n/a</span> : null}
+              </button>
+            ))}
+          </div>
+          {activeGraph ? <ScientificPlot graph={activeGraph} height={330} onSeek={graphSeek} /> : null}
+          <details className="mt-2 text-[10px] text-white/35">
+            <summary className="cursor-pointer select-none hover:text-white/60">All graph recipes &amp; why mass-dependent plots may be indeterminate</summary>
+            <div className="mt-2 grid gap-1 sm:grid-cols-2">
+              {(result.graphs ?? []).map((graph) => (
+                <button
+                  key={`all-${graph.recipe_id}`}
+                  type="button"
+                  onClick={() => setActiveGraphRecipe(graph.recipe_id)}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-1.5 text-left text-[10px] text-white/45 transition-colors hover:text-white/80"
+                >
+                  <span>{graph.title}</span>
+                  <span className={graph.status === "computed" ? "text-emerald-300/70" : "text-amber-300/70"}>
+                    {graph.status}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </details>
+        </div>
+      ) : result && result.charts.length > 0 ? (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#151518]/80 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               {result.charts.map((chart) => (
@@ -1362,6 +1511,10 @@ export function VideoLab() {
             />
           ) : null}
         </div>
+      ) : null}
+
+      {result?.world3d && result.world3d.status !== "disabled" ? (
+        <World3DViewer payload={result.world3d} height={360} />
       ) : null}
 
       {result ? (

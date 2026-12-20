@@ -1,4 +1,4 @@
-# External ecosystem assessment (19 repositories)
+# External ecosystem assessment (24 repositories)
 
 LensLab's production core stays lightweight: **NumPy + OpenCV + FastAPI (and
 optional SciPy)**. The projects below were inspected (README, repository
@@ -26,6 +26,11 @@ reported by `GET /v1/ecosystem`.
 | [borglab/gtsam](https://github.com/borglab/gtsam) | BSD-style (repository license) | Factor-graph smoothing/SLAM | Optional trajectory/calibration smoother for future 3D workflows. |
 | [pydata/xarray](https://github.com/pydata/xarray) | Apache-2.0 | Labeled N-D arrays | Optional labeled-array/NetCDF export target. |
 | [zarr-developers/zarr-python](https://github.com/zarr-developers/zarr-python) | MIT | Chunked compressed arrays | Optional large video/track artifact storage target. |
+| [Robbyant/lingbot-map](https://github.com/Robbyant/lingbot-map) | Apache-2.0 | Feed-forward streaming 3D reconstruction | Primary optional 3D backend through `tools/lingbot_map_runner.py` (`LINGBOT_MAP_PYTHON`/`LINGBOT_MAP_MODEL`; needs CUDA + weights). Returns camera poses, world points, point cloud and object 3D samples. |
+| [Robbyant/lingbot-map-v2](https://github.com/Robbyant/lingbot-map-v2) | Apache-2.0 | Reconsolidatable streaming 3D reconstruction | Optional LingBot-Map 2.0 backend via the same runner contract. |
+| [robbyant-research/Map2SLAM](https://github.com/robbyant-research/Map2SLAM) | see repository | Real-time SLAM on LingBot-Map | Optional external command adapter (`LENSLAB_3D_COMMAND` + `result.json` contract). |
+| [naver/mast3r](https://github.com/naver/mast3r) | see repository (metadata NOASSERTION) | Matching-aware dense stereo | Optional external command adapter for dense point maps. |
+| [CUT3R/CUT3R](https://github.com/CUT3R/CUT3R) | see repository (metadata NOASSERTION) | Continuous 3D reconstruction transformer | Optional external command adapter for streaming point maps. |
 | [cvat-ai/cvat](https://github.com/cvat-ai/cvat) | MIT | Annotation platform | Optional annotation exchange/ground-truth workflow. |
 
 ## Implemented generalizations
@@ -50,7 +55,14 @@ reported by `GET /v1/ecosystem`.
   the app to work. Their weights/licensing and GPU dependencies need explicit
   deployment decisions.
 - No GPU is assumed. Geometry/3D backends are optional so a monocular video is
-  never silently given a fake metric scale.
+  never silently given a fake metric scale. The built-in CPU fallback is a
+  sparse ORB/essential-matrix chain; static-camera clips are labelled
+  `static_camera_bearing_only` (fronto-parallel bearing projection, no invented
+  depth), while LingBot-Map/VGGT/DUSt3R/etc. can be plugged in for dense or
+  learned reconstruction. `result.json` contract is documented in `docs/API.md`.
+- Scientific graphs are computed deterministically by `lenslab_graphs.py`;
+  vision models only pick recipe IDs/profiles from a fixed catalog, so the AI
+  never fabricates plotted numbers.
 - Validation uses real internet data/videos; see
   [`FRONTIER_VALIDATION.md`](FRONTIER_VALIDATION.md) and
   [`REAL_DATA_VALIDATION.md`](REAL_DATA_VALIDATION.md).

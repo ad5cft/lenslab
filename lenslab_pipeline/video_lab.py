@@ -16,6 +16,7 @@ unit and limitation.
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,9 @@ from lenslab_domains.statistics import StatisticsError, ols_linear
 from lenslab_video import extract_aperture_photometry, track_particles, track_selected_region
 
 from .vision_context import estimate_observation_context
+from lenslab_3d import reconstruct_video_world3d
 from lenslab_evidence import attach_common_evidence
+from lenslab_graphs import build_video_lab_graphs, local_graph_selection
 
 from .pipeline import _analyze_track, _validate_calibration
 
@@ -228,6 +231,51 @@ def _ensure_video_lab_evidence(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _attach_graphs(result: dict[str, Any], context: dict[str, Any] | None) -> None:
+    """Attach deterministic graphs selected by the AI profile or local heuristics."""
+    context_data = context if isinstance(context, dict) else {}
+    local_selection = local_graph_selection({
+        **context_data,
+        "suggested_mode": context_data.get("suggested_mode") or result.get("mode"),
+    })
+    graph_profile = context_data.get("graph_profile") or local_selection["graph_profile"]
+    suggested_graphs = context_data.get("suggested_graphs") or local_selection["suggested_graphs"]
+    graph_selection = {
+        "graph_profile": graph_profile,
+        "suggested_graphs": list(suggested_graphs),
+        "graph_selection_source": context_data.get("graph_selection_source") or local_selection["graph_selection_source"],
+        "graph_rationale": context_data.get("graph_rationale") or local_selection["graph_rationale"],
+    }
+    result["graph_selection"] = graph_selection
+    try:
+        result["graphs"] = build_video_lab_graphs(result, {**context_data, **graph_selection})
+    except Exception as error:  # noqa: BLE001 - graph failure must not fail measurements
+        result["graphs"] = []
+        result.setdefault("warnings", []).append(f"graph generation skipped: {error}")
+
+
+def _attach_world3d(result: dict[str, Any], path: Path, progress: Any | None = None) -> None:
+    """Run optional 3D world reconstruction without affecting 2D measurements."""
+    mode = str(result.get("mode") or "motion")
+    all_modes = os.environ.get("LENSLAB_3D_ALL_MODES", "").strip().lower() in {"1", "true", "yes", "on"}
+    if mode != "motion" and not all_modes:
+        return
+    try:
+        result["world3d"] = reconstruct_video_world3d(path, result=result, progress=progress)
+    except Exception as error:  # noqa: BLE001 - 3D is optional and advisory
+        result["world3d"] = {
+            "schema_version": 1,
+            "provider": "opencv_sfm",
+            "status": "failed",
+            "warnings": [f"3D reconstruction skipped: {error}"],
+            "limitations": ["3D reconstruction failed; 2D measurements are unaffected"],
+            "point_cloud": {"count": 0, "points": [], "colors": [], "sampled_from": 0},
+            "camera": {"poses": [], "trajectory": []},
+            "object_trajectory": [],
+            "accuracy": {"scale_calibrated": False},
+        }
+
+
 def _attach_context(
     result: dict[str, Any],
     path: Path,
@@ -236,7 +284,7 @@ def _attach_context(
     start_time_s: float,
     progress: Any | None = None,
 ) -> dict[str, Any]:
-    """Attach non-authoritative observation context and AI/heuristic estimates."""
+    """Attach non-authoritative observation context, graphs and optional 3D."""
     if progress is not None:
         try:
             progress({"stage": "estimating_context", "mode": result.get("mode", "video")})
@@ -252,6 +300,8 @@ def _attach_context(
         result.setdefault("warnings", []).append(f"observation context estimate skipped: {error}")
         result["context"] = None
         result["estimates"] = []
+        _attach_graphs(result, None)
+        _attach_world3d(result, path, progress)
         return attach_common_evidence(_ensure_video_lab_evidence(result))
     result["context"] = context
     result["estimates"] = list(context.get("estimates", []))
@@ -259,6 +309,8 @@ def _attach_context(
         result.setdefault("warnings", []).extend(
             f"context: {warning}" for warning in context["warnings"]
         )
+    _attach_graphs(result, context)
+    _attach_world3d(result, path, progress)
     return attach_common_evidence(_ensure_video_lab_evidence(result))
 
 
@@ -1076,6 +1128,7 @@ def analyze_video_lab(
                     best_axis = axis_name
             if best_oscillation is not None and best_r2 >= 0.6:
                 strong_oscillation = True
+                best_oscillation["axis"] = best_axis
                 domain_results["physics_oscillation"] = best_oscillation
                 osc_measured = {item["id"]: item for item in best_oscillation.get("measurements", [])}
                 period = osc_measured.get("oscillation-period", {})
@@ -1221,6 +1274,8 @@ def analyze_video_lab(
             _series("red", "Mean red", "0–255", times, mean_rgb[:, 0]),
             _series("green", "Mean green", "0–255", times, mean_rgb[:, 1]),
             _series("blue", "Mean blue", "0–255", times, mean_rgb[:, 2]),
+            _series("lab_a", "Lab a*", "Lab", times, mean_lab[:, 1] if len(mean_lab) else np.zeros(len(times))),
+            _series("lab_b", "Lab b*", "Lab", times, mean_lab[:, 2] if len(mean_lab) else np.zeros(len(times))),
             _series("hue", "Hue", "degrees", times, hue_lab),
             _series("brightness", "Brightness", "0–255", times, brightness),
             _series("delta_e", "Colour change ΔE", "CIE76", times, delta_e),

@@ -224,7 +224,7 @@ class MultiDomainVideoLabTests(unittest.TestCase):
                     ecosystem = client.get("/v1/ecosystem")
                     self.assertEqual(ecosystem.status_code, 200)
                     payload = ecosystem.json()
-                    self.assertEqual(payload["summary"]["projects"], 19)
+                    self.assertEqual(payload["summary"]["projects"], 24)
                     ids = {item["id"] for item in payload["items"]}
                     self.assertTrue({"sam2", "scikit-image", "trackpy", "xarray", "zarr", "cvat"}.issubset(ids))
                     self.assertTrue(all(item["url"].startswith("https://github.com/") for item in payload["items"]))

@@ -46,6 +46,17 @@ from typing import Any
 import cv2
 import numpy as np
 
+from lenslab_graphs import (
+    ALLOWED_GRAPH_PROFILE_IDS,
+    ALLOWED_GRAPH_RECIPE_IDS,
+    GRAPH_PROFILES,
+    GRAPH_RECIPES,
+    local_graph_selection,
+    recipes_for_profile,
+    validate_graph_profile,
+    validate_graph_recipes,
+)
+
 CONTEXT_SCHEMA_VERSION = 1
 _MODE_IDS = ("motion", "growth", "color", "particles", "photometry")
 _DEFAULT_OPENROUTER_MODEL = "google/gemma-4-26b-a4b-it:free"
@@ -714,6 +725,11 @@ def _local_context(
     requires_confirmation = bool(
         confidence < 0.62 or (len(candidates) > 1 and confidence - float(candidates[1].get("confidence", 0.0)) < 0.12)
     )
+    graph_selection = local_graph_selection({
+        "suggested_mode": selected_mode,
+        "content_type": content_type,
+        "suggested_operation": suggested_operation,
+    })
     return {
         "schema_version": CONTEXT_SCHEMA_VERSION,
         "provider": "local_heuristics",
@@ -721,6 +737,7 @@ def _local_context(
         "recommended_domain": domain,
         "suggested_mode": selected_mode,
         "suggested_operation": suggested_operation,
+        **graph_selection,
         "confidence": round(confidence, 3),
         "confidence_label": _confidence_label(confidence),
         "requires_confirmation": requires_confirmation,
@@ -898,7 +915,10 @@ def _call_chat_vision_model(
                 "You are assisting a scientific observation tool. Analyse the supplied video frames. "
                 "Return ONLY a JSON object with keys: content_type (short string), domain (one of mechanics, biology, chemistry, physics, astronomy, materials, earth, neuroscience, other), "
                 "suggested_mode (one of motion, growth, color, particles, photometry), suggested_operation (optional, e.g. oscillation), confidence 0..1, summary (one sentence), "
+                "graph_profile (choose one: " + ", ".join(ALLOWED_GRAPH_PROFILE_IDS) + "), "
+                "suggested_graphs (array of recipe ids from this fixed list; choose the most useful 3-8 for scientists: " + ", ".join(ALLOWED_GRAPH_RECIPE_IDS) + "), "
                 "estimates (array of objects with category in object_type, plant_type, material, surface, mass_kg, data_type; label; value optional; unit optional; range optional [low, high]; confidence 0..1; basis; assumptions; limitations). "
+                "The application computes all graph data locally; do NOT calculate graph values or numbers. "
                 "Be explicit when a property (especially mass) cannot be determined from video alone. "
                 "Do not fabricate precise physical values; estimates are low-confidence hypotheses only. "
                 f"Local heuristic context: mode={local.get('suggested_mode')}, content_type={local.get('content_type')}, bbox={bbox}, start_time_s={start_time_s}."
@@ -1025,6 +1045,22 @@ def _call_decisions_model(
                     "generic_video": "None of the above or unclear.",
                 },
             },
+            "graph_profile": {
+                "type": "choice",
+                "instructions": (
+                    "Choose the most scientifically useful graph profile for these frames. "
+                    "The application computes all graph data locally; this only selects the recipe family."
+                ),
+                "criteria": {
+                    "newtonian_mechanics": "Macroscopic moving object (bouncing ball, projectile, cart): position-time, v-t, a-t, v-s, a-s, phase portrait, energy/momentum when mass exists.",
+                    "oscillator_mechanics": "Periodic/oscillatory motion (pendulum, spring, oscillator): position, velocity, acceleration, phase portrait, sinusoid fit.",
+                    "growth_biology": "Plant/seedling/organism growth timelapse: growth curve, growth rate, log growth, size and colour over time.",
+                    "colour_chemistry": "Colour-changing liquid or surface: RGB channels, colour change ΔE, Lab chromaticity trajectory, brightness.",
+                    "particle_tracking": "Many independent particles under microscopy/tracking: log-log MSD, speed distribution, particle tracks and count.",
+                    "photometry_astronomy": "Point light source, star or brightness observation: light curve, normalized flux, raw/background, phase-folded light curve.",
+                    "generic_observation": "Unclear observation type; a safe generic position/series overview.",
+                },
+            },
         },
     }
     url = _decisions_endpoint(os.environ["LENSLAB_VISION_API_URL"].strip())
@@ -1081,6 +1117,16 @@ def _call_decisions_model(
         + (f", type confidence {content_confidence:.2f}" if content_confidence is not None else "")
         + ")."
     )
+    graph_answer = answers.get("graph_profile")
+    graph_profile = None
+    if isinstance(graph_answer, dict) and graph_answer.get("type") == "choice":
+        graph_profile = validate_graph_profile(graph_answer.get("choice"))
+    if graph_profile is None:
+        graph_profile = local_graph_selection({
+            "suggested_mode": mode,
+            "content_type": content_type,
+            "suggested_operation": suggested_operation,
+        })["graph_profile"]
     parsed: dict[str, Any] = {
         "content_type": content_type,
         "domain": domain,
@@ -1088,11 +1134,17 @@ def _call_decisions_model(
         "confidence": round(confidence, 4),
         "summary": summary,
         "estimates": [],
+        "graph_profile": graph_profile,
+        "suggested_graphs": recipes_for_profile(graph_profile),
     }
     if suggested_operation:
         parsed["suggested_operation"] = suggested_operation
     if mode_prob is not None and math.isfinite(mode_prob):
         parsed["decision_probability"] = round(mode_prob, 4)
+    if graph_answer is not None:
+        graph_confidence = _answer_confidence(graph_answer, graph_profile)
+        if graph_confidence is not None:
+            parsed["graph_confidence"] = round(graph_confidence, 4)
     return parsed, f"openrouter_decisions:{model}"
 
 
@@ -1187,6 +1239,30 @@ def _merge_vision_response(local: dict[str, Any], parsed: dict[str, Any], provid
     summary = parsed.get("summary")
     if isinstance(summary, str) and summary.strip():
         merged["summary"] = summary.strip()[:500]
+    # Lightweight graph selection: the model only picks a profile / recipe ids;
+    # all numbers are computed by lenslab_graphs on the CPU.
+    graph_profile = validate_graph_profile(parsed.get("graph_profile"))
+    suggested_graphs = validate_graph_recipes(parsed.get("suggested_graphs"))
+    if graph_profile is not None or suggested_graphs:
+        if graph_profile is None:
+            base_context = {
+                "suggested_mode": merged.get("suggested_mode"),
+                "content_type": merged.get("content_type"),
+                "suggested_operation": merged.get("suggested_operation"),
+            }
+            graph_profile = local_graph_selection(base_context)["graph_profile"]
+        if suggested_graphs:
+            # The profile's default recipes are kept first so the AI's selected
+            # family stays coherent; explicit valid recipe ids are appended.
+            merged["suggested_graphs"] = list(dict.fromkeys([*recipes_for_profile(graph_profile), *suggested_graphs]))
+        else:
+            merged["suggested_graphs"] = recipes_for_profile(graph_profile)
+        merged["graph_profile"] = graph_profile
+        merged["graph_selection_source"] = provider
+        merged["graph_rationale"] = (
+            f"vision provider {provider} selected graph profile {graph_profile}; "
+            "all graph data is computed locally by the app"
+        )
     raw_estimates = parsed.get("estimates")
     api_estimates: list[dict[str, Any]] = []
     if isinstance(raw_estimates, list):

@@ -1,0 +1,1253 @@
+"""Optional 3D world reconstruction for Video Lab.
+
+The heavy lifting is deliberately delegated to external 3D reconstruction
+projects through adapters; LensLab does not bundle or auto-download neural
+weights.  Supported backends:
+
+* ``lingbot-map`` / ``lingbot-map-v2`` (Robbyant, Apache-2.0): streaming
+  feed-forward 3D reconstruction.  Configure ``LINGBOT_MAP_PYTHON``,
+  ``LINGBOT_MAP_MODEL`` and optionally ``LINGBOT_MAP_REPO``.  LensLab runs
+  ``tools/lingbot_map_runner.py`` in that environment and reads its JSON
+  contract.
+* ``external`` / named backends (``vggt``, ``dust3r``, ``mast3r``,
+  ``cut3r``, ``map2slam``, ``colmap``): run a configured command template via
+  ``LENSLAB_3D_COMMAND`` with ``{video}``, ``{output_dir}`` and
+  ``{observations}`` placeholders.  The command must write ``result.json`` in
+  the same contract described in ``docs/API.md``.
+* ``opencv`` (built-in fallback): a fast CPU multi-view feature/essential-matrix
+  chain with sparse triangulation.  It produces camera poses and a sparse point
+  cloud up to scale, and detects the degenerate static-camera case honestly
+  (bearing-only fronto-parallel projection, no invented depth).
+
+All outputs are scale-ambiguous unless a metric calibration is explicitly
+supplied; ``world3d`` never injects metric scale into physics measurements.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+WORLD3D_SCHEMA_VERSION = 1
+WORLD3D_ALGORITHM_VERSION = "lenslab_3d.v1"
+DEFAULT_KEYFRAMES = 10
+DEFAULT_MAX_DIM = 360
+DEFAULT_CLOUD_POINTS = 700
+DEFAULT_OBSERVATION_POINTS = 240
+
+_EXTERNAL_BACKENDS = {
+    "lingbot-map": "lingbot-map",
+    "lingbot": "lingbot-map",
+    "lingbot-map-v2": "lingbot-map",
+    "vggt": "vggt",
+    "dust3r": "dust3r",
+    "mast3r": "mast3r",
+    "cut3r": "cut3r",
+    "map2slam": "map2slam",
+    "colmap": "colmap",
+    "external": "external",
+    "command": "external",
+}
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off", "disabled"}
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value > 0.0 else default
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+def _finite_round(value: Any, digits: int = 6) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return round(number, digits)
+
+
+def _image_point_to_ray(u: float, v: float, intrinsics: dict[str, float]) -> np.ndarray:
+    fx = float(intrinsics["fx"])
+    fy = float(intrinsics["fy"])
+    cx = float(intrinsics["cx"])
+    cy = float(intrinsics["cy"])
+    return np.asarray([(u - cx) / fx, (v - cy) / fy, 1.0], dtype=np.float64)
+
+
+def _make_intrinsics(width: int, height: int) -> dict[str, float]:
+    # Standard single-camera focal prior for a sparse CPU reconstruction.  It
+    # is an approximation, stated in accuracy/limitations, not a calibrated K.
+    f = 0.9 * float(max(width, height))
+    return {
+        "fx": round(f, 4),
+        "fy": round(f, 4),
+        "cx": round(width / 2.0, 4),
+        "cy": round(height / 2.0, 4),
+        "source": "assumed_pinhole_focal_0.9_max_dim",
+    }
+
+
+def _intrinsics_matrix(intrinsics: dict[str, float]) -> np.ndarray:
+    return np.asarray(
+        [
+            [intrinsics["fx"], 0.0, intrinsics["cx"]],
+            [0.0, intrinsics["fy"], intrinsics["cy"]],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _sample_video_frames(
+    video_path: Path,
+    times: list[float],
+    *,
+    max_dim: int,
+) -> list[dict[str, Any]]:
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return []
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    frames: list[dict[str, Any]] = []
+    for index, time_s in enumerate(times):
+        capture.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(time_s)) * 1000.0)
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            continue
+        original_h, original_w = frame.shape[:2]
+        scale = min(1.0, float(max_dim) / float(max(original_w, original_h)))
+        if scale < 1.0:
+            new_w = max(3, int(round(original_w * scale)))
+            new_h = max(3, int(round(original_h * scale)))
+            frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        frames.append({
+            "frame_index": index,
+            "timestamp_s": float(time_s),
+            "bgr": frame,
+            "width": frame.shape[1],
+            "height": frame.shape[0],
+            "original_width": original_w,
+            "original_height": original_h,
+            "scale_x": frame.shape[1] / max(1.0, float(original_w)),
+            "scale_y": frame.shape[0] / max(1.0, float(original_h)),
+        })
+    capture.release()
+    return frames
+
+
+def _feature_detect(gray: np.ndarray, *, max_features: int = 900) -> tuple[list[cv2.KeyPoint], np.ndarray | None]:
+    # ORB is fast and dependency-free; short synthetic clips and real footage
+    # both produce enough matches for a sparse CPU reconstruction attempt.
+    try:
+        orb = cv2.ORB_create(nfeatures=max_features, scaleFactor=1.2, nlevels=6, fastThreshold=12)
+        keypoints, descriptors = orb.detectAndCompute(gray, None)
+    except cv2.error:
+        return [], None
+    if descriptors is None or not keypoints:
+        return [], None
+    return list(keypoints), descriptors
+
+
+def _match_pair(
+    kp1: list[cv2.KeyPoint],
+    desc1: np.ndarray | None,
+    kp2: list[cv2.KeyPoint],
+    desc2: np.ndarray | None,
+) -> tuple[list[cv2.DMatch], np.ndarray, np.ndarray]:
+    if desc1 is None or desc2 is None or not kp1 or not kp2:
+        return [], np.empty((0, 2), dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+    try:
+        raw = matcher.knnMatch(desc1, desc2, k=2)
+    except cv2.error:
+        return [], np.empty((0, 2), dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+    good: list[cv2.DMatch] = []
+    for pair in raw:
+        if len(pair) < 2:
+            continue
+        first, second = pair
+        if first.distance < 0.76 * second.distance:
+            good.append(first)
+    if not good:
+        return [], np.empty((0, 2), dtype=np.float64), np.empty((0, 2), dtype=np.float64)
+    pts1 = np.asarray([kp1[match.queryIdx].pt for match in good], dtype=np.float64)
+    pts2 = np.asarray([kp2[match.trainIdx].pt for match in good], dtype=np.float64)
+    return good, pts1, pts2
+
+
+def _static_bearing_reconstruction(
+    video_path: Path,
+    frames: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    *,
+    max_points: int = DEFAULT_CLOUD_POINTS,
+    warning: str | None = None,
+) -> dict[str, Any]:
+    """Honest degenerate-camera reconstruction.
+
+    With no camera translation/parallax a single view cannot determine depth.
+    We project tracked and scene feature points onto an arbitrary fronto-parallel
+    plane at z=1 camera unit and label the result ``static_camera_bearing_only``.
+    """
+    first = frames[0]
+    width, height = first["width"], first["height"]
+    intrinsics = _make_intrinsics(width, height)
+    K_inv = np.linalg.inv(_intrinsics_matrix(intrinsics))
+    bgr = first["bgr"]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    keypoints, _descriptors = _feature_detect(gray, max_features=max(500, max_points * 2))
+    ordered = sorted(keypoints, key=lambda item: item.response, reverse=True)
+    points: list[list[float]] = []
+    colors: list[list[int]] = []
+    for keypoint in ordered:
+        u, v = keypoint.pt
+        x, y, z = K_inv @ np.asarray([u, v, 1.0])
+        x, y = x / z, y / z
+        points.append([round(float(x), 6), round(float(y), 6), 1.0])
+        bx, by = int(round(u)), int(round(v))
+        bx = max(0, min(width - 1, bx))
+        by = max(0, min(height - 1, by))
+        blue, green, red = [int(c) for c in bgr[by, bx]]
+        colors.append([red, green, blue])
+        if len(points) >= max_points:
+            break
+    if len(points) < 8:
+        # Smooth/flat synthetic frames may contain too few ORB corners; sample
+        # a labelled fronto-parallel grid so the bearing-only scene is still
+        # visible without inventing depth detail.
+        points = []
+        colors = []
+        grid = 18
+        for gy in range(grid):
+            v = (gy + 0.5) / grid * height
+            by = max(0, min(height - 1, int(round(v))))
+            for gx in range(grid):
+                u = (gx + 0.5) / grid * width
+                bx = max(0, min(width - 1, int(round(u))))
+                x, y, z = K_inv @ np.asarray([u, v, 1.0])
+                x, y = x / z, y / z
+                points.append([round(float(x), 6), round(float(y), 6), 1.0])
+                blue, green, red = [int(c) for c in bgr[by, bx]]
+                colors.append([red, green, blue])
+                if len(points) >= max_points:
+                    break
+            if len(points) >= max_points:
+                break
+
+    object_trajectory: list[dict[str, Any]] = []
+    for item in observations[:DEFAULT_OBSERVATION_POINTS]:
+        time_value = _finite_round(item.get("timestamp_s"))
+        u = _finite_round(item.get("u"))
+        v = _finite_round(item.get("v"))
+        if time_value is None or u is None or v is None:
+            continue
+        # u/v are in original image pixels; convert to resized frame pixels.
+        u_scaled = u * float(first["scale_x"])
+        v_scaled = v * float(first["scale_y"])
+        ray = K_inv @ np.asarray([u_scaled, v_scaled, 1.0])
+        if abs(ray[2]) < 1e-12:
+            continue
+        ray = ray / ray[2]
+        object_trajectory.append({
+            "timestamp_s": time_value,
+            "position": [round(float(ray[0]), 6), round(float(ray[1]), 6), 1.0],
+            "status": "fronto_parallel_bearing_only",
+        })
+
+    warnings = [
+        "static or near-static camera: monocular depth is not recoverable without parallax or a learned depth model",
+    ]
+    if warning:
+        warnings.append(warning)
+    return {
+        "schema_version": WORLD3D_SCHEMA_VERSION,
+        "provider": "opencv_sfm",
+        "status": "static_camera_bearing_only",
+        "world_frame": {
+            "scale": "arbitrary",
+            "units": "fronto_parallel_camera_units_z1",
+            "scale_calibrated": False,
+            "up_to_scale": True,
+            "depth_recoverable": False,
+            "note": "arbitrary z=1 fronto-parallel plane; x,y are image rays scaled to z=1, not metric depth",
+        },
+        "camera": {
+            "model": "pinhole_bearing_only",
+            "intrinsics": intrinsics,
+            "poses": [{
+                "frame_index": 0,
+                "timestamp_s": 0.0,
+                "position": [0.0, 0.0, 0.0],
+                "rotation_w2c": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }],
+            "trajectory": [[0.0, 0.0, 0.0]],
+        },
+        "point_cloud": {
+            "count": len(points),
+            "points": points,
+            "colors": colors,
+            "sampled_from": len(ordered),
+        },
+        "object_trajectory": object_trajectory,
+        "accuracy": {
+            "keyframes": len(frames),
+            "camera_poses": 1,
+            "scale_calibrated": False,
+            "depth_status": "unavailable_no_parallax",
+            "reprojection_error_px_median": None,
+        },
+        "warnings": warnings,
+        "limitations": [
+            "no camera baseline or parallax was detected, so depth and metric scale are not identifiable",
+            "for real 3D/depth on static-camera footage configure LingBot-Map, VGGT or DUSt3R/MASt3R as the 3D backend",
+            "bearing-only positions are image rays projected to z=1 and must not be treated as physical 3D coordinates",
+        ],
+        "provenance": {
+            "module": "lenslab_3d",
+            "backend": "opencv_sfm",
+            "algorithm_version": WORLD3D_ALGORITHM_VERSION,
+            "heavy_lifting_project": "OpenCV multi-view geometry (built-in CPU fallback)",
+            "parameters": {"max_points": max_points, "max_dim": first["width"]},
+        },
+        "timing_s": None,
+    }
+
+
+def _opencv_sfm_reconstruct(
+    video_path: Path,
+    observations: list[dict[str, Any]] | None = None,
+    *,
+    source_meta: dict[str, Any] | None = None,
+    keyframes: int | None = None,
+    max_dim: int | None = None,
+    max_points: int = DEFAULT_CLOUD_POINTS,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    observations = list(observations or [])
+    keyframes = keyframes or _env_int("LENSLAB_3D_KEYFRAMES", DEFAULT_KEYFRAMES, 3)
+    max_dim = max_dim or _env_int("LENSLAB_3D_MAX_DIM", DEFAULT_MAX_DIM, 160)
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return {
+            "schema_version": WORLD3D_SCHEMA_VERSION,
+            "provider": "opencv_sfm",
+            "status": "unavailable",
+            "warnings": ["could not open video for 3D reconstruction"],
+            "limitations": [],
+            "timing_s": None,
+        }
+    fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+    frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    duration = frame_count / fps if fps > 0 and frame_count > 0 else 0.0
+    capture.release()
+    if duration <= 0.0 and source_meta:
+        duration = float(source_meta.get("duration_s") or 0.0)
+    if duration <= 0.0:
+        return {
+            "schema_version": WORLD3D_SCHEMA_VERSION,
+            "provider": "opencv_sfm",
+            "status": "unavailable",
+            "warnings": ["video duration is unknown; cannot sample keyframes"],
+            "limitations": [],
+            "timing_s": None,
+        }
+    times = [round(duration * (index + 0.5) / keyframes, 6) for index in range(keyframes)]
+    frames = _sample_video_frames(video_path, times, max_dim=max_dim)
+    if len(frames) < 2:
+        return {
+            "schema_version": WORLD3D_SCHEMA_VERSION,
+            "provider": "opencv_sfm",
+            "status": "unavailable",
+            "warnings": ["fewer than two decodable keyframes for 3D reconstruction"],
+            "limitations": [],
+            "timing_s": round(time.perf_counter() - started, 3),
+        }
+    # If the caller gave normalized observations, convert them to original
+    # pixel coordinates using source dimensions (or the first frame's original).
+    width = int((source_meta or {}).get("width") or frames[0]["original_width"])
+    height = int((source_meta or {}).get("height") or frames[0]["original_height"])
+    normalized_observations: list[dict[str, Any]] = []
+    for item in observations:
+        if not isinstance(item, dict):
+            continue
+        timestamp = _finite_round(item.get("timestamp_s"))
+        if timestamp is None:
+            continue
+        if "u" in item and "v" in item:
+            u = _finite_round(item.get("u"))
+            v = _finite_round(item.get("v"))
+            if u is not None and v is not None and item.get("normalized"):
+                u, v = u * width, v * height
+        else:
+            # result path uses pixel coordinates in source image space
+            u = _finite_round(item.get("x_px"))
+            v = _finite_round(item.get("y_px"))
+        if u is None or v is None:
+            continue
+        normalized_observations.append({"timestamp_s": timestamp, "u": u, "v": v})
+
+    # Feature extraction on every keyframe.
+    for frame in frames:
+        gray = cv2.cvtColor(frame["bgr"], cv2.COLOR_BGR2GRAY)
+        frame["gray"] = gray
+        frame["keypoints"], frame["descriptors"] = _feature_detect(gray)
+
+    # Match consecutive keyframes and estimate camera motion.
+    matches_info: list[dict[str, Any]] = []
+    displacements: list[float] = []
+    for index in range(len(frames) - 1):
+        kp1, desc1 = frames[index]["keypoints"], frames[index]["descriptors"]
+        kp2, desc2 = frames[index + 1]["keypoints"], frames[index + 1]["descriptors"]
+        good, pts1, pts2 = _match_pair(kp1, desc1, kp2, desc2)
+        if len(pts1) >= 2:
+            displacements.append(float(np.median(np.linalg.norm(pts2 - pts1, axis=1))))
+        matches_info.append({"good": good, "pts1": pts1, "pts2": pts2})
+
+    scene_diagonal = float(math.hypot(frames[0]["width"], frames[0]["height"]))
+    median_displacement = float(np.median(displacements)) if displacements else 0.0
+    enough_matches = sum(1 for info in matches_info if len(info["pts1"]) >= 12)
+    if enough_matches == 0 or median_displacement < 0.004 * scene_diagonal:
+        result = _static_bearing_reconstruction(video_path, frames, normalized_observations, max_points=max_points)
+        result["timing_s"] = round(time.perf_counter() - started, 3)
+        result["provenance"]["parameters"].update({
+            "keyframes": len(frames),
+            "median_feature_displacement_px": round(median_displacement, 3),
+        })
+        return result
+
+    first = frames[0]
+    intrinsics = _make_intrinsics(first["width"], first["height"])
+    K = _intrinsics_matrix(intrinsics)
+    K_inv = np.linalg.inv(K)
+    # World-to-camera poses per keyframe (R_wc, t_wc) initialized at identity.
+    poses: list[tuple[np.ndarray, np.ndarray] | None] = []
+    R_prev = np.eye(3, dtype=np.float64)
+    t_prev = np.zeros(3, dtype=np.float64)
+    poses.append((R_prev.copy(), t_prev.copy()))
+    inlier_counts: list[int] = []
+    poses_valid = True
+    actual_matches_info: list[dict[str, Any]] = []
+    for index, info in enumerate(matches_info):
+        good = info["good"]
+        pts1, pts2 = info["pts1"], info["pts2"]
+        if len(pts1) < 12:
+            poses.append(None)
+            actual_matches_info.append({**info, "inliers": 0, "R": None, "t": None})
+            continue
+        try:
+            essential, mask = cv2.findEssentialMat(
+                pts1, pts2, K, method=cv2.RANSAC, prob=0.999, threshold=1.5
+            )
+        except cv2.error:
+            essential, mask = None, None
+        if essential is None or mask is None:
+            poses.append(None)
+            actual_matches_info.append({**info, "inliers": 0, "R": None, "t": None})
+            continue
+        mask_raw = mask.reshape(-1, 1).astype(np.uint8)
+        mask = mask_raw.ravel().astype(bool)
+        inliers = int(mask.sum())
+        inlier_counts.append(inliers)
+        if inliers < 10:
+            poses.append(None)
+            actual_matches_info.append({**info, "inliers": inliers, "R": None, "t": None})
+            continue
+        try:
+            _points, R_rel, t_rel, _pose_mask = cv2.recoverPose(essential, pts1, pts2, K, mask=mask_raw)
+        except cv2.error:
+            poses.append(None)
+            actual_matches_info.append({**info, "inliers": inliers, "R": None, "t": None})
+            continue
+        if not np.isfinite(R_rel).all() or not np.isfinite(t_rel).all():
+            poses.append(None)
+            actual_matches_info.append({**info, "inliers": inliers, "R": None, "t": None})
+            continue
+        R_rel = np.asarray(R_rel, dtype=np.float64)
+        t_rel = np.asarray(t_rel, dtype=np.float64).reshape(3)
+        # Camera pose chain: X_{k+1} = R_rel X_k + t_rel; X_k = R_prev X_w + t_prev.
+        R_curr = R_rel @ R_prev
+        t_curr = R_rel @ t_prev + t_rel
+        poses.append((R_curr.copy(), t_curr.copy()))
+        R_prev, t_prev = R_curr, t_curr
+        actual_matches_info.append({
+            **info,
+            "inliers": inliers,
+            "R": R_curr.copy(),
+            "t": t_curr.copy(),
+            "mask": mask,
+        })
+
+    valid_poses = [pose for pose in poses if pose is not None]
+    camera_centers = [
+        -pose[0].T @ pose[1] for pose in valid_poses
+    ] if valid_poses else []
+    baseline = float(np.linalg.norm(camera_centers[-1] - camera_centers[0])) if len(camera_centers) >= 2 else 0.0
+    if len(valid_poses) < 2 or baseline < 1e-6:
+        result = _static_bearing_reconstruction(video_path, frames, normalized_observations, max_points=max_points)
+        result["timing_s"] = round(time.perf_counter() - started, 3)
+        result["warnings"].append("feature matches existed but camera baseline was degenerate; depth remains unidentifiable")
+        return result
+
+    # Triangulate matched features into a sparse point cloud.
+    cloud_points: list[np.ndarray] = []
+    cloud_colors: list[list[int]] = []
+    reprojection_errors: list[float] = []
+    keyframe_originals = [
+        cv2.resize(
+            frame["bgr"],
+            (frame["original_width"], frame["original_height"]),
+            interpolation=cv2.INTER_LINEAR,
+        ) if (frame["original_width"], frame["original_height"]) != (frame["width"], frame["height"]) else frame["bgr"]
+        for frame in frames
+    ]
+    # Cap contributions per pair so the cloud stays bounded.
+    max_per_pair = max(30, max_points // max(1, len(actual_matches_info)))
+    for index, info in enumerate(actual_matches_info):
+        R1 = info.get("R")
+        t1 = info.get("t")
+        R2 = info.get("R")
+        t2 = info.get("t")
+        pose1 = poses[index]
+        pose2 = poses[index + 1]
+        if pose1 is None or pose2 is None or len(info["pts1"]) < 1:
+            continue
+        R1, t1 = pose1
+        R2, t2 = pose2
+        mask = info.get("mask")
+        pts1 = info["pts1"]
+        pts2 = info["pts2"]
+        if mask is not None and len(mask) == len(pts1):
+            pts1 = pts1[mask]
+            pts2 = pts2[mask]
+        if len(pts1) < 3:
+            continue
+        P1 = K @ np.hstack([R1, t1.reshape(3, 1)])
+        P2 = K @ np.hstack([R2, t2.reshape(3, 1)])
+        try:
+            homogeneous = cv2.triangulatePoints(P1, P2, pts1.T.astype(np.float64), pts2.T.astype(np.float64))
+        except cv2.error:
+            continue
+        w = homogeneous[3]
+        valid_h = np.abs(w) > 1e-9
+        if not valid_h.any():
+            continue
+        points_world = (homogeneous[:3, valid_h] / w[valid_h]).T
+        pts1_valid = pts1[valid_h]
+        pts2_valid = pts2[valid_h]
+        # Require positive depth in both cameras and finite coordinates.
+        z1 = (points_world @ R1.T + t1)[:, 2]
+        z2 = (points_world @ R2.T + t2)[:, 2]
+        keep = (
+            np.isfinite(points_world).all(axis=1)
+            & (z1 > 1e-6)
+            & (z2 > 1e-6)
+            & (z1 < 1e5)
+            & (z2 < 1e5)
+        )
+        points_world = points_world[keep]
+        pts1_valid = pts1_valid[keep]
+        pts2_valid = pts2_valid[keep]
+        if len(points_world) == 0:
+            continue
+        # Reprojection error filter (pixels).
+        proj1 = (points_world @ P1[:, :3].T + P1[:, 3])
+        proj2 = (points_world @ P2[:, :3].T + P2[:, 3])
+        ok_proj = (np.abs(proj1[:, 2]) > 1e-9) & (np.abs(proj2[:, 2]) > 1e-9)
+        if not ok_proj.any():
+            continue
+        denom1 = np.where(np.abs(proj1[:, 2]) > 1e-9, proj1[:, 2], np.nan)
+        denom2 = np.where(np.abs(proj2[:, 2]) > 1e-9, proj2[:, 2], np.nan)
+        u1 = proj1[:, 0] / denom1
+        v1 = proj1[:, 1] / denom1
+        u2 = proj2[:, 0] / denom2
+        v2 = proj2[:, 1] / denom2
+        err = np.maximum(
+            np.hypot(u1 - pts1_valid[:, 0], v1 - pts1_valid[:, 1]),
+            np.hypot(u2 - pts2_valid[:, 0], v2 - pts2_valid[:, 1]),
+        )
+        good_error = np.isfinite(err) & (err <= 4.0)
+        points_world = points_world[good_error]
+        pts1_valid = pts1_valid[good_error]
+        err = err[good_error]
+        if len(points_world) == 0:
+            continue
+        if len(points_world) > max_per_pair:
+            stride = max(1, int(math.ceil(len(points_world) / max_per_pair)))
+            points_world = points_world[::stride]
+            pts1_valid = pts1_valid[::stride]
+            err = err[::stride]
+        frame_bgr = keyframe_originals[index]
+        orig_w, orig_h = frame_bgr.shape[1], frame_bgr.shape[0]
+        sx = orig_w / max(1.0, float(frames[index]["width"]))
+        sy = orig_h / max(1.0, float(frames[index]["height"]))
+        for point3d, pixel, error in zip(points_world, pts1_valid, err):
+            bx = max(0, min(orig_w - 1, int(round(pixel[0] * sx))))
+            by = max(0, min(orig_h - 1, int(round(pixel[1] * sy))))
+            blue, green, red = [int(c) for c in frame_bgr[by, bx]]
+            cloud_points.append(np.asarray(point3d, dtype=np.float64))
+            cloud_colors.append([red, green, blue])
+            reprojection_errors.append(float(error))
+
+    if len(cloud_points) < 8:
+        result = _static_bearing_reconstruction(
+            video_path,
+            frames,
+            normalized_observations,
+            max_points=max_points,
+            warning="multi-view triangulation produced too few reliable scene points; falling back to bearing-only view",
+        )
+        result["timing_s"] = round(time.perf_counter() - started, 3)
+        return result
+
+    # Normalize scale/center for stable visualization but keep up-to-scale
+    # coordinates in camera units (scale arbitrary).  Center the cloud at its
+    # median and scale robustly for display; preserve ratio geometry.
+    cloud_array = np.asarray(cloud_points, dtype=np.float64)
+    center = np.median(cloud_array, axis=0)
+    extent = float(np.max(np.linalg.norm(cloud_array - center, axis=1))) or 1.0
+    display_scale = 1.0 / extent
+    cloud_display = (cloud_array - center) * display_scale
+    if len(cloud_display) > max_points:
+        stride = max(1, int(math.ceil(len(cloud_display) / max_points)))
+        cloud_display = cloud_display[::stride]
+        cloud_colors = cloud_colors[::stride]
+        kept_cloud_array = cloud_array[::stride]
+    else:
+        kept_cloud_array = cloud_array
+    # Camera trajectory in the same display frame.
+    camera_poses_payload: list[dict[str, Any]] = []
+    camera_trajectory: list[list[float]] = []
+    for index, (frame, pose) in enumerate(zip(frames, poses)):
+        if pose is None:
+            continue
+        R_wc, t_wc = pose
+        center_cam = -R_wc.T @ t_wc
+        display_center = (center_cam - center) * display_scale
+        camera_trajectory.append([round(float(v), 6) for v in display_center])
+        camera_poses_payload.append({
+            "frame_index": int(frame["frame_index"]),
+            "timestamp_s": round(float(frame["timestamp_s"]), 6),
+            "position": [round(float(v), 6) for v in display_center],
+            "rotation_w2c": [[round(float(v), 6) for v in row] for row in R_wc],
+            "position_unscaled": [round(float(v), 6) for v in center_cam],
+        })
+
+    # Estimate object 3D positions using local scene depth if enough nearby
+    # triangulated scene points exist in the sample's keyframe.
+    object_trajectory: list[dict[str, Any]] = []
+    accurate_count = 0
+    for item in normalized_observations[:DEFAULT_OBSERVATION_POINTS]:
+        timestamp = float(item["timestamp_s"])
+        u_orig, v_orig = float(item["u"]), float(item["v"])
+        nearest_index = min(range(len(frames)), key=lambda idx: abs(frames[idx]["timestamp_s"] - timestamp))
+        pose = poses[nearest_index]
+        if pose is None:
+            continue
+        frame = frames[nearest_index]
+        R_wc, t_wc = pose
+        u = u_orig * float(frame["scale_x"])
+        v = v_orig * float(frame["scale_y"])
+        # Project triangulated scene points into this keyframe.
+        camera_centers_points = cloud_array if len(cloud_array) < 2000 else cloud_array[:: max(1, len(cloud_array) // 2000)]
+        cam_points = camera_centers_points @ R_wc.T + t_wc
+        valid = cam_points[:, 2] > 1e-6
+        if valid.any():
+            cam_points = cam_points[valid]
+            world_valid = camera_centers_points[valid]
+            proj = cam_points @ K.T
+            proj_uv = proj[:, :2] / proj[:, 2:3]
+            distances = np.hypot(proj_uv[:, 0] - u, proj_uv[:, 1] - v)
+            radius = 0.14 * float(max(frame["width"], frame["height"]))
+            near = distances <= radius
+            if near.sum() >= 3:
+                depths = cam_points[near, 2]
+                depth = float(np.median(depths))
+                # Use the nearest points' median world position for stability.
+                nearest_idx = np.argsort(distances[near])[: max(3, min(12, int(near.sum())))]
+                local_world = world_valid[near][nearest_idx]
+                # Interpolate: ray at median scene depth via pinhole.
+                ray_cam = K_inv @ np.asarray([u, v, 1.0])
+                point_cam = ray_cam * depth
+                point_world = R_wc.T @ (point_cam - t_wc)
+                display_point = (point_world - center) * display_scale
+                object_trajectory.append({
+                    "timestamp_s": round(timestamp, 6),
+                    "position": [round(float(val), 6) for val in display_point],
+                    "status": "estimated_from_local_scene_depth",
+                })
+                accurate_count += 1
+                continue
+        object_trajectory.append({
+            "timestamp_s": round(timestamp, 6),
+            "position": None,
+            "status": "bearing_only_insufficient_scene_depth",
+        })
+
+    if accurate_count == 0 and normalized_observations:
+        # Keep a bearing-only fronto-parallel projection in the display frame so
+        # the viewer still has something honest to show, clearly labelled.
+        for item in normalized_observations[:DEFAULT_OBSERVATION_POINTS]:
+            timestamp = float(item["timestamp_s"])
+            u_orig, v_orig = float(item["u"]), float(item["v"])
+            frame = frames[0]
+            ray = K_inv @ np.asarray([u_orig * frame["scale_x"], v_orig * frame["scale_y"], 1.0])
+            ray = ray / max(1e-9, ray[2])
+            object_trajectory.append({
+                "timestamp_s": round(timestamp, 6),
+                "position": [round(float(ray[0]), 6), round(float(ray[1]), 6), 1.0],
+                "status": "fronto_parallel_bearing_only",
+            })
+        object_trajectory = [item for item in object_trajectory if item.get("status") == "fronto_parallel_bearing_only"]
+
+    warnings: list[str] = []
+    if accurate_count == 0 and normalized_observations:
+        warnings.append("object depth could not be triangulated from local scene geometry; object path shown as bearing-only rays")
+    if len(valid_poses) < len(frames):
+        warnings.append(f"{len(frames) - len(valid_poses)} keyframe(s) had too few inliers and were skipped in the camera chain")
+    reprojection_median = float(np.median(reprojection_errors)) if reprojection_errors else None
+    return {
+        "schema_version": WORLD3D_SCHEMA_VERSION,
+        "provider": "opencv_sfm",
+        "status": "reconstructed" if accurate_count > 0 else "sparse_scene_only",
+        "world_frame": {
+            "scale": "arbitrary",
+            "units": "normalized_reconstruction_units",
+            "scale_calibrated": False,
+            "up_to_scale": True,
+            "depth_recoverable": True,
+            "note": "monocular reconstruction is defined up to an arbitrary similarity scale; coordinates are centered/scaled for display, not metric",
+        },
+        "camera": {
+            "model": "pinhole_essential_matrix_chain",
+            "intrinsics": intrinsics,
+            "poses": camera_poses_payload,
+            "trajectory": camera_trajectory,
+        },
+        "point_cloud": {
+            "count": len(cloud_display),
+            "points": [[round(float(v), 6) for v in point] for point in cloud_display],
+            "colors": cloud_colors,
+            "sampled_from": len(cloud_array),
+        },
+        "object_trajectory": object_trajectory,
+        "accuracy": {
+            "keyframes": len(frames),
+            "camera_poses": len(camera_poses_payload),
+            "matches_median": int(np.median([info["inliers"] for info in actual_matches_info if info.get("inliers")])) if any(info.get("inliers") for info in actual_matches_info) else 0,
+            "inliers_median": int(np.median(inlier_counts)) if inlier_counts else 0,
+            "reprojection_error_px_median": round(reprojection_median, 3) if reprojection_median is not None else None,
+            "scale_calibrated": False,
+            "depth_status": "triangulated" if accurate_count > 0 else "unavailable",
+            "baseline_units": round(baseline, 4),
+        },
+        "warnings": warnings,
+        "limitations": [
+            "built-in CPU fallback uses a sparse ORB/essential-matrix chain with an assumed focal length; it is not a learned dense reconstruction",
+            "monocular scale is arbitrary; use LingBot-Map/VGGT/DUSt3R or an external calibration for metric 3D",
+            "object depth is estimated from nearby triangulated static scene points when available; moving-object depth is not identifiable from a single static view",
+            "camera poses accumulate drift over long sequences and are not bundle-adjusted",
+        ],
+        "provenance": {
+            "module": "lenslab_3d",
+            "backend": "opencv_sfm",
+            "algorithm_version": WORLD3D_ALGORITHM_VERSION,
+            "heavy_lifting_project": "OpenCV multi-view geometry (built-in CPU fallback)",
+            "parameters": {
+                "keyframes": len(frames),
+                "max_dim": max_dim,
+                "max_points": max_points,
+                "focal_model": intrinsics["source"],
+            },
+        },
+        "timing_s": round(time.perf_counter() - started, 3),
+    }
+
+
+def _lingbot_paths() -> dict[str, str | None]:
+    repo = os.environ.get("LINGBOT_MAP_REPO", "").strip() or None
+    python = os.environ.get("LINGBOT_MAP_PYTHON", "").strip() or None
+    model = os.environ.get("LINGBOT_MAP_MODEL", "").strip() or None
+    if python is None and repo:
+        candidates = [
+            Path(repo) / ".venv" / "bin" / "python",
+            Path(repo) / "venv" / "bin" / "python",
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                python = str(candidate)
+                break
+    return {"repo": repo, "python": python, "model": model}
+
+
+def _lingbot_configured() -> bool:
+    paths = _lingbot_paths()
+    return bool(paths["python"] and paths["model"])
+
+
+def _observations_payload(result: dict[str, Any] | None, observations: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if observations is not None:
+        payload: list[dict[str, Any]] = []
+        for item in observations:
+            if not isinstance(item, dict):
+                continue
+            time_value = _finite_round(item.get("timestamp_s"))
+            u = _finite_round(item.get("u", item.get("x_px")))
+            v = _finite_round(item.get("v", item.get("y_px")))
+            if time_value is None or u is None or v is None:
+                continue
+            payload.append({"timestamp_s": time_value, "u": u, "v": v, "normalized": bool(item.get("normalized", False))})
+        return payload[:DEFAULT_OBSERVATION_POINTS]
+    if not isinstance(result, dict):
+        return []
+    source = result.get("source") if isinstance(result.get("source"), dict) else {}
+    width = _finite_round(source.get("width")) or 0.0
+    height = _finite_round(source.get("height")) or 0.0
+    path = result.get("path") if isinstance(result.get("path"), list) else []
+    payload = []
+    for item in path[:DEFAULT_OBSERVATION_POINTS]:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        time_value = _finite_round(item[0])
+        x_px = _finite_round(item[1])
+        y_px = _finite_round(item[2])
+        if time_value is None or x_px is None or y_px is None:
+            continue
+        payload.append({
+            "timestamp_s": time_value,
+            "u": (x_px / width) if width > 0 else x_px,
+            "v": (y_px / height) if height > 0 else y_px,
+            "normalized": True,
+            "x_px": x_px,
+            "y_px": y_px,
+        })
+    return payload
+
+
+def _external_payload(
+    data: dict[str, Any],
+    *,
+    provider: str,
+    video_path: Path,
+    source_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Normalize an external/runner JSON contract into the world3d payload."""
+    payload = dict(data) if isinstance(data, dict) else {}
+    point_cloud = payload.get("point_cloud") if isinstance(payload.get("point_cloud"), dict) else {}
+    points = point_cloud.get("points") if isinstance(point_cloud.get("points"), list) else []
+    colors = point_cloud.get("colors") if isinstance(point_cloud.get("colors"), list) else []
+    clean_points: list[list[float]] = []
+    clean_colors: list[list[int]] = []
+    for index, point in enumerate(points):
+        if not isinstance(point, (list, tuple)) or len(point) < 3:
+            continue
+        xyz = [_finite_round(point[0]), _finite_round(point[1]), _finite_round(point[2])]
+        if any(value is None for value in xyz):
+            continue
+        clean_points.append([float(value) for value in xyz])  # type: ignore[arg-type]
+        color = colors[index] if index < len(colors) and isinstance(colors[index], (list, tuple)) and len(colors[index]) >= 3 else [160, 180, 200]
+        clean_colors.append([int(max(0, min(255, round(float(c))))) for c in color[:3]])
+    if len(clean_points) > DEFAULT_CLOUD_POINTS * 2:
+        stride = max(1, int(math.ceil(len(clean_points) / (DEFAULT_CLOUD_POINTS * 2))))
+        clean_points = clean_points[::stride]
+        clean_colors = clean_colors[::stride]
+
+    observations = payload.get("observations") if isinstance(payload.get("observations"), list) else []
+    object_trajectory: list[dict[str, Any]] = []
+    for item in observations:
+        if not isinstance(item, dict):
+            continue
+        time_value = _finite_round(item.get("timestamp_s"))
+        if time_value is None:
+            continue
+        raw_position = item.get("position")
+        if isinstance(raw_position, (list, tuple)) and len(raw_position) >= 3:
+            xyz = [_finite_round(raw_position[0]), _finite_round(raw_position[1]), _finite_round(raw_position[2])]
+            if all(value is not None for value in xyz):
+                entry: dict[str, Any] = {
+                    "timestamp_s": time_value,
+                    "position": [float(value) for value in xyz],  # type: ignore[arg-type]
+                    "status": str(item.get("status") or "external_reconstruction"),
+                }
+                confidence = _finite_round(item.get("confidence"))
+                if confidence is not None:
+                    entry["confidence"] = confidence
+                object_trajectory.append(entry)
+                continue
+        object_trajectory.append({
+            "timestamp_s": time_value,
+            "position": None,
+            "status": str(item.get("status") or "bearing_only"),
+        })
+
+    camera = payload.get("camera") if isinstance(payload.get("camera"), dict) else {}
+    camera_poses = camera.get("poses") if isinstance(camera.get("poses"), list) else []
+    camera_trajectory = camera.get("trajectory") if isinstance(camera.get("trajectory"), list) else [
+        pose.get("position") for pose in camera_poses if isinstance(pose, dict) and isinstance(pose.get("position"), list)
+    ]
+    world_frame = payload.get("world_frame") if isinstance(payload.get("world_frame"), dict) else {
+        "scale": "arbitrary",
+        "units": "model_units",
+        "scale_calibrated": False,
+        "up_to_scale": True,
+        "depth_recoverable": True,
+        "note": "monocular reconstruction is defined up to an arbitrary scale unless calibrated",
+    }
+    world_frame.setdefault("scale_calibrated", False)
+    warnings = [str(item) for item in (payload.get("warnings") or [])]
+    limitations = [str(item) for item in (payload.get("limitations") or [])] or [
+        "external reconstruction outputs are monocular and scale-ambiguous unless a calibration is supplied",
+    ]
+    accuracy = payload.get("accuracy") if isinstance(payload.get("accuracy"), dict) else {}
+    accuracy.setdefault("scale_calibrated", bool(world_frame.get("scale_calibrated", False)))
+    has_object = any(item.get("position") is not None for item in object_trajectory)
+    status = str(payload.get("status") or ("reconstructed" if clean_points and has_object else "sparse_scene_only" if clean_points else "failed"))
+    return {
+        "schema_version": WORLD3D_SCHEMA_VERSION,
+        "provider": provider,
+        "status": status,
+        "world_frame": world_frame,
+        "camera": {
+            "model": str(camera.get("model") or "external_3d_backend"),
+            "intrinsics": camera.get("intrinsics") or {},
+            "poses": camera_poses,
+            "trajectory": camera_trajectory,
+        },
+        "point_cloud": {
+            "count": len(clean_points),
+            "points": clean_points,
+            "colors": clean_colors,
+            "sampled_from": int(point_cloud.get("sampled_from") or len(clean_points)),
+        },
+        "object_trajectory": object_trajectory,
+        "accuracy": accuracy,
+        "warnings": warnings,
+        "limitations": limitations,
+        "provenance": {
+            "module": "lenslab_3d",
+            "backend": provider,
+            "algorithm_version": WORLD3D_ALGORITHM_VERSION,
+            "heavy_lifting_project": payload.get("heavy_lifting_project") or provider,
+            "parameters": payload.get("parameters") or {},
+            "external_provenance": payload.get("provenance") or {},
+        },
+        "timing_s": _finite_round(payload.get("timing_s")),
+    }
+
+
+def _run_lingbot_map(
+    video_path: Path,
+    observations_payload: list[dict[str, Any]],
+    *,
+    timeout_s: float,
+    source_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    paths = _lingbot_paths()
+    if not paths["python"] or not paths["model"]:
+        raise RuntimeError(
+            "LingBot-Map is not configured: set LINGBOT_MAP_PYTHON and LINGBOT_MAP_MODEL "
+            "(and optionally LINGBOT_MAP_REPO)"
+        )
+    if not Path(str(paths["python"])).exists():
+        raise RuntimeError(f"LINGBOT_MAP_PYTHON does not exist: {paths['python']}")
+    if not Path(str(paths["model"])).exists():
+        raise RuntimeError(f"LINGBOT_MAP_MODEL checkpoint does not exist: {paths['model']}")
+    runner = Path(__file__).resolve().parent / "tools" / "lingbot_map_runner.py"
+    if not runner.exists():
+        raise RuntimeError(f"LingBot-Map runner script is missing: {runner}")
+    with tempfile.TemporaryDirectory(prefix="lenslab-lingbot-") as directory:
+        work = Path(directory)
+        observations_path = work / "observations.json"
+        observations_path.write_text(json.dumps(observations_payload), encoding="utf-8")
+        output_dir = work / "out"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        command = [
+            str(paths["python"]),
+            str(runner),
+            "--video_path", str(video_path),
+            "--model_path", str(paths["model"]),
+            "--output_dir", str(output_dir),
+            "--observations_json", str(observations_path),
+            "--fps", str(_env_int("LENSLAB_3D_LINGBOT_FPS", 2, 1)),
+            "--mode", os.environ.get("LENSLAB_3D_LINGBOT_MODE", "streaming").strip() or "streaming",
+            "--max_frames", str(_env_int("LENSLAB_3D_LINGBOT_MAX_FRAMES", 24, 2)),
+        ]
+        if _env_flag("LENSLAB_3D_LINGBOT_USE_SDPA", True):
+            command.append("--use_sdpa")
+        device = os.environ.get("LENSLAB_3D_LINGBOT_DEVICE", "").strip()
+        if device:
+            command.extend(["--device", device])
+        env = os.environ.copy()
+        pythonpath = env.get("PYTHONPATH", "")
+        if paths["repo"]:
+            env["PYTHONPATH"] = str(Path(str(paths["repo"])).resolve()) + (os.pathsep + pythonpath if pythonpath else "")
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=str(paths["repo"]) if paths["repo"] else None,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, timeout_s),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"LingBot-Map exceeded the {timeout_s:.0f}s 3D budget") from error
+        if completed.returncode != 0:
+            tail = (completed.stderr or completed.stdout or "").strip()[-600:]
+            raise RuntimeError(f"LingBot-Map runner exited with {completed.returncode}: {tail}")
+        result_path = output_dir / "result.json"
+        if not result_path.exists():
+            raise RuntimeError("LingBot-Map runner finished without writing result.json")
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    payload = _external_payload(
+        data,
+        provider="lingbot-map",
+        video_path=video_path,
+        source_meta=source_meta,
+    )
+    payload["provenance"]["runner"] = str(runner)
+    payload["provenance"]["elapsed_s"] = round(time.perf_counter() - started, 3)
+    payload["heavy_lifting_project"] = "Robbyant/lingbot-map"
+    return payload
+
+
+def _run_external_command(
+    backend: str,
+    video_path: Path,
+    observations_payload: list[dict[str, Any]],
+    *,
+    timeout_s: float,
+    source_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    template = os.environ.get("LENSLAB_3D_COMMAND", "").strip()
+    if not template:
+        raise RuntimeError(
+            f"3D backend {backend!r} is not configured: set LENSLAB_3D_COMMAND with "
+            "{video}, {output_dir} and {observations} placeholders (or configure LingBot-Map)"
+        )
+    with tempfile.TemporaryDirectory(prefix="lenslab-3d-ext-") as directory:
+        work = Path(directory)
+        observations_path = work / "observations.json"
+        observations_path.write_text(json.dumps(observations_payload), encoding="utf-8")
+        output_dir = work / "out"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        command = (
+            template.replace("{video}", str(video_path))
+            .replace("{output_dir}", str(output_dir))
+            .replace("{observations}", str(observations_path))
+        )
+        try:
+            completed = subprocess.run(
+                command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, timeout_s),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"external 3D backend {backend!r} exceeded the {timeout_s:.0f}s budget") from error
+        if completed.returncode != 0:
+            tail = (completed.stderr or completed.stdout or "").strip()[-600:]
+            raise RuntimeError(f"external 3D backend {backend!r} exited with {completed.returncode}: {tail}")
+        result_path = output_dir / "result.json"
+        if not result_path.exists():
+            raise RuntimeError(f"external 3D backend {backend!r} did not write {result_path}")
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    payload = _external_payload(
+        data,
+        provider=backend,
+        video_path=video_path,
+        source_meta=source_meta,
+    )
+    payload["provenance"]["elapsed_s"] = round(time.perf_counter() - started, 3)
+    return payload
+
+
+def _describe_backend(backend_id: str) -> dict[str, Any]:
+    lingbot = _lingbot_configured()
+    return {
+        "lingbot-map": {
+            "available": lingbot,
+            "kind": "external_gpu_project",
+            "url": "https://github.com/Robbyant/lingbot-map",
+            "requires": ["LINGBOT_MAP_PYTHON", "LINGBOT_MAP_MODEL", "optional LINGBOT_MAP_REPO"],
+            "note": "streaming feed-forward 3D reconstruction; heavy lifting done by LingBot-Map",
+        },
+        "external": {
+            "available": bool(os.environ.get("LENSLAB_3D_COMMAND", "").strip()),
+            "kind": "command_adapter",
+            "requires": ["LENSLAB_3D_COMMAND"],
+            "supported_named_backends": ["vggt", "dust3r", "mast3r", "cut3r", "map2slam", "colmap"],
+            "note": "run any installed 3D project via a command template and JSON output contract",
+        },
+        "opencv_sfm": {
+            "available": True,
+            "kind": "builtin_cpu_fallback",
+            "note": "sparse ORB/essential-matrix reconstruction up to scale; static cameras are labelled bearing-only",
+        },
+    }.get(backend_id, {"available": False})
+
+
+def world3d_capabilities() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "enabled": _env_flag("LENSLAB_3D_ENABLED", True),
+        "configured_backend": os.environ.get("LENSLAB_3D_BACKEND", "auto").strip() or "auto",
+        "backends": {
+            "lingbot-map": _describe_backend("lingbot-map"),
+            "external": _describe_backend("external"),
+            "opencv_sfm": _describe_backend("opencv_sfm"),
+        },
+    }
+
+
+def _requested_backend() -> str:
+    raw = (os.environ.get("LENSLAB_3D_BACKEND", "auto").strip() or "auto").lower()
+    if raw in ("opencv", "opencv_sfm", "opencv-sfm", "builtin", "auto"):
+        if raw != "auto":
+            return "opencv_sfm"
+        if _lingbot_configured():
+            return "lingbot-map"
+        if os.environ.get("LENSLAB_3D_COMMAND", "").strip():
+            return "external"
+        return "opencv_sfm"
+    return _EXTERNAL_BACKENDS.get(raw, raw)
+
+
+def reconstruct_video_world3d(
+    video_path: str | Path,
+    *,
+    result: dict[str, Any] | None = None,
+    observations: list[dict[str, Any]] | None = None,
+    progress: Any | None = None,
+) -> dict[str, Any]:
+    """Run the configured 3D backend for ``video_path`` and return ``world3d``.
+
+    Never raises for backend failures: errors are recorded in the result with a
+    truthful ``status`` and, when enabled, the built-in CPU fallback is used.
+    """
+    if not _env_flag("LENSLAB_3D_ENABLED", True):
+        return {
+            "schema_version": WORLD3D_SCHEMA_VERSION,
+            "provider": "disabled",
+            "status": "disabled",
+            "warnings": ["3D reconstruction disabled via LENSLAB_3D_ENABLED"],
+            "limitations": [],
+            "point_cloud": {"count": 0, "points": [], "colors": [], "sampled_from": 0},
+            "camera": {"poses": [], "trajectory": []},
+            "object_trajectory": [],
+            "accuracy": {},
+            "provenance": {"module": "lenslab_3d", "algorithm_version": WORLD3D_ALGORITHM_VERSION},
+        }
+    path = Path(video_path)
+    backend = _requested_backend()
+    source_meta = None
+    if isinstance(result, dict) and isinstance(result.get("source"), dict):
+        source_meta = result["source"]
+    observations_payload = _observations_payload(result, observations)
+    timeout_s = _env_float("LENSLAB_3D_TIMEOUT_S", 20.0)
+    if progress is not None:
+        try:
+            progress({"stage": "reconstructing_3d", "backend": backend})
+        except Exception:
+            pass
+
+    if backend in ("lingbot-map", "external") or backend in _EXTERNAL_BACKENDS.values():
+        started = time.perf_counter()
+        try:
+            if backend == "lingbot-map":
+                payload = _run_lingbot_map(
+                    path,
+                    observations_payload,
+                    timeout_s=timeout_s,
+                    source_meta=source_meta,
+                )
+            else:
+                payload = _run_external_command(
+                    backend,
+                    path,
+                    observations_payload,
+                    timeout_s=timeout_s,
+                    source_meta=source_meta,
+                )
+            payload["requested_provider"] = backend
+            payload["fallback_used"] = False
+            return payload
+        except Exception as error:  # noqa: BLE001 - 3D is optional and must not fail analysis
+            fallback_enabled = _env_flag("LENSLAB_3D_FALLBACK_OPENCV", True)
+            if fallback_enabled and backend != "opencv_sfm":
+                fallback = _opencv_sfm_reconstruct(
+                    path,
+                    observations_payload,
+                    source_meta=source_meta,
+                )
+                fallback["requested_provider"] = backend
+                fallback["fallback_used"] = True
+                fallback["provider_error"] = str(error)[:500]
+                fallback.setdefault("warnings", []).insert(
+                    0,
+                    f"configured 3D backend {backend!r} failed ({str(error)[:180]}); used built-in CPU fallback",
+                )
+                fallback.setdefault("provenance", {})["requested_backend"] = backend
+                fallback["provenance"]["fallback_reason"] = str(error)[:500]
+                return fallback
+            return {
+                "schema_version": WORLD3D_SCHEMA_VERSION,
+                "provider": backend,
+                "status": "failed",
+                "requested_provider": backend,
+                "fallback_used": False,
+                "warnings": [f"configured 3D backend {backend!r} failed: {str(error)[:400]}"],
+                "limitations": ["3D reconstruction failed; 2D measurements are unaffected"],
+                "point_cloud": {"count": 0, "points": [], "colors": [], "sampled_from": 0},
+                "camera": {"poses": [], "trajectory": []},
+                "object_trajectory": [],
+                "accuracy": {"scale_calibrated": False},
+                "provenance": {
+                    "module": "lenslab_3d",
+                    "backend": backend,
+                    "algorithm_version": WORLD3D_ALGORITHM_VERSION,
+                    "elapsed_s": round(time.perf_counter() - started, 3),
+                },
+            }
+    return _opencv_sfm_reconstruct(path, observations_payload, source_meta=source_meta)
+
+
+__all__ = [
+    "WORLD3D_ALGORITHM_VERSION",
+    "WORLD3D_SCHEMA_VERSION",
+    "reconstruct_video_world3d",
+    "world3d_capabilities",
+]

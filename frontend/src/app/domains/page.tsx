@@ -18,6 +18,7 @@ import { api } from "@/lib/api";
 import { DOMAIN_SAMPLES } from "@/lib/samples";
 import type { DomainResult, DomainSpec, Measurement } from "@/lib/types";
 import { MotionPlot, type MotionSeries } from "@/components/motion-plot";
+import { ScientificPlot } from "@/components/scientific-plot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn, formatNumber } from "@/lib/utils";
@@ -354,7 +355,17 @@ export default function DomainsPage() {
                   </div>
                 ) : null}
               </div>
-              {resultSeries.length > 0 ? (
+              {result.graphs && result.graphs.length > 0 ? (
+                <div className="space-y-3">
+                  {result.graphs.map((graph) => (
+                    <ScientificPlot
+                      key={`${graph.recipe_id}-${graph.title}`}
+                      graph={graph}
+                      height={280}
+                    />
+                  ))}
+                </div>
+              ) : resultSeries.length > 0 ? (
                 <div className="rounded-2xl border bg-card/45 p-4">
                   <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                     Result

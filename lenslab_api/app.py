@@ -2547,8 +2547,11 @@ def create_app(
     @app.get("/v1/ecosystem")
     def ecosystem_endpoint() -> dict[str, Any]:
         from .ecosystem import ecosystem_status
+        from lenslab_3d import world3d_capabilities
 
-        return ecosystem_status()
+        payload = ecosystem_status()
+        payload["world3d"] = world3d_capabilities()
+        return payload
 
     # ------------------------------------------------------------------
     # Scientific domain modules (chemistry, biology, physics, astronomy,
@@ -2639,6 +2642,9 @@ def create_app(
                 status_code=422,
                 detail={"error": {"code": "domain_error", "message": str(error)}},
             ) from error
+        from lenslab_graphs import build_domain_graphs
+
+        result["graphs"] = build_domain_graphs(result)
         increment_metric("domain_analyses_total")
         persist_knowledge_result(result, metadata={"source": "domain_analysis", "domain": domain, "operation": operation})
         return result

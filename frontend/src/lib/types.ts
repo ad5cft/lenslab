@@ -104,6 +104,7 @@ export interface DomainResult {
   warnings: string[];
   limitations: string[];
   provenance: Record<string, unknown>;
+  graphs?: LabGraph[];
   [key: string]: unknown;
 }
 
@@ -234,8 +235,106 @@ export interface LabContext {
   selection_features: Record<string, unknown>;
   features_summary: Record<string, unknown>;
   estimates: LabContextEstimate[];
+  graph_profile?: string;
+  suggested_graphs?: string[];
+  graph_selection_source?: string;
+  graph_rationale?: string;
   warnings: string[];
   limitations: string[];
+}
+
+export interface LabGraphSeries {
+  id: string;
+  label: string;
+  unit: string;
+  role?: string;
+  points: Array<[number, number]>;
+}
+
+export interface LabGraphMarker {
+  x: number;
+  label?: string;
+}
+
+export interface LabGraph {
+  schema_version: number;
+  recipe_id: string;
+  title: string;
+  short_label: string;
+  profile: string;
+  kind: "line" | "scatter" | "histogram" | string;
+  x_label: string;
+  x_unit: string;
+  y_label: string;
+  y_unit: string;
+  x_scale: "linear" | "log" | string;
+  y_scale: "linear" | "log" | string;
+  series: LabGraphSeries[];
+  markers: LabGraphMarker[];
+  status: string;
+  notes: string[];
+  limitations: string[];
+  selected_by: string;
+  recommended: boolean;
+  computed_by?: string;
+  algorithm_version?: string;
+}
+
+export interface LabGraphSelection {
+  graph_profile: string;
+  suggested_graphs: string[];
+  graph_selection_source: string;
+  graph_rationale?: string;
+}
+
+export interface World3DCameraPose {
+  frame_index: number;
+  timestamp_s: number;
+  position: number[];
+  rotation_w2c?: number[][];
+}
+
+export interface World3DObjectPoint {
+  timestamp_s: number;
+  position: number[] | null;
+  status: string;
+  confidence?: number;
+}
+
+export interface World3D {
+  schema_version: number;
+  provider: string;
+  status: string;
+  requested_provider?: string;
+  fallback_used?: boolean;
+  provider_error?: string;
+  world_frame?: {
+    scale?: string;
+    units?: string;
+    scale_calibrated?: boolean;
+    up_to_scale?: boolean;
+    depth_recoverable?: boolean;
+    note?: string;
+    [key: string]: unknown;
+  };
+  camera?: {
+    model?: string;
+    intrinsics?: Record<string, unknown>;
+    poses?: World3DCameraPose[];
+    trajectory?: number[][];
+  };
+  point_cloud?: {
+    count: number;
+    points: number[][];
+    colors: number[][];
+    sampled_from?: number;
+  };
+  object_trajectory?: World3DObjectPoint[];
+  accuracy?: Record<string, unknown>;
+  warnings?: string[];
+  limitations?: string[];
+  provenance?: Record<string, unknown>;
+  timing_s?: number | null;
 }
 
 export interface VideoLabResult {
@@ -272,6 +371,9 @@ export interface VideoLabResult {
   estimates?: LabContextEstimate[];
   series: LabSeries[];
   charts: LabChart[];
+  graphs?: LabGraph[];
+  graph_selection?: LabGraphSelection;
+  world3d?: World3D;
   measurements: LabMeasurement[];
   events: Array<{ id: string; type: string; time_s: number; status: string }>;
   path: Array<[number, number, number]>;

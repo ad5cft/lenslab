@@ -74,7 +74,7 @@ Reality → Observations → Evidence-linked World Models → Verifiable Knowled
 
 1. **Watch something.** Upload a video of a bouncing ball, a leaf growing, or a colour changing (or paste a scientific dataset such as a spectrum).
 2. **Tell LensLab what to look at.** Draw a box around the ball/leaf/region, or choose a domain dataset.
-3. **Get structured science.** LensLab tracks or parses the observations and returns numbers with units, method, graphs and limitations — e.g. peak speed, acceleration, momentum, gravity, bounces; area growth rate and doubling time; colour change ΔE; or spectral peaks.
+3. **Get structured science.** LensLab tracks or parses the observations and returns numbers with units, method, graphs and limitations — e.g. peak speed, acceleration, momentum, gravity, bounces; area growth rate and doubling time; colour change ΔE; or spectral peaks. Newtonian videos get real v–t, a–t, a–s, v–s, phase-portrait and (when mass is supplied) energy/momentum graphs; other domains get growth/log-growth, RGB/ΔE/chromaticity, log–log MSD, light curves and phase folds. The optional vision model only selects graph recipes from a fixed catalog; all graph values are computed locally on CPU. Optional 3D world reconstruction delegates heavy lifting to existing projects (LingBot-Map adapter, or a command adapter for VGGT/DUSt3R/MASt3R/CUT3R/Map2SLAM/COLMAP) with an honest OpenCV CPU fallback and explicit scale/static-camera limitations.
 4. **Keep it honest.** If a scale or mass is missing, units stay in pixels; if the data cannot identify a quantity, the result says `indeterminate`/not quantified instead of inventing a number. Every claim links back to the frames or data rows that produced it.
 
 Design principles:
@@ -319,7 +319,7 @@ Observation/calibration/recompute corrections rerun the measurement kernel from 
 
 | Suite | Result | What it covers |
 | --- | --- | --- |
-| Python test suite | **178 passing** | API contract/security, domains, diffusion/particles/photometry, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, Video Lab growth/motion/colour, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
+| Python test suite | **207 passing** | API contract/security, domains, diffusion/particles/photometry, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, Video Lab growth/motion/colour, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
 | Real-data validation | **33/33 checks across 9 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, NOAA Mauna Loa CO₂, BlueBrain eFEL neuron traces, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
 | Frontier real-video validation | **5/5 checks** | Real Wikimedia plant timelapse, chemical traffic light, blocked pendulum; real trackpy 1-µm latex-sphere microscopy; real MIT TESS light curve |
 | Reference console | **typecheck + build clean** | Next.js 16 App Router, 7 routes, runtime API base/key settings, shadcn/ui-style components |
