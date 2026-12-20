@@ -1,0 +1,635 @@
+# LensLab API
+
+The backend HTTP service wraps the LensLab video adapter and measurement kernel
+in a stable JSON API. It is built with FastAPI and can be used by the reference
+Next.js console in `frontend/` or any HTTP client.
+
+All analysis results follow the versioned result contract described in
+[RESULT_CONTRACT.md](RESULT_CONTRACT.md) (currently **v3**).
+
+## Running the service
+
+```sh
+python -m pip install --editable ".[api]"
+lenslab-api            # or: python -m lenslab_api
+```
+
+Environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LENSLAB_HOST` | `0.0.0.0` | Bind address. |
+| `LENSLAB_PORT` | `8000` | Listening port. |
+| `LENSLAB_DATA_DIR` | `<repo>/var` | Root for uploaded videos, scratch directories, and jobs. |
+| `LENSLAB_JOBS_DIR` | `<data dir>/jobs` | Job records. |
+| `LENSLAB_KERNEL_BIN` | auto-detected | Path to the compiled Rust `lenslab-kernel` binary. |
+| `LENSLAB_API_KEY` | unset | When set, all `/v1/*` requests must send matching `X-API-Key` (or `Authorization: Bearer`) header. |
+| `LENSLAB_MAX_VIDEO_BYTES` | `536870912` | Upload size limit (512 MiB). |
+| `LENSLAB_MAX_REQUEST_BYTES` | `16777216` | JSON request-body limit for non-upload endpoints (16 MiB). |
+| `LENSLAB_CORS_ORIGINS` | `*` | Comma-separated browser origins; set to `""` to disable CORS. |
+| `LENSLAB_ALLOWED_INPUT_ROOTS` | repo + data dir | Extra `os.pathsep`-separated filesystem roots from which `input.path` may be read. |
+| `LENSLAB_KERNEL_TIMEOUT_S` | `120` | Subprocess timeout for the Rust measurement kernel. |
+| `LENSLAB_MAX_AUDIO_BYTES` | `134217728` | Audio channel upload limit (128 MiB). |
+| `LENSLAB_WORLD_DB` | `<data dir>/worlds.sqlite3` | SQLite world-state/revision database path. |
+
+The API prefers the compiled Rust binary for measurement. If the binary is not
+available it falls back to a pure-Python mirror of the same estimators and
+adds a warning to the response; `/health` reports which backend is active.
+Build the kernel with:
+
+```sh
+cargo build --release -p lenslab-kernel --bins
+```
+
+## Error envelope
+
+Non-2xx responses always have the shape:
+
+```json
+{"error": {"code": "analysis_error", "message": "human-readable detail", "details": {}}}
+```
+
+`details` appears for request-validation failures. Codes currently emitted:
+`invalid_request` (422), `analysis_error` (422), `pipeline_error` (422),
+`job_error` (404), `job_not_found` (404), `job_running` (409),
+`video_not_found` (404), `video_too_large` (413), `empty_upload` (422),
+`undecodable_video` (422), `result_not_ready` (409), `pipeline_not_found` (404),
+`artifact_not_found` (404), `invalid_artifact` (400), `path_not_allowed` (403),
+`file_not_found` (404), `request_too_large` (413), `audio_too_large` (413),
+`empty_audio` (422), `undecodable_audio` (422), `audio_not_found` (404),
+`audio_error` (422), `world_not_found` (404), `revision_not_found` (404),
+`world_conflict` (409), `world_error` (422), `correction_error` (422),
+`uncertainty_error` (422), `fusion_error` (422), `entity_not_found` (404),
+`entity_conflict` (409), `entity_error` (422), `world_or_entity_not_found` (404),
+`model_selection_error` (422), `experiment_planning_error` (422),
+`experiment_validation_error` (422), `domain_not_found` (404),
+`operation_not_found` (404), `domain_error` (422),
+`unauthorized` (401), `internal_error` (500), `http_error` (other).
+
+Unexpected failures return the same JSON envelope (`internal_error`) rather than
+plain text. Every response carries `X-Request-ID`, `X-Correlation-ID` (echoing a
+valid incoming `X-Request-ID`/`X-Correlation-ID` or generating one), and basic
+security headers. `/v1/*` is protected by `X-API-Key` or `Authorization: Bearer`
+when `LENSLAB_API_KEY` is configured.
+
+## Path confinement
+
+HTTP callers may not read arbitrary host files through `input.path`. Relative
+paths resolve against the repository root and must resolve (after symlinks)
+inside the repository, `LENSLAB_DATA_DIR`, or an explicit root listed in
+`LENSLAB_ALLOWED_INPUT_ROOTS`. Outside paths return `403 path_not_allowed`.
+Uploaded videos are referenced by `video_id`. `analysis_id` and `video_id`
+values are restricted to `[A-Za-z0-9][A-Za-z0-9._-]*` without `..` so they
+cannot escape storage directories.
+
+## Endpoints
+
+### `GET /health`
+
+```json
+{
+  "status": "ok",
+  "version": "0.3.0",
+  "schema_version": 3,
+  "kernel_binary": "target/debug/lenslab-kernel",
+  "kernel_backend": "rust",
+  "data_directory": "/repo/var"
+}
+```
+
+### `GET /livez`, `GET /readyz`, `GET /metrics`
+
+`/livez` returns `{"status": "alive"}` without touching dependencies.
+`/readyz` verifies that the data and job directories are writable and reports
+the active kernel backend (`200` ready, `503` not ready). `/metrics` exposes
+lightweight Prometheus text counters for HTTP responses, analyses, synchronous
+pipeline runs, and job states without requiring an external metrics library.
+
+### `POST /v1/videos`
+
+Multipart upload (`file` field). Stores the video, probes it with OpenCV, and
+returns metadata. The stored file is referenced later by `video_id`.
+
+```sh
+curl -F "file=@clip.mp4" http://localhost:8000/v1/videos
+```
+
+Response (`201`):
+
+```json
+{
+  "video_id": "8d0f5f...",
+  "original_filename": "clip.mp4",
+  "stored_filename": "8d0f5f....mp4",
+  "stored_path": "/repo/var/videos/8d0f5f....mp4",
+  "size_bytes": 123456,
+  "width": 640,
+  "height": 480,
+  "fps": 29.97,
+  "frame_count": 300,
+  "duration_s": 10.01,
+  "decodable": true,
+  "first_frame_shape": [480, 640, 3]
+}
+```
+
+`GET /v1/videos/{video_id}` returns the same record or `404`.
+`GET /v1/videos` lists stored videos (`limit`/`offset`, newest first) as
+`{"schema_version": 1, "count": N, "videos": [...]}`.
+`GET /v1/videos/{video_id}/file` streams the stored video (with range support
+from Starlette/FileResponse) for the frontend player.
+`DELETE /v1/videos/{video_id}` removes the stored file and metadata record.
+Uploads with unknown extensions are stored under a neutral `.bin` suffix so a
+video named `clip.json` can never overwrite its own metadata record.
+
+### `POST /v1/analyses`
+
+Synchronous analysis. Returns the full validated result envelope plus a
+summary and warnings. Request body:
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `analysis_id` | no | Stable identifier; generated when omitted. |
+| `input` | yes | One of the input forms below. |
+| `calibration` | no | `{reference_px, reference_m, origin_x, origin_y}` planar scale calibration. |
+| `confidence_level` | no | Confidence level for statistical intervals, default `0.95`. |
+| `acceleration_significance` | no | Significance level used to confirm a bounce hypothesis, default `0.05`. |
+
+Input forms:
+
+```json
+{"type": "csv", "csv_text": "id,source_id,timestamp_s,x_px,y_px\n..."}
+```
+```json
+{"type": "csv", "path": "/absolute/path/to/track.csv"}
+```
+```json
+{"type": "observations", "observations": [
+  {"id": "frame-0", "source_id": "clip", "timestamp_s": 0.0,
+   "coordinates": [10.0, 20.0]},
+  {"id": "frame-1", "source_id": "clip", "timestamp_s": 0.1,
+   "coordinates": [14.0, 19.0]}
+]}
+```
+```json
+{"type": "video", "video_id": "8d0f5f...", "bbox": [40, 50, 32, 32],
+ "method": "template", "tracking": {"search_radius": 32}}
+```
+```json
+{"type": "video", "video_id": "8d0f5f...", "method": "bright_blob",
+ "region": [0.35, 0.15, 1.0, 1.0],
+ "tracking": {"min_area": 50, "value_min": 195, "saturation_max": 45}}
+```
+```json
+{"type": "video", "video_id": "8d0f5f...", "method": "motion",
+ "tracking": {"max_area": 6000}}
+```
+
+Video tracking methods: `template` (OpenCV normalized cross-correlation),
+`optical_flow` (sparse Lucas-Kanade with forward-backward consistency),
+`bright_blob` (bright low-saturation blob in a fractional `region`; no `bbox`
+needed), `motion` (promptless MOG2 background subtraction for a static camera;
+no `bbox` needed), `mil` (OpenCV MIL built-in tracker; requires `bbox`),
+`kcf`/`csrt` (capability-gated OpenCV contrib trackers; require `bbox` and an
+OpenCV build that exposes them), and `sam2` (optional external SAM 2
+installation: also supply `sam2: {checkpoint, model_config, device}`). Tracking options include
+`search_radius`, `maximum_search_radius`, `minimum_match_score`, and
+`on_missing` (`omit` / `interpolate` / `fail`). The bright-blob provider also
+accepts `min_area`, `max_area`, `value_min`, `saturation_max`, `min_aspect`,
+`max_aspect`, and `min_fill`; its score metric is
+`bright_blob_fill_fraction` and its provider is `opencv_bright_blob`. The
+motion provider also accepts `min_area`, `max_area`, `min_aspect`, `max_aspect`,
+`min_fill`, `history`, `var_threshold`, `learning_rate`, `warmup_frames`, and
+`detect_shadows`; its score metric is `motion_blob_fill_fraction` and its
+provider is `opencv_mog2_motion`.
+
+Response (`200`):
+
+```json
+{
+  "analysis_id": "demo",
+  "schema_version": 3,
+  "warnings": ["..."],
+  "summary": {"observation_count": 15, "measurements": [...], "events": [...]},
+  "result": { "schema_version": 3, "analysis_id": "demo", "world_model": { } },
+  "progress": {
+    "stage": "complete",
+    "kernel_backend": "rust",
+    "observation_count": 15,
+    "measurement_count": 4,
+    "event_count": 1,
+    "timing": {"source": "...", "dt_median_s": 0.1, "jitter_cv": 0.0, "is_uniform": true, ...},
+    "tracking": {"method": "template", "time_basis": "...", "failure_status": "ok", ...}
+  }
+}
+```
+
+### `POST /v1/pipeline`
+
+Runs the opinionated end-to-end pipeline (auto provider selection, whole-track and per-arc measurement, derived physics estimates, JSON + report + overlay):
+
+```json
+{"analysis_id": "demo", "input": {"type": "video", "video_id": "8d0f5f...",
+ "method": "auto", "region": [0.35, 0.15, 1.0, 1.0], "max_objects": 1,
+ "tracking": {"max_area": 6000}},
+ "calibration": {"reference_px": 100, "reference_m": 0.5, "origin_x": 0, "origin_y": 0}}
+```
+
+`max_objects` (default `1`) switches to the multi-object providers and runs the
+kernel once per associated track; the response then carries `objects[]` with a
+per-object envelope, arcs, and derived estimates, and `derived` becomes an
+aggregate (`object_count`, summed bounce counts, `tracked_points_total`).
+Multi-object association uses a constant-velocity Kalman filter per track,
+Hungarian optimal assignment under a distance gate, and an optional local
+colour-histogram appearance cue. Identity association remains a heuristic and
+can swap identities when objects cross.
+
+Input options also include `bbox` (for `method: mil|kcf|csrt`),
+`segment_arcs` (default `true`), and `render` (default `true`). `analysis_id`
+is validated and propagated into the stored envelope and result JSON. The
+response includes `artifact_urls` mapping keys such as `result`, `summary`,
+`track`, `overlay`, and `track-<n>` to downloadable API URLs; `paths` remains
+available for server-side/CLI usage. Files are stored under
+`<data dir>/pipeline/<analysis_id>/`.
+
+```text
+GET  /v1/pipeline/{analysis_id}                         full result.json
+GET  /v1/pipeline/{analysis_id}/artifacts/{artifact}    artifact download
+DELETE /v1/pipeline/{analysis_id}                       remove stored output
+```
+
+### Asynchronous pipeline jobs
+
+`POST /v1/pipeline-jobs` accepts the same body as `/v1/pipeline` and returns
+`202` with a job record (`kind: "pipeline"`, `status: "queued"`,
+`result_url`, `artifact_urls`). Progress updates move through
+`probing → probed → tracking → tracked → measuring → measured → rendering →
+complete`, and are visible via:
+
+```text
+GET /v1/pipeline-jobs
+GET /v1/pipeline-jobs/{job_id}
+GET /v1/pipeline-jobs/{job_id}/result
+GET /v1/pipeline-jobs/{job_id}/artifacts/{artifact}
+DELETE /v1/pipeline-jobs/{job_id}
+```
+
+Artifacts for a job are stored under `<data dir>/pipeline/<job_id>/`. Jobs are
+persisted as JSON; any job that was `queued`/`running` when the process
+restarted is marked `failed` with code `interrupted`.
+
+Response (`200`):
+
+```json
+{
+  "analysis_id": "demo",
+  "schema_version": 1,
+  "report": {"analysis_id": "demo", "source": {}, "method": "bright_blob", "provider": "opencv_bright_blob", "derived": {}},
+  "derived": {"confirmed_bounce_count": 11, "gravity_px_s2_median": 3702.2},
+  "paths": {"result": "var/pipeline/demo/result.json", "summary": "...", "track": "...", "overlay": "..."},
+  "artifact_urls": {"result": "/v1/pipeline/demo/artifacts/result", "summary": "...", "track": "...", "overlay": "..."},
+  "limitations": ["..."]
+}
+```
+
+`derived` quantities are estimates computed from the track and arc analyses, not kernel measurements; `calibration` is required for the m/s and m/s² values.
+
+### `POST /v1/analysis-jobs`
+
+Asynchronous variant of `/v1/analyses`; same request body. Returns `202` with a
+job record (`id`, `status: "queued"`, `result_url`). The worker runs in a
+background thread and records progress, warnings, result, or error.
+
+### `GET /v1/analysis-jobs` and `GET /v1/analysis-jobs/{job_id}`
+
+List recent jobs (default limit 50, max 200, optional `offset`, `status`, and
+`kind` query parameters) or fetch one job record. `DELETE /v1/analysis-jobs/{job_id}`
+removes a terminal job; `409 job_running` is returned while queued/running.
+
+```json
+{
+  "schema_version": 1,
+  "id": "job-id",
+  "status": "succeeded",
+  "created_at": 1766160000.0,
+  "updated_at": 1766160001.2,
+  "request": { },
+  "progress": { },
+  "result": { "schema_version": 3, "...": "..." },
+  "error": null,
+  "warnings": [],
+  "result_url": "/v1/analysis-jobs/job-id/result"
+}
+```
+
+Statuses: `queued`, `running`, `succeeded`, `failed`. Jobs persisted as
+`queued`/`running` when the process restarts are marked `failed` with code
+`interrupted`. Job records are written atomically to `LENSLAB_JOBS_DIR`.
+
+### `GET /v1/analysis-jobs/{job_id}/result`
+
+Returns the result envelope when the job has succeeded; `409` with
+`result_not_ready` otherwise.
+
+### `POST /v1/world-view`
+
+Projects a result envelope into an inspectable world-state view: ordered
+segments split around event windows, event hypotheses grouped by type with all
+candidates retained, and measurement/event/relationship evidence links.
+
+```json
+{"result": { "schema_version": 3, "analysis_id": "demo", "world_model": { } }}
+```
+
+The body may also be the envelope itself. Response (`schema_version: 1`):
+
+```json
+{
+  "analysis_id": "demo",
+  "segments": [
+    {"kind": "observation_segment", "start_time_s": 0.0, "end_time_s": 0.6,
+     "observation_ids": ["frame-0", "..."], "event_ids": ["bounce-1"]},
+    {"kind": "event_window", "event_id": "bounce-1", "event_type": "bounce",
+     "start_time_s": 0.7, "end_time_s": 0.8, "event_status": "confirmed",
+     "observation_ids": ["frame-7", "frame-8"]}
+  ],
+  "hypothesis_groups": [
+    {"event_type": "bounce", "candidate_count": 1, "candidates": [ ]}
+  ],
+  "evidence_links": [
+    {"claim_kind": "measurement", "claim_id": "trajectory-velocity-fit",
+     "evidence_ids": ["frame-0", "..."], "status": "estimated"}
+  ],
+  "counts": {"observations": 15, "entities": 2, "measurements": 4,
+             "events": 1, "relationships": 1}
+}
+```
+
+### `GET /v1/analysis-jobs/{job_id}/world-view`
+
+Same view for a completed job; `409 result_not_ready` otherwise.
+
+### `GET /v1/analysis-jobs/{job_id}/evidence/{evidence_id}`
+
+Returns the observation or calibration record for `evidence_id` plus every
+measurement, event hypothesis, and relationship that cites it:
+
+```json
+{"evidence_id": "frame-7", "observation": { }, "calibration": null,
+ "measurements": [ ], "events": [ ], "relationships": [ ]}
+```
+
+### Channel alignment (`align_channel`)
+
+Any analysis request may include an optional timestamped sensor channel to be
+aligned to the track's observation times:
+
+```json
+{"align_channel": {"name": "accelerometer",
+  "series": [{"timestamp_s": 0.0, "value": 9.81}, {"timestamp_s": 0.1, "value": 9.79}],
+  "max_skew_s": 0.05}}
+```
+
+Each track timestamp is matched to its nearest series sample within `max_skew_s`
+by default. Set `"interpolation": "linear"` for bracketing interpolation (with
+`alignment_uncertainty_s` = half median source interval) and/or
+`"clock_offset_s"` to add a clock correction to series timestamps. The response
+result gains a `channel_alignment` object with matched pairs,
+`matched_samples`, `unmatched_*` counts, `median_skew_s`, `skew_rms_s`,
+`interpolation`, `clock_offset_s`, `alignment_uncertainty_s`,
+`source_interval_median_s`, and warnings (for example when no samples match,
+skew RMS exceeds half the tolerance, or interpolation uncertainty exceeds the
+tolerance). `POST /v1/channels/align` accepts the same `channel`/`align_channel`
+spec plus a result envelope or `analysis_id` and returns the alignment directly.
+Alignment is temporal only; LensLab does not claim the channels measure the same
+phenomenon.
+
+### Cross-modal fusion: `POST /v1/channels/fuse`
+
+Request body:
+
+```json
+{
+  "analysis_id": "world-id",
+  "channel": {"type": "audio", "audio_id": "...", "window_s": 0.02},
+  "tolerance_s": 0.1,
+  "estimate_offset": false,
+  "max_abs_offset_s": 0.25,
+  "offset_step_s": 0.01
+}
+```
+
+`channel` may instead be `{"series": [{"timestamp_s": 0, "value": ...}, ...],
+"name": "...", "unit": "..."}`. Parameters may be top-level or under
+`parameters`: `max_skew_s`, `tolerance_s`, `onset_threshold_fraction`,
+`min_onset_separation_s`, `min_prominence_fraction`, `interpolation`,
+`clock_offset_s`, `estimate_offset`, `max_abs_offset_s`, `offset_step_s`.
+Response (`report_kind: "cross_modal_fusion"`) contains `channel` (including
+source provenance/unit), `alignment`, `clock_offset_search`, `onsets`,
+`event_associations` (corroborated / unsupported / ambiguous, matched onsets,
+fused event time and combined half-width), `conflicts`, `warnings`, `summary`,
+`assumptions`, and `limitations`. Conflicts and unmatched evidence are never
+concealed. See [CROSS_MODAL.md](CROSS_MODAL.md).
+
+## Result semantics callers must respect
+
+- `status: "indeterminate"` measurements always have `value: null`; do not
+  render them as zero or guess.
+- `uncertainty` is an interval half-width vector (`null` when
+  `uncertainty_status.status` is `not_quantified`). Quantified intervals cover
+  statistical scatter under the stated assumptions only.
+- `event_status` is `confirmed`, `provisional`, or `indeterminate`. Event
+  `confidence` is `null` unless an explicit calibrated basis was supplied; it
+  must not be presented as a probability.
+- Perception scores are provider diagnostics with explicit `metric` and
+  `provider`; they are not probabilities or physical uncertainty.
+- All numeric measurements include units, coordinate frame, method, evidence
+  references, and limitations.
+
+## World-state store, revisions, and corrections
+
+Every synchronous `/v1/analyses` request and completed `/v1/analysis-jobs`
+analysis is automatically persisted as revision `0` in the SQLite world store
+under `LENSLAB_DATA_DIR` (set `"persist_world": false` to opt out). Original
+revisions are immutable; corrections create a new revision and preserve the
+old evidence.
+
+```text
+POST   /v1/worlds                                  import a v3 envelope as revision 0
+GET    /v1/worlds?limit=&offset=                   list stored worlds
+GET    /v1/worlds/{analysis_id}                    latest revision + result + metadata
+DELETE /v1/worlds/{analysis_id}                    delete world and all revisions
+GET    /v1/worlds/{analysis_id}/revisions          revision history (metadata/changes)
+GET    /v1/worlds/{analysis_id}/revisions/{n}      immutable result at revision n
+POST   /v1/worlds/{analysis_id}/corrections        create corrected revision
+POST   /v1/worlds/{analysis_id}/query              filter observations/claims/evidence
+GET    /v1/worlds/{analysis_id}/graph?revision=    typed world property graph
+GET    /v1/worlds/{analysis_id}/entities           world entities + catalog links
+POST   /v1/worlds/{analysis_id}/entities/resolve   link world entities to canonical catalog IDs
+GET    /v1/worlds/{analysis_id}/uncertainty-budget first-order error budget (query params = uncertainty inputs)
+GET    /v1/worlds/{analysis_id}/advice             active-observation advice
+POST   /v1/entities / GET /v1/entities             cross-world entity catalog
+POST   /v1/entities/resolve                        resolve canonical ID / alias / normalized alias
+GET|PATCH|DELETE /v1/entities/{canonical_id}       entity CRUD + aliases
+```
+
+Store schema version 2 (idempotent migrations; current version reported as
+`store_schema_version` on `GET /v1/worlds`) adds canonical entities, aliases,
+and world-to-catalog links. See [WORLD_STATE.md](WORLD_STATE.md).
+
+Correction kinds also include competing hypotheses: `add_hypothesis` (with a
+`hypothesis` object containing `event_type`, `start_time_s`, `end_time_s`,
+`participant_entity_ids`, `evidence_observation_ids`, optional confidence and
+uncertainty), `update_hypothesis`, and `remove_hypothesis`. Prior revisions
+remain intact.
+
+Correction bodies support:
+
+```json
+{"kind": "observation_correction", "observation_id": "frame-7", "coordinates": [320.5, 210.0], "timestamp_s": 0.7}
+```
+```json
+{"kind": "observation_correction", "updates": [{"id": "frame-7", "coordinates": [320.5, 210.0]}], "remove_ids": ["frame-8"]}
+```
+```json
+{"kind": "calibration_update", "calibration": {"reference_px": 100, "reference_m": 0.5, "origin_x": 0, "origin_y": 0}}
+```
+```json
+{"kind": "calibration_update", "calibration": null}
+```
+```json
+{"kind": "entity_update", "entity_id": "track-1", "label": "Ball", "entity_type": "tracked_object"}
+```
+```json
+{"kind": "recompute", "confidence_level": 0.9, "acceleration_significance": 0.05}
+```
+
+Observation/calibration/recompute corrections feed the corrected observations
+through the measurement kernel and return a new validated v3 envelope plus
+`revision`, `parent_revision`, and a `changes` audit list. `persist_world`
+metadata stores the original image-space observations, calibration, confidence
+settings, warnings, and kernel backend so calibrated envelopes can always be
+recomputed without double-transforming coordinates. A correction response is a
+revision record: `{schema_version: 1, analysis_id, revision, parent_revision,
+reason, changes, metadata, result}`.
+
+Query bodies accept optional filters: `time_range`, `observation_ids`,
+`measurement_ids`, `quantities`, `statuses`, `event_statuses`, `event_types`,
+`event_ids`, `relationship_predicates`, `evidence_ids`, and optional
+`revision`. The response returns matching observations, measurements, events,
+relationships, evidence links, and supporting observation IDs.
+
+## Scientific domain modules
+
+```text
+GET  /v1/domains                                  list domains/operations/columns
+GET  /v1/domains/{domain}                         one domain specification
+POST /v1/domains/{domain}/{operation}             analyze CSV or series -> domain result v1
+```
+
+Domains: `chemistry` (`spectrum`, `calibration`), `biology` (`growth`,
+`michaelis_menten`), `physics` (`decay`, `oscillation`), `astronomy`
+(`periodicity`), `materials` (`stress_strain`), `earth` (`seasonal_trend`),
+`neuroscience` (`spike_rate`), and `mechanics` (served by the video
+`/v1/analyses` and `/v1/pipeline` endpoints). Request body:
+
+```json
+{"analysis_id": "uvvis-1",
+ "input": {"type": "csv", "csv_text": "wavelength_nm,absorbance\n400,0.1\n..."},
+ "parameters": {"baseline_correction": "none", "min_prominence_fraction": 0.05}}
+```
+
+Input may be `{"type":"csv","csv_text":...}`, `{"type":"csv","path":...}`
+(confined to allowed roots), or `{"type":"series","x":[...],"y":[...]}`.
+Results follow the evidence-linked domain contract documented in
+[DOMAINS.md](DOMAINS.md) (`schema_version: 1`, `result_kind: "domain_analysis"`).
+Errors: `domain_not_found`/`operation_not_found` (404), `domain_error` (422).
+
+### `POST /v1/uncertainties/propagate`
+
+Payload accepts `{result: <v3 envelope>}`, an envelope directly, or
+`{analysis_id: "..."}`, plus uncertainty parameters either top-level or under
+`uncertainty`: `calibration_relative_uncertainty` (1-sigma relative scale),
+`timing_uncertainty_s`, `tracking_position_uncertainty`,
+`tracking_correlation_time_s` (AR(1) correlation time), and `confidence_level`
+(default 0.95). Returns `report_kind: "error_budget"` per-measurement
+statistical, calibration, timing, and correlated-tracking components combined
+in quadrature with explicit assumptions/limitations. Invalid inputs return
+`422 uncertainty_error`.
+
+### `POST /v1/models/compare`
+
+Payload: `{analysis_id?, input: <series/csv>, parameters?: {min_period,
+max_period, frequency_grid, x_column, y_column}}`. Fits linear, quadratic,
+exponential, power-law, and sinusoid candidates and returns per-model
+parameters, SSE/RMSE/MAE/R², residual series/summary, worst residual,
+assumptions, limitations, AIC/AICc/BIC, weights, `ranking`, `best_model`,
+`plausible_models`, and warnings. Errors: `422 model_selection_error`; CSV paths
+are subject to path confinement.
+
+### Experiment planning: `POST /v1/experiments/plan` and `/v1/experiments/validate`
+
+`/v1/experiments/plan` dispatches by payload:
+
+- Parameter estimation: `{mode: "parameter_estimation", model: "linear"|"quadratic",
+  existing_x: [...], candidate_x? or lower/upper, budget, objective: "D"|"A"|"c",
+  target_parameter: "intercept"|"slope"|"curvature", noise_sigma}` → Fisher
+  information greedy design with D-/A-/c-optimal criteria via Sherman-Morrison
+  updates, variance metrics before/after, assumptions, limitations.
+- Model discrimination: `{mode: "model_discrimination", input or x/y,
+  model_a, model_b, candidate_x?, budget}` → candidate observations ranked by
+  standardized separation of the two fitted models.
+- Uncertainty drivers: supply a result envelope, `world_model`, or `analysis_id`
+  plus error-budget inputs → ranked variance shares per component with suggested
+  actions.
+
+`/v1/experiments/validate` accepts `{model, trials, budget, seed, noise_sigma}`
+and returns prospective planned-vs-random validation with checks and
+limitations. Errors: `422 experiment_planning_error` /
+`experiment_validation_error`.
+
+## Active-observation advice
+
+`POST /v1/advice` accepts `{result: <v3 envelope>}`, an envelope directly, or
+`{analysis_id: "..."}` (from the world store). The response reports quality
+diagnostics, evidence gaps, and prioritized recommendations with transparent
+`expected_information_gain` heuristics, missing evidence, and related claim
+IDs. These are planning aids, not calibrated probabilities or conclusions.
+Pipeline responses/results also include an `advice` object.
+
+## Audio observation channel
+
+An uncompressed PCM WAV channel can be uploaded and aligned to a track as a
+second observation modality:
+
+```text
+POST   /v1/audio                                   multipart upload (<audio_id>)
+GET    /v1/audio?limit=&offset=                    list audio channels
+GET    /v1/audio/{audio_id}                        metadata
+GET    /v1/audio/{audio_id}/envelope?window_s=&hop_s=&max_points=
+DELETE /v1/audio/{audio_id}
+```
+
+Use it in any analysis request with:
+
+```json
+{"align_channel": {"type": "audio", "audio_id": "...", "window_s": 0.02, "hop_s": 0.02, "max_skew_s": 0.05}}
+```
+
+The envelope is normalized linear RMS amplitude per window with window-center
+timestamps. `result.channel_alignment` includes the same matched-pair/skew
+diagnostics plus `source` metadata (including unit/provenance),
+`interpolation`, `clock_offset_s`, `alignment_uncertainty_s`, and descriptive
+`motion_correlation` (Pearson r against track speed and vertical velocity).
+Correlation is descriptive only and does not establish physical coupling. Use
+`POST /v1/channels/fuse` to detect channel onsets and compare them with event
+hypotheses; see [CROSS_MODAL.md](CROSS_MODAL.md).
+
+## Camera-motion compensation
+
+The MOG2 motion providers accept `tracking: {"compensate_camera": true,
+"camera_motion_min_response": 0.1}` (or `--compensate-camera` in
+`lenslab-track`). A phase-correlation translation estimate is applied before
+background subtraction for small camera pans; rotation, zoom, and parallax are
+not corrected, invalid borders are masked, and coordinates are reported in the
+stabilized first-frame image plane with a warning.

@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/lenslab-kernel"]
+resolver = "2"

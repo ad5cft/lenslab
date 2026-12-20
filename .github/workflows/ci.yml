@@ -1,0 +1,259 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust kernel (format, lint, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install video adapter
+        run: python -m pip install --editable ".[dev,api]"
+      - name: Test video adapter and API
+        run: python -m unittest discover -s tests -v
+      - name: Inspect stored result envelope
+        run: |
+          cargo build --quiet -p lenslab-kernel --bins
+          KERNEL=target/debug/lenslab-kernel
+          INSPECT=target/debug/lenslab-inspect
+          $KERNEL --input examples/ball-bounce-scored.csv --analysis-id ci-inspect > "$RUNNER_TEMP/inspect.json"
+          $INSPECT --input "$RUNNER_TEMP/inspect.json" --summary | tee "$RUNNER_TEMP/inspect-summary.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary = json.loads(Path(os.environ['RUNNER_TEMP'] + '/inspect-summary.json').read_text())
+          assert summary['schema_version'] == 3
+          assert summary['analysis_id'] == 'ci-inspect'
+          assert summary['observations'] == 15
+          assert summary['event_hypotheses'] == 1
+          assert summary['measurements'] == 4
+          PY
+          $INSPECT --input "$RUNNER_TEMP/inspect.json" --measurement bounce-velocity-change > "$RUNNER_TEMP/inspect-bounce.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          bounce = json.loads(Path(os.environ['RUNNER_TEMP'] + '/inspect-bounce.json').read_text())
+          assert bounce['quantity'] == 'bounce.velocity_change'
+          assert bounce['event_status'] == 'confirmed'
+          assert bounce['value'][1] < 0.0
+          assert bounce['uncertainty'] is not None
+          PY
+          $INSPECT --input "$RUNNER_TEMP/inspect.json" --evidence frame-7 > "$RUNNER_TEMP/inspect-evidence.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          evidence = json.loads(Path(os.environ['RUNNER_TEMP'] + '/inspect-evidence.json').read_text())
+          assert evidence['evidence_id'] == 'frame-7'
+          assert evidence['observation_present'] is True
+          assert 'bounce-velocity-change' in evidence['measurements']
+          assert 'bounce-1' in evidence['events']
+          PY
+          if $INSPECT --input <(printf '{"schema_version":2,"analysis_id":"old","world_model":{}}'); then
+            echo "expected unsupported-version failure" >&2; exit 1
+          fi
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format Rust sources
+        run: cargo fmt --all
+      - name: Lint
+        shell: bash
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets --message-format=short > "$RUNNER_TEMP/clippy.log" 2>&1
+          status=$?
+          cat "$RUNNER_TEMP/clippy.log"
+          if [ "$status" -ne 0 ]; then
+            while IFS= read -r line; do
+              case "$line" in *error*|*warning*) echo "::error::$line";; esac
+            done < "$RUNNER_TEMP/clippy.log"
+          fi
+          exit "$status"
+      - name: Test
+        shell: bash
+        run: |
+          set +e
+          cargo test --workspace --all-targets -- --nocapture > "$RUNNER_TEMP/tests.log" 2>&1
+          status=$?
+          cat "$RUNNER_TEMP/tests.log"
+          if [ "$status" -ne 0 ]; then
+            while IFS= read -r line; do
+              case "$line" in *FAILED*|*panicked*|*error*) echo "::error::$line";; esac
+            done < "$RUNNER_TEMP/tests.log"
+          fi
+          exit "$status"
+      - name: Check result schema and example JSON
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          for version in (1, 2, 3):
+              schema = json.loads(Path(f'docs/schemas/lenslab-result-v{version}.schema.json').read_text())
+              example = json.loads(Path(f'docs/schemas/examples/bounce-result-v{version}.json').read_text())
+              Draft202012Validator.check_schema(schema)
+              Draft202012Validator(schema).validate(example)
+              assert example['schema_version'] == schema['properties']['schema_version']['const'] == version
+          PY
+      - name: Run synthetic evaluation
+        run: |
+          python -m lenslab_eval --seeds 5
+          python - <<'PY'
+          import json
+          import tempfile
+          from pathlib import Path
+          from lenslab_eval.report import build_report
+
+          with tempfile.TemporaryDirectory() as directory:
+              path = Path(directory) / 'report.json'
+              report = build_report(use_rust=False, seeds_per_scenario=5, report_path=path)
+              loaded = json.loads(path.read_text())
+              assert loaded['summary']['passed'] is True, loaded['summary']['failed_checks']
+              coverage = loaded['summary']['interval_coverage']
+              assert coverage['trials'] >= 5, coverage
+              assert coverage['coverage'] >= 0.7, coverage
+              assert len(loaded['scenarios']) >= 10
+          print('evaluation report summary:', report['summary']['checks_passed'], '/', report['summary']['checks_total'])
+          PY
+
+      - name: Run CSV-to-result batch adapter
+        run: |
+          cargo build --quiet -p lenslab-kernel --bins
+          KERNEL=target/debug/lenslab-kernel
+          $KERNEL --input examples/ball-track.csv --analysis-id ci-demo > "$RUNNER_TEMP/lenslab-result.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          v3 = json.loads(Path('docs/schemas/lenslab-result-v3.schema.json').read_text())
+          result = json.loads(Path(os.environ['RUNNER_TEMP'] + '/lenslab-result.json').read_text())
+          Draft202012Validator(v3).validate(result)
+          assert result['schema_version'] == 3
+          assert result['analysis_id'] == 'ci-demo'
+          assert len(result['world_model']['observations']) == 4
+          measurements = result['world_model']['measurements']
+          assert measurements[0]['unit'] == 'image_px/s'
+          assert measurements[0]['quantity'] == 'mean_coordinate_velocity'
+          assert measurements[0]['uncertainty_status']['status'] == 'quantified'
+          for item in measurements:
+              if item['value'] is not None and item['uncertainty'] is not None:
+                  assert len(item['value']) == len(item['uncertainty'])
+          events = result['world_model']['event_hypotheses']
+          assert len(events) == 1 and events[0]['event_type'] == 'bounce'
+          assert events[0]['event_status'] in ('indeterminate', 'provisional', 'confirmed')
+          PY
+          $KERNEL --input examples/ball-track.csv --analysis-id ci-calibrated \
+            --reference-px 100 --reference-m 0.5 --origin-x 0 --origin-y 0 \
+            > "$RUNNER_TEMP/lenslab-calibrated.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          v3 = json.loads(Path('docs/schemas/lenslab-result-v3.schema.json').read_text())
+          result = json.loads(Path(os.environ['RUNNER_TEMP'] + '/lenslab-calibrated.json').read_text())
+          Draft202012Validator(v3).validate(result)
+          model = result['world_model']
+          measurement = model['measurements'][0]
+          assert measurement['status'] == 'calibrated_estimate'
+          assert measurement['unit'] == 'm/s'
+          assert 'user-scale-reference' in measurement['evidence_ids']
+          assert model['calibrations'][0]['meters_per_pixel'] == 0.005
+          PY
+          $KERNEL --input examples/ball-track-scored.csv --analysis-id ci-scored > "$RUNNER_TEMP/lenslab-scored.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          v3 = json.loads(Path('docs/schemas/lenslab-result-v3.schema.json').read_text())
+          result = json.loads(Path(os.environ['RUNNER_TEMP'] + '/lenslab-scored.json').read_text())
+          Draft202012Validator(v3).validate(result)
+          observations = result['world_model']['observations']
+          assert observations[0]['perception_score'] is None
+          assert observations[1]['perception_score'] == {
+              'value': 0.93,
+              'metric': 'tm_ccoeff_normed',
+              'provider': 'opencv_template_matching',
+          }
+          PY
+          $KERNEL --input examples/ball-bounce-scored.csv --analysis-id ci-bounce > "$RUNNER_TEMP/lenslab-bounce.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          v3 = json.loads(Path('docs/schemas/lenslab-result-v3.schema.json').read_text())
+          result = json.loads(Path(os.environ['RUNNER_TEMP'] + '/lenslab-bounce.json').read_text())
+          Draft202012Validator(v3).validate(result)
+          model = result['world_model']
+          bounce = next(m for m in model['measurements'] if m['id'] == 'bounce-velocity-change')
+          assert bounce['event_status'] == 'confirmed', bounce
+          assert bounce['uncertainty'] is not None
+          assert bounce['value'][1] < 0.0
+          events = model['event_hypotheses']
+          assert events[0]['event_type'] == 'bounce' and events[0]['event_status'] == 'confirmed'
+          assert events[0]['evidence_observation_ids'] == ['frame-7', 'frame-8']
+          quadratic = next(m for m in model['measurements'] if m['id'] == 'quadratic-acceleration')
+          assert any('ballistic_parabola' in item for item in quadratic['limitations'])
+          assert model['relationships'][0]['predicate'] == 'contacts'
+          PY
+          $KERNEL --input examples/ball-bounce-scored.csv --analysis-id ci-bounce-calibrated \
+            --reference-px 100 --reference-m 0.5 --origin-x 0 --origin-y 0 \
+            > "$RUNNER_TEMP/lenslab-bounce-calibrated.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from jsonschema import Draft202012Validator
+
+          v3 = json.loads(Path('docs/schemas/lenslab-result-v3.schema.json').read_text())
+          result = json.loads(Path(os.environ['RUNNER_TEMP'] + '/lenslab-bounce-calibrated.json').read_text())
+          Draft202012Validator(v3).validate(result)
+          model = result['world_model']
+          bounce = next(m for m in model['measurements'] if m['id'] == 'bounce-velocity-change')
+          assert bounce['status'] == 'calibrated_estimate'
+          assert bounce['unit'] == 'calibrated_plane_m/s'
+          quadratic = next(m for m in model['measurements'] if m['id'] == 'quadratic-acceleration')
+          assert quadratic['unit'] == 'calibrated_plane_m/s^2'
+          PY
+          $KERNEL --input examples/ball-track.csv --analysis-id ci-parameters \
+            --confidence-level 0.9 --acceleration-significance 0.01 > "$RUNNER_TEMP/lenslab-params.json"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path(os.environ['RUNNER_TEMP'] + '/lenslab-params.json').read_text())
+          status = result['world_model']['measurements'][0]['uncertainty_status']
+          assert status['confidence_level'] == 0.9
+          PY
+          cargo run --quiet -p lenslab-kernel --bin lenslab-validate -- --input <(printf 'time_s,reference_value,predicted_value,half_width\n0,1.0,1.0,0.1\n1,2.0,2.1,0.2\n')
+          printf 'time_s,reference_value,predicted_value\n0,1.0,1.2\n1,2.0,2.2\n' > "$RUNNER_TEMP/residuals.csv"
+          cargo run --quiet -p lenslab-kernel --bin lenslab-validate -- --input "$RUNNER_TEMP/residuals.csv" --tolerance 0.3
+          if cargo run --quiet -p lenslab-kernel --bin lenslab-validate -- --input "$RUNNER_TEMP/residuals.csv" --tolerance 0.1; then
+            echo "expected tolerance failure" >&2; exit 1
+          fi
