@@ -15,8 +15,10 @@ lenslab-validate-real --output docs/real_data_validation_report.json
 
 The machine-readable report is committed at
 [`real_data_validation_report.json`](real_data_validation_report.json).
-Result of the recorded run: **26/26 checks passed across 7 domains** (chemistry,
-biology, physics, astronomy, materials, audio, video).
+Result of the recorded run: **33/33 checks passed across 9 domains** (chemistry,
+biology, physics, astronomy, materials, earth, neuroscience, audio, video) in
+56.7 s. The run was executed on 2026-12-20 (see `generated_at_utc` and runtime
+`versions` in the JSON report).
 
 ## Sources fetched at runtime (not vendored)
 
@@ -26,7 +28,9 @@ biology, physics, astronomy, materials, audio, video).
 | Biology | R `datasets` via [Rdatasets](https://github.com/vincentarelbundock/Rdatasets): `Puromycin`, `DNase`, `ChickWeight` | Puromycin nonlinear-fit references (treated Vmax≈212.68, Km≈0.0641; untreated Vmax≈160.28, Km≈0.0477); DNase 11 runs consistency; ChickWeight 49 eligible chicks. |
 | Physics | R `datasets`: `Indometh`; [NOAA CO-OPS](https://api.tidesandcurrents.noaa.gov/) station 9414290 water level (6-min, 15 days) | Indometh model-misspecification warning; tide dominant period vs principal lunar semidiurnal M2 = 12.4206 h. |
 | Astronomy | R `datasets`: `sunspot.year`, `sunspot.month` | Schwabe solar cycle ≈11 years; yearly/monthly agreement; weak-sinusoid warning expected because cycles are amplitude-modulated. |
+| Earth | [NOAA GML](https://gml.noaa.gov/ccgg/trends/data.html) Mauna Loa monthly CO₂ (`co2_mm_mlo.csv`, 1958-03..2026-11, U.S. Government public data) | Linear trend vs independent OLS slope over complete-year means; seasonal cycle amplitude ≈3 ppm; recent 2015–2025 acceleration. |
 | Materials | [melyndaschreiber/Stress_and_Strain](https://github.com/melyndaschreiber/Stress_and_Strain) (MIT): ABS/HIPS/PLA tensile CSV + summary tables | Elastic modulus vs summary-table automatic Young's modulus (≤10% plausibility bound because summary is a 3-specimen mean); full-curve fit must warn. |
+| Neuroscience | [BlueBrain/eFEL](https://github.com/BlueBrain/eFEL) reference neuron traces (`spike_outside_stim.txt`, `mean_frequency_1.txt`, `spiking_from_beginning_to_end.txt`, `sagtrace_1.txt`; LGPL-3.0 test fixtures fetched at runtime, not vendored) | Spike counts from eFEL regression tests (15 total / 13 in-stim; 5 total / 3 in-stim; 13 clean APs; 0 APs); duplicate-timestamp handling; finite zero-spike path. |
 | Audio | [SciPy](https://github.com/scipy/scipy) WAV test fixtures (`test-44100Hz-le-1ch-4bytes.wav`, `test-8000Hz-le-2ch-1byteu.wav`, BSD-3-Clause) | Header metadata, duration, normalized RMS envelope finiteness/positivity. |
 | Video | [SAM 2 gallery](https://github.com/facebookresearch/sam2) (`01_dog`, `02_cups`, `03_blocks`, `04_coffee`, `05_default_juggle`; fetched on demand, third-party media) | Decode all 5 clips; operational tracking/timing smoke on 4 unrelated scenes; full bouncing-ball pipeline smoke on juggle clip; source-timing separation fix. |
 
@@ -76,6 +80,22 @@ is stability on noisy, overlapping, background-bearing spectra.
   and not a single sinusoid — the period is accurate, the model fit is honestly
   qualified.
 
+### Earth — real atmospheric CO₂ record
+
+- **NOAA Mauna Loa monthly means**: **825** valid rows from **1958.2027** to
+  **2026.875**.
+- Full record: linear-plus-annual-harmonic trend slope **1.6736 ppm/yr** vs
+  independent OLS slope over complete-year means **1.6723 ppm/yr** (relative
+  error **0.074%**); seasonal amplitude **2.849 ppm**; R² **0.979**.
+- Recent window (2015–2025): trend slope **2.5485 ppm/yr** vs annual-mean OLS
+  **2.5437 ppm/yr** (relative error **0.19%**); seasonal amplitude
+  **2.964 ppm**; R² **0.989**.
+- The recent slope is **52% faster** than the full-record slope, demonstrating
+  that a single linear trend across the whole record understates present
+  growth; the fixed-harmonic seasonal model also leaves structured residuals
+  (annual cycle is asymmetric), so this is a trend/seasonality check, not a
+  claim of exact seasonal shape.
+
 ### Materials — real 3D-printed tensile tests
 
 Elastic window `strain_max = 0.01`; reference is the summary table mean automatic
@@ -89,6 +109,22 @@ Young's modulus (three specimens):
 
 The full ABS curve fit reports **R² 0.737** and emits the low-R² warning instead
 of pretending a single elastic modulus explains plastic deformation.
+
+### Neuroscience — real eFEL reference neuron traces
+
+- `spike_outside_stim.txt` with an explicit `-20 mV` threshold (robust MAD
+  scaling is defeated by the large subthreshold/stimulus spread): **15** total
+  spikes, **13** inside the 700–2700 ms stimulus window, **2** outside; firing
+  rate **5.0 Hz** over 3.0 s.
+- `mean_frequency_1.txt` (41,491 rows, 19,492 unique timestamps): **21,999**
+  duplicate timestamp rows collapsed; **5** spikes total, **3** inside
+  600–750 ms, matching the eFEL reference counts.
+- `spiking_from_beginning_to_end.txt`: **13** clean action potentials, firing
+  rate **65.0065 Hz** with a positive Poisson-normal rate interval, mean ISI
+  **0.015615 s**.
+- `sagtrace_1.txt`: **3** repeated timestamps collapsed, **0** spikes; returns
+  finite zero count/rate with `not_quantified` interval and explicit warning
+  instead of an error or a fabricated confidence interval.
 
 ### Audio — real WAV fixtures
 
@@ -150,6 +186,28 @@ of pretending a single elastic modulus explains plastic deformation.
      (HTTP 500 risk).
    - Fixed: registry wraps expected parsing failures as `DomainError` (HTTP 422);
      regression tests cover invalid parameters across domains.
+7. **Duplicate timestamps in real neuron exports crashed spike detection.**
+   - eFEL's `mean_frequency_1.txt` repeats timestamps on 21,999 extra rows and
+     `sagtrace_1.txt` repeats 3 timestamps; `neuroscience.spike_rate` raised
+     `DomainError` on these real exports.
+   - Fixed: exact duplicate timestamps are collapsed by averaging signal values
+     at identical timestamps, with an explicit warning and a
+     `duplicate_timestamps_collapsed` model field. Zero-spike traces now report
+     finite zero count/rate with `not_quantified` uncertainty (the normal
+     approximation cannot give a zero-count interval) and an explicit warning.
+8. **Adversarial stress inputs exposed quadratic scaling, non-finite JSON, and
+   chunked-body limit gaps.**
+   - The Rust bounce detector's candidate evaluation and `EventHypothesis`
+     evidence lookup were O(n²); a 20k-row analysis hit the 120 s kernel
+     timeout. Extreme values (`1e308`) could produce `NaN`/overflow in domain
+     fits or calibrations. Chunked uploads without `Content-Length` could bypass
+     the JSON/upload body precheck.
+   - Fixed: local-window reversal prefiltering and bounded full-candidate
+     evaluation in Rust and the Python fallback (20k-row analysis now
+     ~0.6–7.4 s in a debug build), hash-map evidence lookup, recursive
+     finite-JSON validation for domain/world results, overflow/singularity
+     guards in statistics and domains, and pure-ASGI chunked-body limit
+     middleware. Regression tests are in `tests/test_stress.py`.
 
 ## Guardrails tested in CI (offline, deterministic)
 
@@ -160,8 +218,12 @@ New regression tests in `tests/test_real_data_regressions.py` cover:
 - mixed semidiurnal + diurnal oscillation period recovery,
 - source-timing separation of omitted frame gaps vs true jitter,
 - malformed-parameter error wrapping,
+- duplicate-timestamp collapse and finite zero-spike reporting,
 - Monte Carlo 95% interval coverage across calibration, growth, decay, and
-  materials (≥85% empirical coverage in 120 seeded trials each).
+  materials (≥85% empirical coverage in 120 seeded trials each),
+- adversarial stress regressions: large-track runtime, bounce localization,
+  finite-JSON rejection, extreme-value domain errors, and chunked upload limits
+  (`tests/test_stress.py`).
 
 ## Honest limitations
 
@@ -173,6 +235,14 @@ New regression tests in `tests/test_real_data_regressions.py` cover:
 - Real footage benchmarks are operational smoke checks; the four unrelated
   SAM2 clips are not bouncing-ball ground truth and perfect score on all 9
   bounce checks is not expected there.
+- The Mauna Loa CO₂ reference slope is an independent annual-mean OLS estimate
+  of the same NOAA series, not an independent instrument; the recent-check
+  condition compares 2015–2025 against the full record and should not be read
+  as a climate forecast.
+- The eFEL traces are curated reference fixtures with known spike counts, not
+  human clinical recordings; spike counts depend on the chosen threshold and
+  time unit, and the detector is a transparent baseline rather than a
+  spike-sorting algorithm.
 - Passing these datasets/checks validates tested conditions, not universal
   scientific accuracy. Continue adding independent annotated datasets and
   preserving these regression tests.

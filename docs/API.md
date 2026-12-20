@@ -1,8 +1,8 @@
 # LensLab API
 
 The backend HTTP service wraps the LensLab video adapter and measurement kernel
-in a stable JSON API. It is built with FastAPI and is designed to be run by the
-separately built frontend or any HTTP client.
+in a stable JSON API. It is built with FastAPI and can be used by the reference
+Next.js console in `frontend/` or any HTTP client.
 
 All analysis results follow the versioned result contract described in
 [RESULT_CONTRACT.md](RESULT_CONTRACT.md) (currently **v3**).

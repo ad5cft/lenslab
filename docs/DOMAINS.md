@@ -3,7 +3,7 @@
 LensLab is not a ball-video tool. The video mechanics pipeline is the first
 complete workflow; the same observation → evidence → measurement → world-state
 discipline now extends to scalar scientific datasets across chemistry, biology,
-physics, astronomy, materials, and mechanics.
+physics, astronomy, materials, earth, neuroscience, and mechanics.
 
 ## Domain result contract (v1)
 
@@ -84,7 +84,7 @@ with `parameters.x_column` / `y_column` (names or zero-based indices).
 | **Astronomy** | `periodicity` | Vectorized least-squares sinusoid periodogram over uneven sampling; parabolic peak refinement; residual-bootstrap period interval. | Single sinusoid only; no false-alarm probability/red-noise test; cadence aliases require validation. |
 | **Materials** | `stress_strain` | Linear elastic slope (Young's modulus), intercept, R² with intervals inside a caller-selected strain window. | No automatic yield detection; plasticity/fracture/unit consistency are caller responsibilities. |
 | **Earth** | `seasonal_trend` | Linear trend plus fixed-period sinusoidal harmonic via OLS; slope/intercept/amplitude/phase with Student-t/delta-method intervals; residual R² and model coefficients. | Assumes one fixed period and strictly linear trend; cannot model regime shifts, varying seasonal amplitude, or autocorrelated residuals. |
-| **Neuroscience** | `spike_rate` | Robust median/MAD threshold (or explicit threshold) upward-crossing detection with hysteresis; spike events; firing rate with Poisson-normal interval; mean ISI and ISI CV. | Threshold-dependent detection; one event per contiguous burst; not spike sorting/deconvolution; Poisson stationarity assumption; time unit ms/s handled explicitly. |
+| **Neuroscience** | `spike_rate` | Robust median/MAD threshold (or explicit threshold) upward-crossing detection with hysteresis; exact duplicate timestamps collapsed by averaging with warning; spike events; firing rate with Poisson-normal interval; mean ISI and ISI CV. | Threshold-dependent detection; one event per contiguous burst; duplicated timestamps are averaged, not resolved independently; not spike sorting/deconvolution; Poisson stationarity assumption (zero-spike interval is `not_quantified`); time unit ms/s handled explicitly. |
 | **Mechanics** | video pipeline | `/v1/analyses`, `/v1/pipeline`, `/v1/pipeline-jobs`: observations → Rust measurement kernel → bounce hypotheses → arcs → derived physics → advice/artifacts. | Single-candidate bounce detector; planar scale calibration; multi-object identity heuristic. |
 
 ## Model comparison

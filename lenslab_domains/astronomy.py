@@ -89,16 +89,21 @@ def analyze_periodicity(
     f_min = 1.0 / max_period
     f_max = 1.0 / min_period
     frequencies = np.linspace(f_min, f_max, grid_size)
-    centered_times = times - times.mean()
-    centered_values = values - values.mean()
-    stt = float(centered_values @ centered_values)
-    if stt <= 0.0:
-        raise DomainError("signal has zero variance; periodicity is not identifiable")
-    terms = _design_terms(centered_times, frequencies)
-    cos_matrix, sin_matrix, scc, sss, scs, det = terms
-    power, beta_c, beta_s = _scan_power(centered_values, cos_matrix, sin_matrix, scc, sss, scs, det)
-    best_index = int(np.argmax(power))
-    best_frequency = float(frequencies[best_index])
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+        centered_times = times - times.mean()
+        centered_values = values - values.mean()
+        stt = float(centered_values @ centered_values)
+        if not math.isfinite(stt):
+            raise DomainError("flux magnitudes are too large for a stable periodicity analysis")
+        if stt <= 0.0:
+            raise DomainError("signal has zero variance; periodicity is not identifiable")
+        terms = _design_terms(centered_times, frequencies)
+        cos_matrix, sin_matrix, scc, sss, scs, det = terms
+        power, beta_c, beta_s = _scan_power(centered_values, cos_matrix, sin_matrix, scc, sss, scs, det)
+        if not np.isfinite(power).all():
+            raise DomainError("numeric overflow in periodogram; flux magnitudes are too large")
+        best_index = int(np.argmax(power))
+        best_frequency = float(frequencies[best_index])
     if 0 < best_index < len(frequencies) - 1:
         left, center, right = power[best_index - 1], power[best_index], power[best_index + 1]
         denominator = left - 2.0 * center + right

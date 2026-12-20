@@ -11,6 +11,7 @@ single-node and dependency-light.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -183,6 +184,26 @@ class WorldStore:
             pass
 
     def _validate_result(self, analysis_id: str, result: Any) -> dict[str, Any]:
+        def check_finite(value: Any) -> None:
+            if isinstance(value, bool) or value is None or isinstance(value, str):
+                return
+            if isinstance(value, (int, float)):
+                if not math.isfinite(float(value)):
+                    raise WorldStoreError("result contains a non-finite number")
+                return
+            if isinstance(value, list):
+                for item in value:
+                    check_finite(item)
+                return
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if not isinstance(key, str):
+                        raise WorldStoreError("result object keys must be strings")
+                    check_finite(item)
+                return
+            raise WorldStoreError("result contains a non-JSON-serializable value")
+
+        check_finite(result)
         if not isinstance(result, dict):
             raise WorldStoreError("result must be a JSON object")
         if result.get("schema_version") != 3:

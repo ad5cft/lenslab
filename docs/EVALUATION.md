@@ -145,9 +145,10 @@ do not constitute a general accuracy claim.
 `lenslab-validate-real` (also `python -m lenslab_eval.real_data`) fetches public
 datasets from the internet and validates real Raman spectra, enzyme kinetics,
 growth curves, pharmacokinetic decay, NOAA tide oscillations, solar-cycle
-records, tensile stress-strain curves, WAV fixtures, and real video clips. See
+records, NOAA Mauna Loa CO₂ trend/seasonality, BlueBrain eFEL neuron spike
+traces, tensile stress-strain curves, WAV fixtures, and real video clips. See
 [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md) for results, defects fixed,
-and limitations.
+adversarial stress regressions, and limitations.
 
 ## Real-footage smoke benchmark
 

@@ -40,12 +40,26 @@ NOAA_TIDE_URL = (
     "begin_date=20260101&end_date=20260116&station=9414290&product=water_level"
     "&datum=MSL&units=metric&time_zone=gmt&format=csv&application=LensLab"
 )
+NOAA_CO2_URL = "https://gml.noaa.gov/webdata/ccgg/trends/co2/co2_mm_mlo.csv"
+EFEL_BASIC = "https://raw.githubusercontent.com/BlueBrain/eFEL/master/tests/testdata/basic/"
 
 SOURCES: dict[str, dict[str, str]] = {
     "Rdatasets": {
         "url": "https://github.com/vincentarelbundock/Rdatasets",
         "datasets": "Puromycin, ChickWeight, Indometh, DNase, sunspot.year, sunspot.month",
         "note": "Mirror of R datasets package CSV exports; fetched at runtime for validation only.",
+    },
+    "NOAA_GML_CO2": {
+        "url": "https://gml.noaa.gov/ccgg/trends/data.html",
+        "license": "U.S. Government public data (NOAA GML)",
+        "datasets": "co2_mm_mlo.csv (Mauna Loa monthly mean CO2, 1958-present)",
+        "note": "Real atmospheric CO2 record with accelerating linear trend and annual seasonal cycle.",
+    },
+    "BlueBrain_eFEL": {
+        "url": "https://github.com/BlueBrain/eFEL",
+        "license": "LGPL-3.0 (eFEL test fixtures; fetched at runtime, not vendored)",
+        "datasets": "spike_outside_stim.txt, mean_frequency_1.txt, spiking_from_beginning_to_end.txt, sagtrace_1.txt",
+        "note": "Reference neuron voltage traces with known spike counts in eFEL regression tests; repeat timestamps exercise real export quirks.",
     },
     "SpectraPepper": {
         "url": "https://github.com/spectrapepper/spectrapepper",
@@ -452,6 +466,300 @@ def _validate_physics(cache: Path, checks: list[dict[str, Any]], refresh: bool) 
     }
 
 
+def _validate_earth(cache: Path, checks: list[dict[str, Any]], refresh: bool) -> dict[str, Any]:
+    co2_path = _download(NOAA_CO2_URL, cache / "co2_mm_mlo.csv", refresh=refresh)
+    rows: list[dict[str, float]] = []
+    for line in co2_path.read_text().splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if not parts or parts[0] == "year":
+            continue
+        try:
+            year = int(parts[0])
+            month = int(parts[1])
+            decimal_date = float(parts[2])
+            average = float(parts[3])
+            deseasonalized = float(parts[4])
+        except (IndexError, ValueError):
+            continue
+        if 1 <= month <= 12 and all(map(math.isfinite, (decimal_date, average, deseasonalized))):
+            rows.append({
+                "year": year, "month": month, "decimal_date": decimal_date,
+                "average": average, "deseasonalized": deseasonalized,
+            })
+    csv_text = "time_year,co2_ppm\n" + "\n".join(
+        f"{row['decimal_date']},{row['average']}" for row in rows
+    ) + "\n"
+    result = analyze_domain(
+        "earth", "seasonal_trend",
+        input_spec={"type": "csv", "csv_text": csv_text},
+        parameters={"period": 1.0, "confidence_level": 0.95},
+        analysis_id="mauna-loa-co2-seasonal-trend",
+    )
+    measured = _measurements(result)
+    slope = measured["trend-slope"]["value"][0]
+    slope_width = measured["trend-slope"]["uncertainty"][0]
+    amplitude = measured["seasonal-amplitude"]["value"][0]
+    amplitude_width = measured["seasonal-amplitude"]["uncertainty"][0]
+    r2 = measured["seasonal-trend-r-squared"]["value"][0]
+    # Independent reference: OLS slope over complete-year means of the same
+    # NOAA monthly means (removes seasonal cycle by annual aggregation).
+    annual: dict[int, list[float]] = {}
+    for row in rows:
+        annual.setdefault(int(row["year"]), []).append(float(row["average"]))
+    annual_means = [
+        (year, statistics.mean(values))
+        for year, values in sorted(annual.items())
+        if len(values) >= 6
+    ]
+    mean_year = statistics.mean(year for year, _ in annual_means)
+    mean_co2 = statistics.mean(value for _, value in annual_means)
+    reference_slope = sum(
+        (year - mean_year) * (value - mean_co2) for year, value in annual_means
+    ) / sum((year - mean_year) ** 2 for year, _ in annual_means)
+    slope_relative_error = _relative_error(slope, reference_slope)
+    _record(
+        checks,
+        "earth_noaa_co2_trend_vs_annual_means",
+        slope_relative_error <= 0.02 and r2 >= 0.95 and amplitude_width is not None and amplitude_width > 0,
+        {
+            "samples": len(rows),
+            "recovered_trend_ppm_per_year": slope,
+            "uncertainty_ppm_per_year": slope_width,
+            "reference_annual_mean_ols_slope": reference_slope,
+            "relative_error": slope_relative_error,
+            "r_squared": r2,
+            "warnings": result["warnings"],
+            "note": "reference is an independent OLS slope over complete-year NOAA means; seasonal model has one fixed annual harmonic",
+        },
+    )
+    _record(
+        checks,
+        "earth_noaa_co2_seasonal_cycle",
+        2.0 <= amplitude <= 4.0,
+        {
+            "seasonal_amplitude_ppm": amplitude,
+            "uncertainty_ppm": amplitude_width,
+            "expected_amplitude_ppm_range": [2.0, 4.0],
+            "note": "Mauna Loa seasonal cycle is roughly 3 ppm peak amplitude",
+        },
+    )
+    recent_rows = [row for row in rows if 2015 <= int(row["year"]) <= 2025]
+    recent_result = analyze_domain(
+        "earth", "seasonal_trend",
+        input_spec={
+            "type": "series",
+            "x": [row["decimal_date"] for row in recent_rows],
+            "y": [row["average"] for row in recent_rows],
+        },
+        parameters={"period": 1.0, "confidence_level": 0.95},
+        analysis_id="mauna-loa-co2-recent",
+    )
+    recent_measured = _measurements(recent_result)
+    recent_slope = recent_measured["trend-slope"]["value"][0]
+    recent_amplitude = recent_measured["seasonal-amplitude"]["value"][0]
+    recent_r2 = recent_measured["seasonal-trend-r-squared"]["value"][0]
+    recent_annual = [(year, value) for year, value in annual_means if 2015 <= year <= 2025]
+    recent_mean_year = statistics.mean(year for year, _ in recent_annual)
+    recent_mean_co2 = statistics.mean(value for _, value in recent_annual)
+    recent_reference = sum(
+        (year - recent_mean_year) * (value - recent_mean_co2) for year, value in recent_annual
+    ) / sum((year - recent_mean_year) ** 2 for year, _ in recent_annual)
+    recent_relative_error = _relative_error(recent_slope, recent_reference)
+    _record(
+        checks,
+        "earth_noaa_co2_recent_decade_acceleration",
+        recent_slope > slope * 1.25 and recent_relative_error <= 0.05 and recent_r2 >= 0.95,
+        {
+            "full_record_slope_ppm_per_year": slope,
+            "recent_2015_2025_slope_ppm_per_year": recent_slope,
+            "recent_reference_annual_mean_slope": recent_reference,
+            "recent_relative_error": recent_relative_error,
+            "recent_seasonal_amplitude_ppm": recent_amplitude,
+            "recent_r_squared": recent_r2,
+            "note": "demonstrates a single linear trend across the full record is inadequate for recent growth; the recent window recovers the faster NOAA growth rate",
+        },
+    )
+    return {
+        "mauna_loa_co2": {
+            "samples": len(rows),
+            "first_decimal_date": rows[0]["decimal_date"] if rows else None,
+            "last_decimal_date": rows[-1]["decimal_date"] if rows else None,
+            "full_record_trend_ppm_per_year": slope,
+            "reference_annual_mean_slope": reference_slope,
+            "seasonal_amplitude_ppm": amplitude,
+            "r_squared": r2,
+            "recent_2015_2025_slope_ppm_per_year": recent_slope,
+            "recent_reference_slope": recent_reference,
+            "recent_r_squared": recent_r2,
+            "recent_seasonal_amplitude_ppm": recent_amplitude,
+            "warnings": result["warnings"],
+        }
+    }
+
+
+def _load_efel_trace(path: Path) -> tuple[list[float], list[float]]:
+    xs: list[float] = []
+    ys: list[float] = []
+    for line in path.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                xs.append(float(parts[0]))
+                ys.append(float(parts[1]))
+            except ValueError:
+                continue
+    return xs, ys
+
+
+def _validate_neuroscience(cache: Path, checks: list[dict[str, Any]], refresh: bool) -> dict[str, Any]:
+    report: dict[str, Any] = {}
+    trace_names = [
+        "spike_outside_stim.txt",
+        "mean_frequency_1.txt",
+        "spiking_from_beginning_to_end.txt",
+        "sagtrace_1.txt",
+    ]
+    paths = {
+        name: _download(EFEL_BASIC + name, cache / name, refresh=refresh)
+        for name in trace_names
+    }
+
+    # eFEL test_AP_width_spike_before_stim_start: 15 APs total, 13 within
+    # stim 700..2700 ms, 2 outside. A fixed -20 mV threshold isolates the APs
+    # despite the large subthreshold/stimulus spread that defeats MAD scaling.
+    outside_x, outside_y = _load_efel_trace(paths["spike_outside_stim.txt"])
+    outside_result = analyze_domain(
+        "neuroscience", "spike_rate",
+        input_spec={"type": "series", "x": outside_x, "y": outside_y},
+        parameters={"time_unit": "ms", "threshold": -20.0},
+        analysis_id="efel-spike-outside-stim",
+    )
+    outside_measured = _measurements(outside_result)
+    outside_count = int(outside_measured["spike-count"]["value"][0])
+    outside_rate = outside_measured["firing-rate"]["value"][0]
+    outside_times = [float(event["time"]) for event in outside_result["events"]]
+    in_stim = sum(1 for time in outside_times if 0.7 <= time <= 2.7)
+    outside_stim = outside_count - in_stim
+    _record(
+        checks,
+        "neuroscience_efel_spike_outside_stim_counts",
+        outside_count == 15 and in_stim == 13 and outside_stim == 2
+        and abs(outside_rate - 5.0) < 1e-6,
+        {
+            "spikes_detected": outside_count,
+            "spikes_in_stim_700_2700ms": in_stim,
+            "spikes_outside_stim": outside_stim,
+            "firing_rate_hz": outside_rate,
+            "duration_s": outside_result["models"][0]["duration_s"],
+            "reference": "eFEL test expects 15 APs total (13 strict-in-stim, 2 outside)",
+        },
+    )
+
+    # mean_frequency_1 contains 21,999 extra rows at repeated timestamps
+    # (41,491 rows across 19,492 unique samples) and 5 spikes; eFEL strict=False
+    # finds 5, strict=True finds 3 in window 600..750 ms.
+    mean_x, mean_y = _load_efel_trace(paths["mean_frequency_1.txt"])
+    mean_result = analyze_domain(
+        "neuroscience", "spike_rate",
+        input_spec={"type": "series", "x": mean_x, "y": mean_y},
+        parameters={"time_unit": "ms"},
+        analysis_id="efel-mean-frequency-1",
+    )
+    mean_measured = _measurements(mean_result)
+    mean_count = int(mean_measured["spike-count"]["value"][0])
+    mean_times_ms = [float(event["time"]) * 1000.0 for event in mean_result["events"]]
+    mean_strict = sum(1 for time in mean_times_ms if 600.0 <= time <= 750.0)
+    collapsed = int(mean_result["models"][0]["duplicate_timestamps_collapsed"])
+    _record(
+        checks,
+        "neuroscience_efel_duplicate_timestamps_mean_frequency",
+        mean_count == 5 and mean_strict == 3 and collapsed == 21999
+        and any("duplicate timestamp" in warning for warning in mean_result["warnings"]),
+        {
+            "raw_rows": len(mean_x),
+            "unique_samples": len(mean_x) - collapsed,
+            "duplicate_timestamps_collapsed": collapsed,
+            "spikes_detected": mean_count,
+            "spikes_in_600_750ms": mean_strict,
+            "warnings": mean_result["warnings"],
+            "reference": "eFEL finds 5 spikes total and 3 in the 600..750 ms window",
+            "defect_exercised": "duplicate timestamps previously raised a domain error on this real fixture",
+        },
+    )
+
+    # Trace with 13 clean APs used by eFEL for AP_begin_width regression.
+    spike_x, spike_y = _load_efel_trace(paths["spiking_from_beginning_to_end.txt"])
+    spike_result = analyze_domain(
+        "neuroscience", "spike_rate",
+        input_spec={"type": "series", "x": spike_x, "y": spike_y},
+        parameters={"time_unit": "ms"},
+        analysis_id="efel-spiking-from-beginning-to-end",
+    )
+    spike_measured = _measurements(spike_result)
+    spike_count = int(spike_measured["spike-count"]["value"][0])
+    spike_rate = spike_measured["firing-rate"]["value"][0]
+    spike_rate_width = spike_measured["firing-rate"]["uncertainty"][0]
+    spike_mean_isi = spike_measured["mean-isi"]["value"][0]
+    _record(
+        checks,
+        "neuroscience_efel_spiking_trace",
+        spike_count == 13 and abs(spike_rate - 13.0 / 0.19998) < 0.01
+        and spike_rate_width is not None and spike_rate_width > 0
+        and spike_mean_isi is not None and spike_mean_isi > 0,
+        {
+            "spikes_detected": spike_count,
+            "firing_rate_hz": spike_rate,
+            "rate_half_width_hz": spike_rate_width,
+            "mean_isi_s": spike_mean_isi,
+            "threshold": spike_result["models"][0]["threshold"],
+            "reference": "eFEL fixture with 13 APs; 200 ms trace duration",
+        },
+    )
+
+    # sagtrace_1 repeats 3 trailing/segment-boundary timestamps and has no APs.
+    sag_x, sag_y = _load_efel_trace(paths["sagtrace_1.txt"])
+    sag_result = analyze_domain(
+        "neuroscience", "spike_rate",
+        input_spec={"type": "series", "x": sag_x, "y": sag_y},
+        parameters={"time_unit": "ms"},
+        analysis_id="efel-sagtrace-1",
+    )
+    sag_measured = _measurements(sag_result)
+    sag_count = int(sag_measured["spike-count"]["value"][0])
+    sag_collapsed = int(sag_result["models"][0]["duplicate_timestamps_collapsed"])
+    _record(
+        checks,
+        "neuroscience_efel_sagtrace_duplicates_no_spikes",
+        sag_count == 0 and sag_collapsed == 3
+        and any("no upward threshold crossings" in warning for warning in sag_result["warnings"]),
+        {
+            "raw_rows": len(sag_x),
+            "duplicate_timestamps_collapsed": sag_collapsed,
+            "spikes_detected": sag_count,
+            "warnings": sag_result["warnings"],
+            "note": "subthreshold sag trace has no action potentials; zero-spike path must remain finite and honest",
+        },
+    )
+    report["efel_traces"] = {
+        "spike_outside_stim": {
+            "spikes": outside_count, "in_stim": in_stim, "outside_stim": outside_stim,
+            "rate_hz": outside_rate,
+        },
+        "mean_frequency_1": {
+            "spikes": mean_count, "in_stim": mean_strict, "collapsed_duplicates": collapsed,
+        },
+        "spiking_from_beginning_to_end": {
+            "spikes": spike_count, "rate_hz": spike_rate, "mean_isi_s": spike_mean_isi,
+        },
+        "sagtrace_1": {
+            "spikes": sag_count, "collapsed_duplicates": sag_collapsed,
+        },
+    }
+    return report
+
+
 def _validate_astronomy(cache: Path, checks: list[dict[str, Any]], refresh: bool) -> dict[str, Any]:
     results: dict[str, Any] = {}
     periods: list[float] = []
@@ -745,6 +1053,8 @@ def run_real_data_validation(
         ("physics", _validate_physics),
         ("astronomy", _validate_astronomy),
         ("materials", _validate_materials),
+        ("earth", _validate_earth),
+        ("neuroscience", _validate_neuroscience),
         ("audio", _validate_audio),
     ]
     started = time.perf_counter()
@@ -782,6 +1092,7 @@ def run_real_data_validation(
             "real-data validation uses public datasets fetched from the internet; availability depends on upstream URLs",
             "some references are approximate physical/literature values or summary-table means, not per-sample ground truth",
             "raw-local-maximum agreement is an internal consistency proxy for spectra, not independent peak truth",
+            "eFEL reference neuron traces are curated fixtures with clear spike counts, not human clinical recordings",
             "a pass validates the tested clips/datasets/conditions, not universal accuracy across all scientific data",
         ],
     }

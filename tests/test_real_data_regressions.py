@@ -112,6 +112,93 @@ class DomainAccuracyRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(result["events"]), 20)
 
 
+class NeuroscienceRobustnessTests(unittest.TestCase):
+    def test_duplicate_timestamps_collapse_and_preserve_spike_count(self):
+        # Two spikes on a 0.1 ms grid with repeated rows and an appended sentinel.
+        times = []
+        values = []
+        for index in range(1200):
+            time_ms = index * 0.1
+            voltage = -70.0 + (1.0 * index / 1200.0)
+            if 30.0 <= time_ms <= 34.0 or 95.0 <= time_ms <= 99.0:
+                voltage = 35.0
+            times.append(time_ms)
+            values.append(voltage)
+            if index in (100, 400, 800):
+                times.append(time_ms)
+                values.append(voltage)
+        result = analyze_domain(
+            "neuroscience", "spike_rate",
+            input_spec={"type": "series", "x": times, "y": values},
+            parameters={"time_unit": "ms", "threshold": 0.0},
+            analysis_id="duplicate-times",
+        )
+        self.assertTrue(validate_domain_result(result))
+        measured = {item["id"]: item for item in result["measurements"]}
+        self.assertEqual(measured["spike-count"]["value"], [2.0])
+        self.assertEqual(result["models"][0]["duplicate_timestamps_collapsed"], 3)
+        self.assertEqual(result["input_summary"]["observation_count"], 1200)
+        self.assertTrue(any("duplicate timestamp" in warning for warning in result["warnings"]))
+
+    def test_subthreshold_trace_reports_zero_spikes_not_error(self):
+        times = [index * 0.5 for index in range(200)]
+        values = [-65.0 + 0.2 * math.sin(index / 9.0) for index in range(200)]
+        result = analyze_domain(
+            "neuroscience", "spike_rate",
+            input_spec={"type": "series", "x": times, "y": values},
+            parameters={"time_unit": "ms"},
+            analysis_id="no-spikes",
+        )
+        self.assertTrue(validate_domain_result(result))
+        measured = {item["id"]: item for item in result["measurements"]}
+        self.assertEqual(measured["spike-count"]["value"], [0.0])
+        self.assertEqual(measured["firing-rate"]["value"], [0.0])
+        self.assertEqual(measured["firing-rate"]["status"], "estimated")
+        self.assertIsNone(measured["firing-rate"]["uncertainty"])
+        self.assertEqual(measured["firing-rate"]["uncertainty_status"]["status"], "not_quantified")
+        self.assertIsNone(measured["mean-isi"]["value"])
+        self.assertEqual(measured["mean-isi"]["status"], "indeterminate")
+        self.assertTrue(any("no upward threshold crossings" in warning for warning in result["warnings"]))
+
+    def test_unsorted_timestamps_are_sorted_and_degenerate_signals_rejected(self):
+        # Unsorted rows are reordered by time before detection, so the same two
+        # spikes are recovered regardless of input row order.
+        times = [index * 0.5 for index in range(100)]
+        values = [-65.0 + 0.1 * index for index in range(100)]
+        values[20] = 40.0
+        values[70] = 40.0
+        order = list(reversed(range(len(times))))
+        unsorted_result = analyze_domain(
+            "neuroscience", "spike_rate",
+            input_spec={
+                "type": "series",
+                "x": [times[index] for index in order],
+                "y": [values[index] for index in order],
+            },
+            parameters={"time_unit": "ms", "threshold": 0.0},
+            analysis_id="unsorted",
+        )
+        measured = {item["id"]: item for item in unsorted_result["measurements"]}
+        self.assertEqual(measured["spike-count"]["value"], [2.0])
+        self.assertTrue(validate_domain_result(unsorted_result))
+
+        # Degenerate inputs still produce clean domain errors, not crashes.
+        with self.assertRaises(DomainError):
+            analyze_domain(
+                "neuroscience", "spike_rate",
+                input_spec={"type": "series", "x": [0.0] * 10, "y": [0.0] * 10},
+                parameters={"time_unit": "s"},
+                analysis_id="zero-span",
+            )
+        with self.assertRaises(DomainError):
+            analyze_domain(
+                "neuroscience", "spike_rate",
+                input_spec={"type": "series", "x": list(range(10)), "y": [5.0] * 10},
+                parameters={"time_unit": "s"},
+                analysis_id="constant-signal",
+            )
+
+
 class TimingRegressionTests(unittest.TestCase):
     def test_source_timing_ignores_omitted_frame_gaps(self):
         points = [

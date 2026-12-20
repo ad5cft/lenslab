@@ -58,21 +58,47 @@ def analyze_spike_rate(
     order = sorted(range(len(times)), key=lambda index: times[index])
     times = [times[index] for index in order]
     ys = [ys[index] for index in order]
+    if any(second < first for first, second in zip(times, times[1:])):
+        raise DomainError("spike_rate time values must be non-decreasing")
+    # Real acquisition exports sometimes repeat a timestamp (duplicate rows or
+    # an appended sentinel sample). Collapse exact duplicates by averaging the
+    # signal so the trace remains analyzable and the collapse is reported.
+    dedup_times: list[float] = []
+    dedup_ys: list[float] = []
+    collapsed_duplicates = 0
+    position = 0
+    while position < len(times):
+        end = position
+        total = float(ys[position])
+        while end + 1 < len(times) and times[end + 1] == times[position]:
+            end += 1
+            total += float(ys[end])
+        dedup_times.append(float(times[position]))
+        dedup_ys.append(total / (end - position + 1))
+        collapsed_duplicates += end - position
+        position = end + 1
+    times = dedup_times
+    ys = dedup_ys
     if any(second <= first for first, second in zip(times, times[1:])):
-        raise DomainError("spike_rate time values must be strictly increasing")
+        raise DomainError("spike_rate time values must be strictly increasing after collapsing duplicates")
     duration = times[-1] - times[0]
     if duration <= 0.0:
         raise DomainError("spike_rate requires a positive time span")
     values = np.asarray(ys, dtype=np.float64)
-    baseline = float(np.median(values))
-    deviations = np.abs(values - baseline)
-    mad = float(np.median(deviations))
-    robust_sigma = 1.4826 * mad
-    if robust_sigma <= 0.0:
-        standard_deviation = float(np.std(values))
-        if standard_deviation <= 0.0:
-            raise DomainError("signal is constant; spike threshold cannot be determined")
-        robust_sigma = standard_deviation
+    with np.errstate(over="ignore", invalid="ignore"):
+        baseline = float(np.median(values))
+        deviations = np.abs(values - baseline)
+        mad = float(np.median(deviations))
+        robust_sigma = 1.4826 * mad
+        if not (math.isfinite(baseline) and math.isfinite(mad) and math.isfinite(robust_sigma)):
+            raise DomainError("signal magnitudes are too large for robust threshold estimation")
+        if robust_sigma <= 0.0:
+            standard_deviation = float(np.std(values))
+            if not math.isfinite(standard_deviation):
+                raise DomainError("signal magnitudes are too large for robust threshold estimation")
+            if standard_deviation <= 0.0:
+                raise DomainError("signal is constant; spike threshold cannot be determined")
+            robust_sigma = standard_deviation
     threshold_parameter = parameters.get("threshold")
     if threshold_parameter is not None:
         threshold = float(threshold_parameter)
@@ -84,6 +110,8 @@ def analyze_spike_rate(
         if not math.isfinite(threshold_sigma) or threshold_sigma <= 0.0:
             raise DomainError("threshold_sigma must be positive and finite")
         threshold = baseline + threshold_sigma * robust_sigma
+        if not math.isfinite(threshold):
+            raise DomainError("spike threshold is not finite; input magnitudes are too large")
         threshold_method = f"robust_baseline_plus_{threshold_sigma:g}_sigma_mad"
     min_interval_s = float(parameters.get("min_interval_s", 0.0))
     if not math.isfinite(min_interval_s) or min_interval_s < 0.0:
@@ -182,6 +210,10 @@ def analyze_spike_rate(
             "evidence_observation_ids": local,
         })
     warnings: list[str] = []
+    if collapsed_duplicates > 0:
+        warnings.append(
+            f"collapsed {collapsed_duplicates} duplicate timestamp sample(s) by averaging signal values"
+        )
     if spike_count == 0:
         warnings.append(
             "no upward threshold crossings detected; zero firing rate depends on the chosen threshold"
@@ -272,6 +304,7 @@ def analyze_spike_rate(
             "threshold_method": threshold_method,
             "min_interval_s": min_interval_s,
             "duration_s": duration,
+            "duplicate_timestamps_collapsed": collapsed_duplicates,
             "spike_count": spike_count,
             "firing_rate_hz": firing_rate,
             "mean_isi_s": mean_isi,

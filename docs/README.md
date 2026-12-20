@@ -3,7 +3,7 @@
 - [Vision](VISION.md) — purpose, ambition, and principles.
 - [Architecture](ARCHITECTURE.md) — proposed system boundaries and data flow.
 - [Measurement and Evidence](MEASUREMENT_AND_EVIDENCE.md) — rules for trustworthy quantitative results.
-- [Scientific domains](DOMAINS.md) — multi-domain result contract, eight domain modules, model comparison, and extension guide.
+- [Scientific domains](DOMAINS.md) — multi-domain result contract, seven scientific domain modules plus mechanics, model comparison, and extension guide.
 - [MVP](MVP.md) — first demonstrable workflow and acceptance criteria.
 - [Result contract](RESULT_CONTRACT.md) — versioned result envelope and JSON Schema (v3 current).
 - [API](API.md) — backend HTTP endpoints, job lifecycle, error envelope.
@@ -15,5 +15,6 @@
 - [Cross-modal](CROSS_MODAL.md) — channel alignment, clock offsets, fusion/conflict diagnostics, prospective experiment.
 - [Research](RESEARCH.md) — external video-tracking options, licenses, integration rationale, and real-footage findings.
 - [Roadmap](../ROADMAP.md) — staged path from repository foundation to broader research program.
+- [Reference console](../frontend/README.md) — minimal Next.js + TypeScript + Tailwind + shadcn/ui API console.
 
 These documents describe intended direction. They do not imply that components have already been implemented.

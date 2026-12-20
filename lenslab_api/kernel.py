@@ -642,7 +642,8 @@ def _detect_bounce(
     reference_axis = max(range(dimensions), key=lambda axis: abs(global_acceleration[axis]))
     vertex_time = global_fits[reference_axis].vertex_time()
     candidates = []
-    for boundary in range(2, count - 1):
+
+    def evaluate_boundary(boundary: int) -> dict:
         pre = _Segment(times[:boundary], coordinates[:boundary])
         post = _Segment(times[boundary:], coordinates[boundary:])
         t_start = times[boundary - 1]
@@ -669,13 +670,94 @@ def _detect_bounce(
         parameters = (pre.parameters() + post.parameters()) * dimensions
         dof = max(count * dimensions - parameters, 1.0)
         score = (pre.sse + post.sse) / dof
-        candidates.append({
+        return {
             "boundary": boundary, "pre": pre, "post": post,
             "t_start": t_start, "t_end": t_end, "t_b": t_b,
             "pre_velocity": pre_velocity, "post_velocity": post_velocity,
             "delta": delta, "motion_axis": motion_axis, "reversal": reversal,
             "significant": significant, "same_sign": same_sign, "both": both, "score": score,
-        })
+        }
+
+    # Exhaustive scanning is quadratic in the number of observations. For
+    # long tracks locate local velocity-sign reversals with a small window on
+    # every boundary, evaluate full segment models only around those reversals,
+    # then refine on progressively finer grids.
+    local_window = 4
+    max_full_candidates = 64
+    long_track = count > max_full_candidates + 4
+    evaluated: set[int] = set()
+    candidates: list[dict] = []
+    if not long_track:
+        scan_boundaries = list(range(2, count - 1))
+    else:
+        marked: list[int] = []
+        for boundary in range(2, count - 1):
+            pre_low = max(boundary - local_window, 0)
+            post_high = min(boundary + local_window, count)
+            reversed_here = False
+            for axis in range(dimensions):
+                n_pre = float(boundary - pre_low)
+                p_t = sum(times[i] for i in range(pre_low, boundary))
+                p_t2 = sum(times[i] * times[i] for i in range(pre_low, boundary))
+                p_y = sum(coordinates[i][axis] for i in range(pre_low, boundary))
+                p_ty = sum(times[i] * coordinates[i][axis] for i in range(pre_low, boundary))
+                denom_pre = n_pre * p_t2 - p_t * p_t
+                n_post = float(post_high - boundary)
+                s_t = sum(times[i] for i in range(boundary, post_high))
+                s_t2 = sum(times[i] * times[i] for i in range(boundary, post_high))
+                s_y = sum(coordinates[i][axis] for i in range(boundary, post_high))
+                s_ty = sum(times[i] * coordinates[i][axis] for i in range(boundary, post_high))
+                denom_post = n_post * s_t2 - s_t * s_t
+                if denom_pre <= 0.0 or denom_post <= 0.0:
+                    continue
+                slope_pre = (n_pre * p_ty - p_t * p_y) / denom_pre
+                slope_post = (n_post * s_ty - s_t * s_y) / denom_post
+                if slope_pre * slope_post < 0.0:
+                    reversed_here = True
+                    break
+            if reversed_here:
+                marked.append(boundary)
+        if len(marked) <= max_full_candidates:
+            scan_boundaries = marked
+        else:
+            last = len(marked) - 1
+            scan_boundaries = [marked[i * last // (max_full_candidates - 1)]
+                               for i in range(max_full_candidates)]
+    for boundary in scan_boundaries:
+        evaluated.add(boundary)
+        candidates.append(evaluate_boundary(boundary))
+    if long_track and len(scan_boundaries) > 1:
+        coarse = sorted(
+            (candidate for candidate in candidates if candidate["reversal"]),
+            key=lambda candidate: candidate["score"],
+        )[:2]
+        for candidate in coarse:
+            center = candidate["boundary"]
+            position = scan_boundaries.index(center)
+            previous = scan_boundaries[position - 1] if position > 0 else 2
+            following = scan_boundaries[position + 1] if position + 1 < len(scan_boundaries) else count - 2
+            radius = max(center - previous, following - center, 1)
+            while radius > 1:
+                step = max(radius // 4, 1)
+                low = max(center - radius, 2)
+                high = min(center + radius, count - 2)
+                best: tuple[float, int] | None = None
+                for boundary in range(low, high + 1, step):
+                    if boundary in evaluated:
+                        continue
+                    evaluated.add(boundary)
+                    result = evaluate_boundary(boundary)
+                    if result["reversal"] and (best is None or result["score"] < best[0]):
+                        best = (result["score"], boundary)
+                    candidates.append(result)
+                if best is None:
+                    break
+                center = best[1]
+                radius = step
+            for boundary in range(max(center - 1, 2), min(center + 1, count - 2) + 1):
+                if boundary not in evaluated:
+                    evaluated.add(boundary)
+                    candidates.append(evaluate_boundary(boundary))
     reversals = [candidate for candidate in candidates if candidate["reversal"]]
     if not reversals:
         measurement = {

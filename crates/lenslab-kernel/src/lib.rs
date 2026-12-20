@@ -905,6 +905,139 @@ fn quadratic_vertex_time(fit: &stats::QuadraticFit) -> Option<f64> {
     Some(fit.reference_time - fit.time_scale * c1 / (2.0 * c2))
 }
 
+fn evaluate_bounce_boundary(
+    ordered: &[Observation],
+    boundary: usize,
+    dimensions: usize,
+    count: usize,
+    alpha: f64,
+) -> Result<BounceCandidate, EstimateError> {
+    let pre = Segment::fit(&ordered[..boundary])?;
+    let post = Segment::fit(&ordered[boundary..])?;
+    let t_start = ordered[boundary - 1].timestamp_s;
+    let t_end = ordered[boundary].timestamp_s;
+    let t_b = 0.5 * (t_start + t_end);
+    let pre_velocity: Vec<f64> = (0..dimensions)
+        .map(|axis| pre.velocity_at(t_b, axis))
+        .collect();
+    let post_velocity: Vec<f64> = (0..dimensions)
+        .map(|axis| post.velocity_at(t_b, axis))
+        .collect();
+    let delta_v: Vec<f64> = pre_velocity
+        .iter()
+        .zip(&post_velocity)
+        .map(|(pre, post)| post - pre)
+        .collect();
+    let motion_axis = delta_v
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let reversal = pre_velocity[motion_axis] * post_velocity[motion_axis] < 0.0;
+    let both_quadratic = pre.is_quadratic() && post.is_quadratic();
+    let same_acceleration_sign = if both_quadratic {
+        let a_pre = pre.acceleration(motion_axis).unwrap_or(0.0);
+        let a_post = post.acceleration(motion_axis).unwrap_or(0.0);
+        if a_pre.abs() <= f64::EPSILON || a_post.abs() <= f64::EPSILON {
+            Some(false)
+        } else {
+            Some(a_pre * a_post > 0.0)
+        }
+    } else {
+        None
+    };
+    let significant = match (
+        pre.velocity_se(t_b, motion_axis),
+        post.velocity_se(t_b, motion_axis),
+    ) {
+        (Some(se_pre), Some(se_post)) => {
+            let df = pre.degrees_of_freedom().min(post.degrees_of_freedom());
+            let critical = stats::student_t_critical_two_sided(alpha, df)
+                .ok_or(EstimateError::InvalidConfidenceLevel)?;
+            let combined = (se_pre * se_pre + se_post * se_post).sqrt();
+            delta_v[motion_axis].abs() > critical * combined
+        }
+        _ => false,
+    };
+    let parameters = (pre.parameters_per_axis() + post.parameters_per_axis()) * dimensions as f64;
+    let dof = (count * dimensions) as f64 - parameters;
+    let score = (pre.sse + post.sse) / dof.max(1.0);
+    Ok(BounceCandidate {
+        boundary,
+        t_start,
+        t_end,
+        t_b,
+        pre,
+        post,
+        pre_velocity,
+        post_velocity,
+        delta_v,
+        motion_axis,
+        reversal,
+        score,
+        significant,
+        same_acceleration_sign,
+        both_quadratic,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_bounce_region(
+    ordered: &[Observation],
+    dimensions: usize,
+    count: usize,
+    alpha: f64,
+    start: usize,
+    radius: usize,
+    candidates: &mut Vec<BounceCandidate>,
+    evaluated: &mut [bool],
+) -> Result<(), EstimateError> {
+    let mut center = start;
+    let mut radius = radius;
+    while radius > 1 {
+        let step = (radius / 4).max(1);
+        let low = center.saturating_sub(radius).max(2);
+        let high = (center + radius).min(count - 2);
+        let mut best: Option<(f64, usize)> = None;
+        let mut boundary = low;
+        while boundary <= high {
+            if !evaluated[boundary] {
+                evaluated[boundary] = true;
+                let candidate =
+                    evaluate_bounce_boundary(ordered, boundary, dimensions, count, alpha)?;
+                let better = candidate.reversal
+                    && best
+                        .map(|(score, _)| candidate.score < score)
+                        .unwrap_or(true);
+                if better {
+                    best = Some((candidate.score, boundary));
+                }
+                candidates.push(candidate);
+            }
+            boundary += step;
+        }
+        match best {
+            Some((_, next_center)) => {
+                center = next_center;
+                radius = step;
+            }
+            None => break,
+        }
+    }
+    let low = center.saturating_sub(1).max(2);
+    let high = (center + 1).min(count - 2);
+    for boundary in low..=high {
+        if !evaluated[boundary] {
+            evaluated[boundary] = true;
+            candidates.push(evaluate_bounce_boundary(
+                ordered, boundary, dimensions, count, alpha,
+            )?);
+        }
+    }
+    Ok(())
+}
+
 fn analyze_bounce(
     observations: &[Observation],
     options: &FitOptions,
@@ -939,77 +1072,119 @@ fn analyze_bounce(
     };
     let alpha = options.acceleration_significance;
 
+    // Candidate windows are scanned over every boundary for short tracks. For
+    // long tracks (thousands of video frames) an exhaustive scan is quadratic
+    // in the number of observations: locate local velocity-sign reversals on
+    // every boundary with a small O(1)-per-boundary window, evaluate the full
+    // segment models only around those reversals, then refine on finer grids.
+    const LOCAL_WINDOW: usize = 4;
+    const MAX_FULL_CANDIDATES: usize = 64;
+    let long_track = count > MAX_FULL_CANDIDATES + 4;
+    let scan_boundaries: Vec<usize> = if !long_track {
+        (2..=count - 2).collect()
+    } else {
+        let mut marked: Vec<usize> = Vec::new();
+        for boundary in 2..=count - 2 {
+            let pre_low = boundary.saturating_sub(LOCAL_WINDOW).max(0);
+            let post_high = (boundary + LOCAL_WINDOW).min(count);
+            let mut reversed = false;
+            for axis in 0..dimensions {
+                let mut p_t = 0.0;
+                let mut p_t2 = 0.0;
+                let mut p_y = 0.0;
+                let mut p_ty = 0.0;
+                for index in pre_low..boundary {
+                    let t = times[index];
+                    let y = ordered[index].coordinates[axis];
+                    p_t += t;
+                    p_t2 += t * t;
+                    p_y += y;
+                    p_ty += t * y;
+                }
+                let n_pre = (boundary - pre_low) as f64;
+                let denom_pre = n_pre * p_t2 - p_t * p_t;
+                let mut s_t = 0.0;
+                let mut s_t2 = 0.0;
+                let mut s_y = 0.0;
+                let mut s_ty = 0.0;
+                for index in boundary..post_high {
+                    let t = times[index];
+                    let y = ordered[index].coordinates[axis];
+                    s_t += t;
+                    s_t2 += t * t;
+                    s_y += y;
+                    s_ty += t * y;
+                }
+                let n_post = (post_high - boundary) as f64;
+                let denom_post = n_post * s_t2 - s_t * s_t;
+                if denom_pre <= 0.0 || denom_post <= 0.0 {
+                    continue;
+                }
+                let slope_pre = (n_pre * p_ty - p_t * p_y) / denom_pre;
+                let slope_post = (n_post * s_ty - s_t * s_y) / denom_post;
+                if slope_pre * slope_post < 0.0 {
+                    reversed = true;
+                    break;
+                }
+            }
+            if reversed {
+                marked.push(boundary);
+            }
+        }
+        if marked.len() <= MAX_FULL_CANDIDATES {
+            marked
+        } else {
+            let last = marked.len() - 1;
+            (0..MAX_FULL_CANDIDATES)
+                .map(|index| marked[index * last / (MAX_FULL_CANDIDATES - 1)])
+                .collect()
+        }
+    };
     let mut candidates: Vec<BounceCandidate> = Vec::new();
-    for boundary in 2..=count - 2 {
-        let pre = Segment::fit(&ordered[..boundary])?;
-        let post = Segment::fit(&ordered[boundary..])?;
-        let t_start = ordered[boundary - 1].timestamp_s;
-        let t_end = ordered[boundary].timestamp_s;
-        let t_b = 0.5 * (t_start + t_end);
-        let pre_velocity: Vec<f64> = (0..dimensions)
-            .map(|axis| pre.velocity_at(t_b, axis))
-            .collect();
-        let post_velocity: Vec<f64> = (0..dimensions)
-            .map(|axis| post.velocity_at(t_b, axis))
-            .collect();
-        let delta_v: Vec<f64> = pre_velocity
-            .iter()
-            .zip(&post_velocity)
-            .map(|(pre, post)| post - pre)
-            .collect();
-        let motion_axis = delta_v
+    let mut evaluated = vec![false; count + 1];
+    for &boundary in &scan_boundaries {
+        evaluated[boundary] = true;
+        candidates.push(evaluate_bounce_boundary(
+            &ordered, boundary, dimensions, count, alpha,
+        )?);
+    }
+    if long_track && scan_boundaries.len() > 1 {
+        let mut reversal_indices: Vec<usize> = candidates
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .filter(|(_, candidate)| candidate.reversal)
             .map(|(index, _)| index)
-            .unwrap_or(0);
-        let reversal = pre_velocity[motion_axis] * post_velocity[motion_axis] < 0.0;
-        let both_quadratic = pre.is_quadratic() && post.is_quadratic();
-        let same_acceleration_sign = if both_quadratic {
-            let a_pre = pre.acceleration(motion_axis).unwrap_or(0.0);
-            let a_post = post.acceleration(motion_axis).unwrap_or(0.0);
-            if a_pre.abs() <= f64::EPSILON || a_post.abs() <= f64::EPSILON {
-                Some(false)
+            .collect();
+        reversal_indices.sort_by(|a, b| candidates[*a].score.total_cmp(&candidates[*b].score));
+        reversal_indices.truncate(2);
+        for index in reversal_indices {
+            let start = candidates[index].boundary;
+            let position = scan_boundaries
+                .iter()
+                .position(|boundary| *boundary == start)
+                .unwrap_or(0);
+            let previous = if position > 0 {
+                scan_boundaries[position - 1]
             } else {
-                Some(a_pre * a_post > 0.0)
-            }
-        } else {
-            None
-        };
-        let significant = match (
-            pre.velocity_se(t_b, motion_axis),
-            post.velocity_se(t_b, motion_axis),
-        ) {
-            (Some(se_pre), Some(se_post)) => {
-                let df = pre.degrees_of_freedom().min(post.degrees_of_freedom());
-                let critical = stats::student_t_critical_two_sided(alpha, df)
-                    .ok_or(EstimateError::InvalidConfidenceLevel)?;
-                let combined = (se_pre * se_pre + se_post * se_post).sqrt();
-                delta_v[motion_axis].abs() > critical * combined
-            }
-            _ => false,
-        };
-        let parameters =
-            (pre.parameters_per_axis() + post.parameters_per_axis()) * dimensions as f64;
-        let dof = (count * dimensions) as f64 - parameters;
-        let score = (pre.sse + post.sse) / dof.max(1.0);
-        candidates.push(BounceCandidate {
-            boundary,
-            t_start,
-            t_end,
-            t_b,
-            pre,
-            post,
-            pre_velocity,
-            post_velocity,
-            delta_v,
-            motion_axis,
-            reversal,
-            score,
-            significant,
-            same_acceleration_sign,
-            both_quadratic,
-        });
+                2
+            };
+            let next = if position + 1 < scan_boundaries.len() {
+                scan_boundaries[position + 1]
+            } else {
+                count - 2
+            };
+            let radius = (start - previous).max(next - start).max(1);
+            refine_bounce_region(
+                &ordered,
+                dimensions,
+                count,
+                alpha,
+                start,
+                radius,
+                &mut candidates,
+                &mut evaluated,
+            )?;
+        }
     }
 
     let reversal_candidates: Vec<usize> = candidates
@@ -1382,7 +1557,6 @@ pub fn reflect_linear_candidates(
 
     struct LinearCandidate {
         boundary: usize,
-        delta: Vec<f64>,
         motion_axis: usize,
         score: f64,
     }
@@ -1430,7 +1604,6 @@ pub fn reflect_linear_candidates(
             let dof = ((count * dimensions) as f64 - 4.0 * dimensions as f64).max(1.0);
             candidates.push(LinearCandidate {
                 boundary,
-                delta,
                 motion_axis,
                 score: sse / dof,
             });

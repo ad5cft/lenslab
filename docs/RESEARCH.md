@@ -145,12 +145,16 @@ capability add, not a replacement for the bright-blob path on this scene.
 runtime and validates real scientific data across chemistry (SpectraPepper
 Raman spectra), biology (R `Puromycin`, `DNase`, `ChickWeight`), physics
 (R `Indometh`, NOAA tide gauge), astronomy (R `sunspot` records), materials
-(ABS/HIPS/PLA tensile tests), audio (SciPy WAV fixtures), and video (SAM 2
-gallery clips). The sweep found and drove fixes for real-world CSV parsing,
-Michaelis-Menten linearization bias, background-bearing spectral peak fitting,
-multi-mode oscillation period estimation, and source-timing diagnostics. See
-[REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md) and the committed JSON report
-at `docs/real_data_validation_report.json` (26/26 checks across 7 domains).
+(ABS/HIPS/PLA tensile tests), earth (NOAA Mauna Loa CO₂), neuroscience
+(BlueBrain eFEL reference neuron traces), audio (SciPy WAV fixtures), and video
+(SAM 2 gallery clips). The sweep found and drove fixes for real-world CSV
+parsing, Michaelis-Menten linearization bias, background-bearing spectral peak
+fitting, multi-mode oscillation period estimation, duplicate-timestamp neuron
+exports, and source-timing diagnostics. An adversarial stress pass also fixed
+quadratic bounce-event scaling, non-finite JSON/overflow paths, and chunked
+upload limit gaps. See [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md) and
+the committed JSON report at `docs/real_data_validation_report.json` (33/33
+checks across 9 domains).
 
 ## Roadmap Stages 3–7 completion (2026-12-20)
 
@@ -168,7 +172,7 @@ at `docs/real_data_validation_report.json` (26/26 checks across 7 domains).
   clock-offset search, and prospective experiment
   (`docs/cross_modal_fusion_report.json`).
 - **Domains and models:** earth `seasonal_trend` and neuroscience `spike_rate`
-  join eight domains; `lenslab_analysis/model_selection.py` compares linear,
+  complete seven scientific domain modules alongside mechanics; `lenslab_analysis/model_selection.py` compares linear,
   quadratic, exponential, power-law, and sinusoid fits using AIC/AICc/BIC with
   residual/assumption diagnostics.
 - **Experiment planning:** uncertainty-driver ranking, Fisher-information

@@ -127,6 +127,67 @@ PIPELINE_ARTIFACT_KEYS = {
 PIPELINE_TRACK_ARTIFACT = re.compile(r"^track-(\d+)(?:\.csv)?$")
 
 
+class _ChunkedBodyLimitMiddleware:
+    """Reject over-limit chunked JSON requests that omit Content-Length.
+
+    Requests with a declared Content-Length are checked in the HTTP middleware
+    below. Upload endpoints enforce their own streaming limits and are
+    exempted here.
+    """
+
+    def __init__(self, app: Any, max_bytes: Any) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or not str(scope.get("path", "")).startswith("/v1/")
+            or str(scope.get("path", "")) in ("/v1/videos", "/v1/audio")
+            or any(name.lower() == b"content-length" for name, _ in scope.get("headers", []))
+        ):
+            await self.app(scope, receive, send)
+            return
+        limit = self.max_bytes()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            total += len(body)
+            if total > limit:
+                response = JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": {
+                            "code": "request_too_large",
+                            "message": f"request body exceeds {limit} bytes",
+                        }
+                    },
+                )
+                await response(scope, receive, send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        payload = b"".join(chunks)
+        delivered = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            message = await receive()
+            if message.get("type") == "http.request":
+                return {"type": "http.disconnect"}
+            return message
+
+        await self.app(scope, replay_receive, send)
+
+
 def data_directory() -> Path:
     return configured_data_directory()
 
@@ -218,7 +279,8 @@ def create_app(
         return root
 
     def receive_body_limit(request: Request) -> JSONResponse | None:
-        if request.url.path == "/v1/videos":
+        # Binary upload endpoints enforce their own streaming byte limits.
+        if request.url.path in ("/v1/videos", "/v1/audio"):
             return None
         length = request.headers.get("content-length")
         if not length:
@@ -2033,6 +2095,7 @@ def create_app(
         increment_metric("domain_analyses_total")
         return result
 
+    app.add_middleware(_ChunkedBodyLimitMiddleware, max_bytes=max_request_bytes)
     origins = cors_origins()
     if origins:
         app.add_middleware(

@@ -17,20 +17,20 @@
   <img src="https://img.shields.io/badge/Rust-kernel-000000?style=flat-square&logo=rust&logoColor=white" alt="Rust kernel">
   <img src="https://img.shields.io/badge/OpenCV-perception-5C3EE8?style=flat-square&logo=opencv&logoColor=white" alt="OpenCV">
   <img src="https://img.shields.io/badge/SQLite-world%20state-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite">
-  <img src="https://img.shields.io/badge/Domains-8%20sciences-ff6b6b?style=flat-square" alt="8 domains">
+  <img src="https://img.shields.io/badge/Domains-7%20scientific%20modules-ff6b6b?style=flat-square" alt="7 scientific domain modules">
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/Python%20tests-129%20passing-2ea44f?style=flat-square" alt="Python tests">
-  <img src="https://img.shields.io/badge/Real%20data-26%2F26%20checks-2ea44f?style=flat-square" alt="Real data validation">
+  <img src="https://img.shields.io/badge/Python%20tests-140%20passing-2ea44f?style=flat-square" alt="Python tests">
+  <img src="https://img.shields.io/badge/Real%20data-33%2F33%20checks-2ea44f?style=flat-square" alt="Real data validation">
   <img src="https://img.shields.io/badge/Rust%20tests-53%20passing-2ea44f?style=flat-square" alt="Rust tests">
   <img src="https://img.shields.io/badge/Rendered%20GT%20bench-12%2F12-2ea44f?style=flat-square" alt="Rendered benchmark">
   <img src="https://img.shields.io/badge/Real%20clip%20smoke-9%2F9-2ea44f?style=flat-square" alt="Real clip smoke">
   <img src="https://img.shields.io/badge/Results-v3%20schema-6b7280?style=flat-square" alt="Result schema">
-  <img src="https://img.shields.io/badge/Frontend-separate%20team-6b7280?style=flat-square" alt="Backend only">
+  <img src="https://img.shields.io/badge/Console-Next.js%20%2B%20TS-000000?style=flat-square&logo=next.js&logoColor=white" alt="Next.js reference console">
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 8 scientific domains, 129 Python tests, 53 Rust kernel tests, 8/8 validation corpus checks, 26/26 real-data checks, V3 versioned contracts">
+  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 7 scientific domain modules plus mechanics, 140 Python tests, 53 Rust kernel tests, 12/12 rendered ground-truth checks, 9/9 real clip smoke checks, V3 versioned contracts">
 </p>
 
 <p align="center">
@@ -115,7 +115,7 @@ Full contract, formulas, assumptions, limitations, and extension guide: [`docs/D
 - **Systematic error budgets and versioned regression tracking.** First-order error-budget propagation combines residual statistical intervals with calibration, timing, and AR(1) correlated tracking uncertainty; reports include runtime versions and can be compared for regressions across versions.
 - **Rust measurement core.** Deterministic, zero-dependency Rust kernel with OLS fits, Student-t intervals, motion classification, bounce kink analysis, trajectory reflection, planar scale calibration, validated `WorldModel`, and dependency-free JSON codec.
 - **Perception is replaceable.** Template matching, Lucas-Kanade optical flow, OpenCV MIL/KCF/CSRT, bright-blob, MOG2 motion with optional translation camera-motion compensation, optional SAM 2 adapter, and Kalman + Hungarian + appearance-cue multi-object association.
-- **Production-minded backend, no frontend coupling.** Versioned API, OpenAPI docs, async jobs with progress, artifact downloads, path confinement, CORS, API keys, request IDs, security headers, readiness/liveness, Prometheus metrics, non-root Docker image.
+- **Production-minded backend and a reference console.** Versioned API, OpenAPI docs, async jobs with progress, artifact downloads, path confinement, CORS, API keys, request IDs, security headers, readiness/liveness, Prometheus metrics, non-root Docker image, plus a minimal Next.js + TypeScript + Tailwind + shadcn/ui console in `frontend/` that exercises every API area.
 
 ## 🏗️ Architecture
 
@@ -143,6 +143,7 @@ lenslab_analysis/          Shared analysis services: advice, uncertainty budgets
 lenslab_pipeline/          One-command video → result/report/track CSV/overlay + advice
 lenslab_api/               FastAPI service, jobs, world-state SQLite store, corrections, auth/security/ops
 lenslab_eval/              Synthetic, rendered ground-truth, reference-manifest, corpus, cross-modal, experiment & real-footage benchmarks
+frontend/                  Minimal Next.js + TypeScript + Tailwind + shadcn/ui API console (runtime-configurable API base/key)
 docs/                      Contracts, domain guide, API, production ops, schemas, vision/roadmap
 tests/                     Python test suite (API, domains, tracking, world state, benchmarks)
 ```
@@ -170,6 +171,26 @@ lenslab-pipeline var/real-footage/05_default_juggle.mp4 \
   --region 0.35,0.15,1.0,1.0 --out var/real-footage/juggle.lenslab
 cat var/real-footage/juggle.lenslab/summary.txt
 ```
+
+### Reference API console (optional)
+
+Start the backend first, then run the Next.js reference console:
+
+```sh
+lenslab-api    # http://localhost:8000
+
+cd frontend
+npm install
+npm run dev    # http://localhost:3000
+```
+
+The console defaults to `NEXT_PUBLIC_LENSLAB_API_URL` or `http://localhost:8000`;
+the API base URL and optional `X-API-Key` can also be changed at runtime under
+**Connection settings** in the sidebar. Routes: `/` (health/metrics/catalog/API
+index), `/analysis` (sync analyses, jobs, pipeline), `/domains`, `/media`
+(video/audio/alignment), `/worlds` (revisions, corrections, entities, advice),
+and `/tools` (model comparison, uncertainty propagation, experiment planning).
+See [`frontend/README.md`](frontend/README.md). Requires Node.js 20+.
 
 ### Chemistry spectrum example (HTTP)
 
@@ -254,8 +275,9 @@ Observation/calibration/recompute corrections rerun the measurement kernel from 
 
 | Suite | Result | What it covers |
 | --- | --- | --- |
-| Python test suite | **129 passing** | API contract/security, domains, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage |
-| Real-data validation | **26/26 checks across 7 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
+| Python test suite | **140 passing** | API contract/security, domains, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
+| Real-data validation | **33/33 checks across 9 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, NOAA Mauna Loa CO₂, BlueBrain eFEL neuron traces, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
+| Reference console | **typecheck + build clean** | Next.js 16 App Router, 7 routes, runtime API base/key settings, shadcn/ui-style components |
 | Rust kernel tests | **53 passing** | OLS/Student-t CIs, bounce detection, reflection, calibration, validation, JSON codec, CLI round-trips |
 | Validation corpus | **8/8 checks across 13 cases** | Synthetic kinematics + rendered blur/camera-motion/occlusion perturbations + calibration-error budget Monte Carlo |
 | Cross-modal experiment | **3/3 checks** | Video-only event error 0.0250 s → fused 0.0000 s; conflict scenario exposes 2 disagreements |
@@ -297,6 +319,7 @@ discovered, fixes applied, and honest limitations.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries and data flow |
 | [`docs/EVALUATION.md`](docs/EVALUATION.md) | Evaluation design, rendered/reference/real benchmarks, findings |
 | [`docs/REAL_DATA_VALIDATION.md`](docs/REAL_DATA_VALIDATION.md) | Internet-sourced multi-domain validation results, defects fixed, limitations |
+| [`frontend/README.md`](frontend/README.md) | Reference Next.js console: routes, runtime configuration, run/build instructions |
 | [`docs/ROADMAP_COMPLETION.md`](docs/ROADMAP_COMPLETION.md) | Requirement-by-requirement Stage 3–7 completion map, tests, committed reports |
 | [`docs/WORLD_STATE.md`](docs/WORLD_STATE.md) | Store schema/migrations, revisions, competing hypotheses, entity resolution, graph |
 | [`docs/CROSS_MODAL.md`](docs/CROSS_MODAL.md) | Channel alignment/interpolation/clock offsets, fusion/conflict diagnostics, prospective experiment |
@@ -329,7 +352,7 @@ Full survey and decisions: [`docs/RESEARCH.md`](docs/RESEARCH.md).
 | 3 — Validation & scientific credibility | ✅ Complete: synthetic + rendered + perturbation corpus + reference-manifest + real smoke + real-data validation + error budgets + version regression tracking (broad annotated real-footage ground truth remains a documented corpus limit) |
 | 4 — World-state engine | ✅ Complete: SQLite revisions, corrections, competing hypotheses, queries, evidence lookup, typed graph, entity-resolution catalog, namespaced multi-object identities |
 | 5 — Additional observation channels | ✅ Complete: WAV audio envelope + sensor alignment (nearest/linear, clock offsets, uncertainty), cross-modal fusion/conflicts, prospective improvement experiment |
-| 6 — Domain modules & model comparison | ✅ Complete: 8 domains (chemistry, biology, physics, astronomy, materials, earth, neuroscience, mechanics) + AIC/AICc/BIC model-comparison engine |
+| 6 — Domain modules & model comparison | ✅ Complete: 7 scientific domain modules (chemistry, biology, physics, astronomy, materials, earth, neuroscience) + mechanics + AIC/AICc/BIC model-comparison engine |
 | 7 — Active observation & research workflows | ✅ Complete: advice, uncertainty-driver ranking, Fisher-information experiment planning (D/A/c), model discrimination planning, prospective validation |
 
 The destination is deliberately ambitious: a universal observation-to-world-model substrate where domain science is deep, evidence is traceable, uncertainty is honest, and the system helps decide what to observe next. Stages 0–7 are implemented; see [`docs/ROADMAP_COMPLETION.md`](docs/ROADMAP_COMPLETION.md) for the requirement-by-requirement map and [`ROADMAP.md`](ROADMAP.md) for capability gates and honest remaining research limits.
@@ -337,6 +360,6 @@ The destination is deliberately ambitious: a universal observation-to-world-mode
 ---
 
 <p align="center">
-  <sub>LensLab is backend + scientific infrastructure only; the frontend is built by a separate team against the open OpenAPI contract.</sub><br>
+  <sub>LensLab is backend + scientific infrastructure with a minimal reference console in <code>frontend/</code>; any HTTP client can build against the open OpenAPI contract.</sub><br>
   <sub>Built with Rust · Python · FastAPI · OpenCV · NumPy · SQLite — and an allergy to unfalsifiable numbers.</sub>
 </p>

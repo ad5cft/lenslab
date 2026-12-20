@@ -5,3 +5,10 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 /var/
+/frontend/node_modules/
+/frontend/.next/
+/frontend/out/
+/frontend/next-env.d.ts
+/frontend/.env.local
+/frontend/.env.*.local
+/frontend/*.tsbuildinfo

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "report_kind": "real_data_validation",
-  "generated_at_utc": "2026-12-20T06:06:05.870420+00:00",
+  "generated_at_utc": "2026-12-20T07:36:02.939821+00:00",
   "versions": {
     "python": "3.15.2",
     "platform": "Linux-7.3.8-300.fc45.x86_64-x86_64-with-glibc2.44",
@@ -15,6 +15,18 @@
       "url": "https://github.com/vincentarelbundock/Rdatasets",
       "datasets": "Puromycin, ChickWeight, Indometh, DNase, sunspot.year, sunspot.month",
       "note": "Mirror of R datasets package CSV exports; fetched at runtime for validation only."
+    },
+    "NOAA_GML_CO2": {
+      "url": "https://gml.noaa.gov/ccgg/trends/data.html",
+      "license": "U.S. Government public data (NOAA GML)",
+      "datasets": "co2_mm_mlo.csv (Mauna Loa monthly mean CO2, 1958-present)",
+      "note": "Real atmospheric CO2 record with accelerating linear trend and annual seasonal cycle."
+    },
+    "BlueBrain_eFEL": {
+      "url": "https://github.com/BlueBrain/eFEL",
+      "license": "LGPL-3.0 (eFEL test fixtures; fetched at runtime, not vendored)",
+      "datasets": "spike_outside_stim.txt, mean_frequency_1.txt, spiking_from_beginning_to_end.txt, sagtrace_1.txt",
+      "note": "Reference neuron voltage traces with known spike counts in eFEL regression tests; repeat timestamps exercise real export quirks."
     },
     "SpectraPepper": {
       "url": "https://github.com/spectrapepper/spectrapepper",
@@ -47,10 +59,10 @@
       "note": "Real-world video clips for decode/tracking robustness and juggle smoke benchmark."
     }
   },
-  "elapsed_s": 35.671,
+  "elapsed_s": 56.722,
   "summary": {
-    "checks_passed": 26,
-    "checks_total": 26,
+    "checks_passed": 33,
+    "checks_total": 33,
     "failed_checks": [],
     "passed": true,
     "domains_tested": [
@@ -58,7 +70,9 @@
       "audio",
       "biology",
       "chemistry",
+      "earth",
       "materials",
+      "neuroscience",
       "physics",
       "video"
     ]
@@ -192,6 +206,46 @@
         "r_squared": 0.9949765994392427
       }
     },
+    "earth": {
+      "mauna_loa_co2": {
+        "samples": 825,
+        "first_decimal_date": 1958.2027,
+        "last_decimal_date": 2026.875,
+        "full_record_trend_ppm_per_year": 1.6735782224727225,
+        "reference_annual_mean_slope": 1.6723447603547348,
+        "seasonal_amplitude_ppm": 2.848619615641302,
+        "r_squared": 0.9791158877107549,
+        "recent_2015_2025_slope_ppm_per_year": 2.548477106814499,
+        "recent_reference_slope": 2.5436969696969696,
+        "recent_r_squared": 0.9892863218712044,
+        "recent_seasonal_amplitude_ppm": 2.9642231000554697,
+        "warnings": []
+      }
+    },
+    "neuroscience": {
+      "efel_traces": {
+        "spike_outside_stim": {
+          "spikes": 15,
+          "in_stim": 13,
+          "outside_stim": 2,
+          "rate_hz": 5.0
+        },
+        "mean_frequency_1": {
+          "spikes": 5,
+          "in_stim": 3,
+          "collapsed_duplicates": 21999
+        },
+        "spiking_from_beginning_to_end": {
+          "spikes": 13,
+          "rate_hz": 65.00650065005573,
+          "mean_isi_s": 0.015615000000002252
+        },
+        "sagtrace_1": {
+          "spikes": 0,
+          "collapsed_duplicates": 3
+        }
+      }
+    },
     "audio": {
       "test-44100Hz-le-1ch-4bytes.wav": {
         "header": {
@@ -302,7 +356,7 @@
       "spectra": 196,
       "processed": 196,
       "failures": 0,
-      "elapsed_s": 2.126
+      "elapsed_s": 7.091
     },
     {
       "name": "chemistry_real_peak_fit_consistency",
@@ -506,6 +560,86 @@
       ]
     },
     {
+      "name": "earth_noaa_co2_trend_vs_annual_means",
+      "passed": true,
+      "samples": 825,
+      "recovered_trend_ppm_per_year": 1.6735782224727225,
+      "uncertainty_ppm_per_year": 0.01676568103893066,
+      "reference_annual_mean_ols_slope": 1.6723447603547348,
+      "relative_error": 0.0007375644946117772,
+      "r_squared": 0.9791158877107549,
+      "warnings": [],
+      "note": "reference is an independent OLS slope over complete-year NOAA means; seasonal model has one fixed annual harmonic"
+    },
+    {
+      "name": "earth_noaa_co2_seasonal_cycle",
+      "passed": true,
+      "seasonal_amplitude_ppm": 2.848619615641302,
+      "uncertainty_ppm": 0.4699759859916031,
+      "expected_amplitude_ppm_range": [
+        2.0,
+        4.0
+      ],
+      "note": "Mauna Loa seasonal cycle is roughly 3 ppm peak amplitude"
+    },
+    {
+      "name": "earth_noaa_co2_recent_decade_acceleration",
+      "passed": true,
+      "full_record_slope_ppm_per_year": 1.6735782224727225,
+      "recent_2015_2025_slope_ppm_per_year": 2.548477106814499,
+      "recent_reference_annual_mean_slope": 2.5436969696969696,
+      "recent_relative_error": 0.0018792085592251252,
+      "recent_seasonal_amplitude_ppm": 2.9642231000554697,
+      "recent_r_squared": 0.9892863218712044,
+      "note": "demonstrates a single linear trend across the full record is inadequate for recent growth; the recent window recovers the faster NOAA growth rate"
+    },
+    {
+      "name": "neuroscience_efel_spike_outside_stim_counts",
+      "passed": true,
+      "spikes_detected": 15,
+      "spikes_in_stim_700_2700ms": 13,
+      "spikes_outside_stim": 2,
+      "firing_rate_hz": 5.0,
+      "duration_s": 3.0,
+      "reference": "eFEL test expects 15 APs total (13 strict-in-stim, 2 outside)"
+    },
+    {
+      "name": "neuroscience_efel_duplicate_timestamps_mean_frequency",
+      "passed": true,
+      "raw_rows": 41491,
+      "unique_samples": 19492,
+      "duplicate_timestamps_collapsed": 21999,
+      "spikes_detected": 5,
+      "spikes_in_600_750ms": 3,
+      "warnings": [
+        "collapsed 21999 duplicate timestamp sample(s) by averaging signal values"
+      ],
+      "reference": "eFEL finds 5 spikes total and 3 in the 600..750 ms window",
+      "defect_exercised": "duplicate timestamps previously raised a domain error on this real fixture"
+    },
+    {
+      "name": "neuroscience_efel_spiking_trace",
+      "passed": true,
+      "spikes_detected": 13,
+      "firing_rate_hz": 65.00650065005573,
+      "rate_half_width_hz": 35.33728695029935,
+      "mean_isi_s": 0.015615000000002252,
+      "threshold": -33.20282844255564,
+      "reference": "eFEL fixture with 13 APs; 200 ms trace duration"
+    },
+    {
+      "name": "neuroscience_efel_sagtrace_duplicates_no_spikes",
+      "passed": true,
+      "raw_rows": 885,
+      "duplicate_timestamps_collapsed": 3,
+      "spikes_detected": 0,
+      "warnings": [
+        "collapsed 3 duplicate timestamp sample(s) by averaging signal values",
+        "no upward threshold crossings detected; zero firing rate depends on the chosen threshold"
+      ],
+      "note": "subthreshold sag trace has no action potentials; zero-spike path must remain finite and honest"
+    },
+    {
       "name": "audio_test-44100Hz-le-1ch-4bytes.wav_envelope",
       "passed": true,
       "header": {
@@ -634,6 +768,7 @@
     "real-data validation uses public datasets fetched from the internet; availability depends on upstream URLs",
     "some references are approximate physical/literature values or summary-table means, not per-sample ground truth",
     "raw-local-maximum agreement is an internal consistency proxy for spectra, not independent peak truth",
+    "eFEL reference neuron traces are curated fixtures with clear spike counts, not human clinical recordings",
     "a pass validates the tested clips/datasets/conditions, not universal accuracy across all scientific data"
   ]
 }

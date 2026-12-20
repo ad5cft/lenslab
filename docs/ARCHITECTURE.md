@@ -48,7 +48,7 @@ The representation must distinguish:
 - a relationship or event with its own evidence and confidence;
 - unknown or competing hypotheses.
 
-The SQLite world store (`LENSLAB_DATA_DIR/worlds.sqlite3`) now persists result envelopes as immutable revisions and supports observation/calibration/entity corrections and filtered queries (see [API.md](API.md)). The `lenslab_domains` package extends the same evidence discipline beyond video to chemistry, biology, physics, astronomy, and materials scalar/series data (see [DOMAINS.md](DOMAINS.md)). Richer multi-entity identity resolution, cross-run stable IDs, and competing-hypothesis revision graphs remain future work.
+The SQLite world store (`LENSLAB_DATA_DIR/worlds.sqlite3`) persists result envelopes as immutable revisions and supports observation/calibration/entity corrections, competing hypotheses, entity resolution, and filtered queries (see [API.md](API.md), [WORLD_STATE.md](WORLD_STATE.md)). The `lenslab_domains` package extends the same evidence discipline beyond video to chemistry, biology, physics, astronomy, materials, earth, and neuroscience scalar/series data (see [DOMAINS.md](DOMAINS.md)). The minimal reference console in `frontend/` exercises the API without coupling the backend to a UI framework.
 
 Avoid designing a universal ontology before validating real use cases. Begin with the entities, tracks, events, and measurements required by the first mechanics workflow; extend through versioned schemas. The Rust kernel now includes a minimal `WorldModel` with entities, relationships, event hypotheses, observations, calibration records, and measurements. Its validator checks IDs, observation validity, evidence/entity references, non-empty support for measurements/relationships/events, event/evidence temporal overlap, intervals, and confidence metadata. This is structural/evidence-link validation only; it does not establish semantic or physical truth, and the structs are not yet a versioned serialized API schema.
 
@@ -68,7 +68,10 @@ Every result should link to its supporting observations, method, assumptions, ca
 
 ### 7. API boundary
 
-The frontend is developed by a separate team. Backend responsibilities include accepting analysis requests, reporting job state, and returning stable structured results and evidence references. The current **v3** result envelope and JSON Schema are documented in [RESULT_CONTRACT.md](RESULT_CONTRACT.md); the Rust kernel validates the envelope/model and provides both encode (`to_json`) and decode (`from_json`) with re-validation. The FastAPI service in `lenslab_api` implements the HTTP boundary (`/v1/analyses`, `/v1/analysis-jobs`, `/v1/pipeline`, `/v1/pipeline-jobs`, `/v1/videos`, artifacts, world-view/evidence, health/readiness/metrics); see [API.md](API.md) and [PRODUCTION.md](PRODUCTION.md). Inputs are validated and local paths are confined to configured roots; job records and pipeline artifacts are stored under `LENSLAB_DATA_DIR`.
+The frontend is a client of the HTTP API; the reference console lives in
+`frontend/` (Next.js). Backend responsibilities include accepting analysis
+requests, reporting job state, and returning stable structured results and
+evidence references. The current **v3** result envelope and JSON Schema are documented in [RESULT_CONTRACT.md](RESULT_CONTRACT.md); the Rust kernel validates the envelope/model and provides both encode (`to_json`) and decode (`from_json`) with re-validation. The FastAPI service in `lenslab_api` implements the HTTP boundary (`/v1/analyses`, `/v1/analysis-jobs`, `/v1/pipeline`, `/v1/pipeline-jobs`, `/v1/videos`, artifacts, world-view/evidence, health/readiness/metrics); see [API.md](API.md) and [PRODUCTION.md](PRODUCTION.md). Inputs are validated and local paths are confined to configured roots; job records and pipeline artifacts are stored under `LENSLAB_DATA_DIR`.
 
 A result should be able to express:
 

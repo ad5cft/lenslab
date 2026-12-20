@@ -131,8 +131,9 @@ URLs from the documented routes). All errors use the JSON envelope
   evaluates clips against supplied reference annotations and reports position
   error, coverage, metric error, and event-time error.
 - **Real-data validation:** `lenslab-validate-real --output report.json` fetches
-  public scientific datasets at runtime and checks LensLab across seven domains;
-  see [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md).
+  public scientific datasets at runtime and checks LensLab across nine domains
+  (seven scientific modules plus audio and video); see
+  [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md).
 - **Additional reproducible reports:** `lenslab-validate-corpus`,
   `lenslab-validate-fusion`, and `lenslab-validate-experiments` regenerate the
   committed validation-corpus, cross-modal, and experiment-planning artifacts;

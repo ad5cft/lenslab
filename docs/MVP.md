@@ -129,7 +129,7 @@ These are not rejected as long-term research directions; they are not prerequisi
 4. Each derived result is traceable to observations, method, and assumptions.
 5. A known or synthetic trajectory test validates the measurement kernel within stated tolerances.
 6. The pipeline handles at least one failure mode by warning or returning an indeterminate result rather than inventing a value.
-7. The backend provides a stable, documented result contract for the separately built frontend.
+7. The backend provides a stable, documented result contract for the reference console in `frontend/` and other HTTP clients.
 
 ## Team boundary
 

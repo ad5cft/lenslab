@@ -9,10 +9,11 @@ are stated explicitly rather than hidden.
 
 | Check | Result |
 | --- | --- |
-| Python test suite (`pytest -q`, `unittest discover`) | **129 passing** |
+| Python test suite (`pytest -q`, `unittest discover`) | **140 passing** |
 | Rust kernel tests | **53 passing** |
 | Validation corpus (`lenslab-validate-corpus`) | **8/8 checks across 13 cases** |
-| Real-data validation (`lenslab-validate-real`) | **26/26 checks across 7 domains** |
+| Real-data validation (`lenslab-validate-real`) | **33/33 checks across 9 domains** |
+| Reference console (`frontend`, `npm run typecheck` / `npm run build`) | **clean, 7 static routes** |
 | Cross-modal fusion experiment (`lenslab-validate-fusion`) | **3/3 checks** (video-only 0.0250 s → fused 0.0000 s mean abs error; 2 conflicts exposed) |
 | Experiment-planning validation (`lenslab-validate-experiments`) | **6/6 checks** (planned designs beat random sampling) |
 | Rendered ground-truth benchmark | **12/12 checks** |
@@ -112,4 +113,4 @@ earth, neuroscience, mechanics).
 - **Unknown/unidentifiable explicit:** `indeterminate` with `value: null`; skipped models state reasons; unsupported channel/event associations surfaced.
 - **Replaceable perception providers:** unchanged; new fusion consumes tracks/envelopes rather than specific providers.
 - **Reproducible/versioned:** report `versions`, immutable world revisions, deterministic seeds, committed report artifacts.
-- **Validation and limits accompany claims:** every report and new module carries explicit limitations; frontend work remains out of scope.
+- **Validation and limits accompany claims:** every report and new module carries explicit limitations; the reference console in `frontend/` is an inspection/integration aid, not a publication-quality visualization tool.

@@ -36,15 +36,24 @@ def ols_polynomial(
     y_array = np.asarray(y, dtype=np.float64)
     if not np.isfinite(x_array).all() or not np.isfinite(y_array).all():
         raise StatisticsError("x and y must contain finite values")
-    design = np.vstack([x_array ** power for power in range(degree + 1)]).T
-    try:
-        xtx_inverse = np.linalg.inv(design.T @ design)
-    except np.linalg.LinAlgError as error:
-        raise StatisticsError("design matrix is singular (timestamps/coordinates repeat)") from error
-    coefficients = xtx_inverse @ design.T @ y_array
-    predicted = design @ coefficients
-    residuals = y_array - predicted
-    sse = float(residuals @ residuals)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+        design = np.vstack([x_array ** power for power in range(degree + 1)]).T
+        try:
+            xtx_inverse = np.linalg.inv(design.T @ design)
+        except np.linalg.LinAlgError as error:
+            raise StatisticsError("design matrix is singular (timestamps/coordinates repeat)") from error
+        coefficients = xtx_inverse @ design.T @ y_array
+        predicted = design @ coefficients
+        residuals = y_array - predicted
+        sse = float(residuals @ residuals)
+    if not (
+        np.isfinite(coefficients).all()
+        and np.isfinite(xtx_inverse).all()
+        and math.isfinite(sse)
+    ):
+        raise StatisticsError(
+            "numeric overflow or singularity: input magnitudes are too large for a stable fit"
+        )
     count = len(x)
     dof = count - degree - 1
     variance = sse / dof if dof > 0 else None
@@ -52,14 +61,21 @@ def ols_polynomial(
     standard_errors = (
         np.sqrt(np.maximum(np.diag(covariance), 0.0)) if covariance is not None else None
     )
+    if standard_errors is not None and not np.isfinite(standard_errors).all():
+        raise StatisticsError("numeric overflow: fit standard errors are not finite")
     critical = None
     if dof > 0:
         try:
             critical = _t_critical_two_sided(1.0 - confidence_level, float(dof))
         except KernelError as error:
             raise StatisticsError(str(error)) from error
-    stt = float(np.sum((y_array - y_array.mean()) ** 2))
-    r_squared = 1.0 - sse / stt if stt > 0.0 else (1.0 if sse <= 1e-18 else 0.0)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+        stt = float(np.sum((y_array - y_array.mean()) ** 2))
+        r_squared = 1.0 - sse / stt if stt > 0.0 else (1.0 if sse <= 1e-18 else 0.0)
+    if not (math.isfinite(stt) and math.isfinite(r_squared)):
+        raise StatisticsError(
+            "numeric overflow: input magnitudes are too large for a stable fit"
+        )
     return {
         "coefficients": [float(value) for value in coefficients],
         "covariance": (

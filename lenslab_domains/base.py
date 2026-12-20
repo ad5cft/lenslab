@@ -326,11 +326,32 @@ def build_domain_result(
     return result
 
 
+def _validate_finite_json(value: Any, path: str) -> None:
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise DomainError(f"domain result field {path} must be finite")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_finite_json(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise DomainError(f"domain result field {path} has a non-string key")
+            _validate_finite_json(item, f"{path}.{key}")
+        return
+    raise DomainError(f"domain result field {path} is not JSON-serializable")
+
+
 def validate_domain_result(result: Any) -> bool:
     if not isinstance(result, dict):
         raise DomainError("domain result must be an object")
     if result.get("schema_version") != 1 or result.get("result_kind") != "domain_analysis":
         raise DomainError("unsupported domain result contract")
+    _validate_finite_json(result, "result")
     for field in ("domain", "operation", "analysis_id"):
         if not isinstance(result.get(field), str) or not result[field].strip():
             raise DomainError(f"domain result requires non-empty {field}")
@@ -368,10 +389,26 @@ def validate_domain_result(result: Any) -> bool:
         status = item.get("uncertainty_status")
         if not isinstance(status, dict) or status.get("status") not in ("quantified", "not_quantified"):
             raise DomainError(f"measurement {measurement_id!r} has invalid uncertainty_status")
+        if value is not None and (
+            not isinstance(value, list)
+            or any(
+                isinstance(entry, bool)
+                or not isinstance(entry, (int, float))
+                or not math.isfinite(float(entry))
+                for entry in value
+            )
+        ):
+            raise DomainError(f"measurement {measurement_id!r} value must be a finite numeric list")
         if status.get("status") == "quantified":
             if not isinstance(value, list) or not isinstance(uncertainty, list) or len(value) != len(uncertainty):
                 raise DomainError(f"measurement {measurement_id!r} uncertainty shape mismatch")
-            if any(not math.isfinite(float(entry)) or float(entry) < 0 for entry in uncertainty):
+            if any(
+                isinstance(entry, bool)
+                or not isinstance(entry, (int, float))
+                or not math.isfinite(float(entry))
+                or float(entry) < 0
+                for entry in uncertainty
+            ):
                 raise DomainError(f"measurement {measurement_id!r} has invalid uncertainty")
         elif uncertainty is not None:
             raise DomainError(f"measurement {measurement_id!r} not_quantified must have null uncertainty")

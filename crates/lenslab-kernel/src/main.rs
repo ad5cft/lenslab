@@ -137,7 +137,7 @@ fn parse_csv_row(line: &str) -> Result<Vec<String>, String> {
                 value if closed_quote && !value.is_whitespace() => {
                     return Err("unexpected character after closing CSV quote".into());
                 }
-                value if closed_quote => {}
+                _value if closed_quote => {}
                 value => field.push(value),
             }
         }
@@ -503,7 +503,7 @@ mod tests {
         let mut event_hypotheses = Vec::new();
         if observations.len() >= 4 {
             let detection = detect_bounce(&observations, &fit_options).unwrap();
-            let mut measurement = detection.measurement;
+            let measurement = detection.measurement;
             let mut event = detection.event;
             event.participant_entity_ids = vec!["track-1".into()];
             measurements.push(measurement);

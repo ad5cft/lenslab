@@ -7,7 +7,7 @@
 use crate::{
     EventStatus, Measurement, Observation, PlanarScaleCalibration, ResultStatus, UncertaintyStatus,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,8 +148,10 @@ impl WorldModel {
     /// Check internal referential integrity, not semantic/physical truth.
     pub fn validate(&self) -> Result<(), WorldModelError> {
         let mut observation_ids = HashSet::new();
+        let mut observation_times: HashMap<&str, f64> = HashMap::new();
         for observation in &self.observations {
             insert_unique(&mut observation_ids, &observation.id, "observation")?;
+            observation_times.insert(observation.id.as_str(), observation.timestamp_s);
             if !observation.timestamp_s.is_finite()
                 || observation.coordinates.is_empty()
                 || observation
@@ -373,8 +375,7 @@ impl WorldModel {
             let evidence_times = event
                 .evidence_observation_ids
                 .iter()
-                .filter_map(|id| self.observations.iter().find(|o| &o.id == id))
-                .map(|observation| observation.timestamp_s);
+                .filter_map(|id| observation_times.get(id.as_str()).copied());
             let minimum_time = evidence_times.clone().fold(f64::INFINITY, f64::min);
             let maximum_time = evidence_times.fold(f64::NEG_INFINITY, f64::max);
             if event.end_time_s < minimum_time || event.start_time_s > maximum_time {
