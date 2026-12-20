@@ -238,6 +238,94 @@ class VideoLabWorkflowTests(unittest.TestCase):
         self.assertTrue(any("unverified model output" in item for item in context["limitations"]))
 
 
+    def test_vision_api_handles_openrouter_json_and_request_options(self):
+        from lenslab_pipeline import vision_context
+        import json
+        import numpy as np
+
+        class FakeResponse:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._payload
+
+        captured: dict = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured["timeout"] = timeout
+            captured["headers"] = dict(request.header_items())
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            content = (
+                "<think>Likely a pendulum with a textured background.</think>\n"
+                "```json\n"
+                '{"content_type":"pendulum_or_oscillator_motion","domain":"mechanics",'
+                '"suggested_mode":"motion","suggested_operation":"oscillation","confidence":0.9,'
+                '"summary":"A pendulum swings back and forth.","estimates":[]}\n'
+                "```"
+            )
+            payload = {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": content, "reasoning": "hidden"},
+                    }
+                ]
+            }
+            return FakeResponse(json.dumps(payload).encode("utf-8"))
+
+        frames = [
+            (0.0, np.full((48, 64, 3), 40, dtype=np.uint8)),
+            (1.0, np.full((48, 64, 3), 80, dtype=np.uint8)),
+        ]
+        base_env = {
+            "LENSLAB_VISION_API_URL": "https://openrouter.ai/api/v1/chat/completions",
+            "LENSLAB_VISION_API_KEY": "sk-or-test",
+            "LENSLAB_VISION_MODEL": "google/gemma-4-26b-a4b-it:free",
+            "LENSLAB_VISION_TIMEOUT_S": "18",
+        }
+        with mock.patch.object(vision_context.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                result = vision_context._call_vision_api(
+                    Path("video.mp4"),
+                    frames,
+                    {"suggested_mode": "motion", "content_type": "generic_video"},
+                    bbox=None,
+                    start_time_s=0.0,
+                )
+                self.assertEqual(result["provider"], "openai_compatible:google/gemma-4-26b-a4b-it:free")
+                self.assertEqual(result["parsed"]["suggested_operation"], "oscillation")
+                self.assertEqual(captured["timeout"], 18.0)
+                self.assertEqual(captured["body"]["model"], "google/gemma-4-26b-a4b-it:free")
+                self.assertEqual(captured["body"]["response_format"], {"type": "json_object"})
+                image_parts = [
+                    part for part in captured["body"]["messages"][0]["content"]
+                    if part.get("type") == "image_url"
+                ]
+                self.assertTrue(image_parts)
+                self.assertTrue(image_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+            with mock.patch.dict(
+                os.environ,
+                {**base_env, "LENSLAB_VISION_JSON_MODE": "0", "LENSLAB_VISION_REASONING_EFFORT": "none"},
+                clear=False,
+            ):
+                vision_context._call_vision_api(
+                    Path("video.mp4"),
+                    frames,
+                    {"suggested_mode": "motion", "content_type": "generic_video"},
+                    bbox=None,
+                    start_time_s=0.0,
+                )
+                self.assertNotIn("response_format", captured["body"])
+                self.assertEqual(captured["body"]["reasoning"], {"enabled": False})
+
+
 @unittest.skipIf(TestClient is None, "API extras (fastapi/httpx) are not installed")
 class VideoLabAsyncApiTests(unittest.TestCase):
     def setUp(self):

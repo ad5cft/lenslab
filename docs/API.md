@@ -731,8 +731,28 @@ stabilized first-frame image plane with a warning.
 ### Video Lab context and evidence projection
 
 - `POST /v1/lab/jobs` / `GET /v1/lab/jobs/{id}` / `GET /v1/lab/jobs/{id}/result` — asynchronous Video Lab analysis with progress stages (`tracking`, `inferring`, `estimating_context`, `complete`). Supports `start_time_s` (selection frame), `processing_max_dim`, `stop_after_missing_s` and `max_frames` parameters.
-- `POST /v1/lab/context` — advisory observation context/estimates (local heuristics plus optional OpenAI-compatible vision provider via `LENSLAB_VISION_API_URL`, `LENSLAB_VISION_API_KEY`, `LENSLAB_VISION_MODEL`). Estimates are labelled `estimate_not_measurement`. Context uses temporal foreground segmentation (not per-frame blob counts) to distinguish one compact moving object / periodic oscillator from a particle field; returns `candidates`, `requires_confirmation` and `suggested_operation` (e.g. `oscillation` for pendulum-like motion).
+- `POST /v1/lab/context` — advisory observation context/estimates (local heuristics plus optional OpenAI-compatible vision provider). Estimates are labelled `estimate_not_measurement`. Context uses temporal foreground segmentation (not per-frame blob counts) to distinguish one compact moving object / periodic oscillator from a particle field; returns `candidates`, `requires_confirmation` and `suggested_operation` (e.g. `oscillation` for pendulum-like motion).
 - `POST /v1/evidence/project` — project a v3 envelope, domain analysis or Video Lab result into `lenslab.common_evidence.v1`.
+
+### Optional vision provider (OpenRouter and other OpenAI-compatible APIs)
+
+The optional provider is called with up to three JPEG frames and must return a JSON object. Local temporal heuristics always run first; the model response is merged as the primary suggestion when it returns a valid mode, and the local result is kept as a second-opinion candidate. On timeout, rate limit, or malformed JSON, LensLab falls back to local heuristics and records a warning.
+
+```bash
+export LENSLAB_VISION_API_URL="https://openrouter.ai/api/v1/chat/completions"
+export LENSLAB_VISION_API_KEY="sk-or-v1-..."
+export LENSLAB_VISION_MODEL="google/gemma-4-26b-a4b-it:free"
+export LENSLAB_VISION_TIMEOUT_S="20"          # default 20; keep total analysis within 20-30 s
+export LENSLAB_VISION_JSON_MODE="1"           # default 1; adds response_format={"type":"json_object"}
+export LENSLAB_VISION_MAX_TOKENS="800"        # default 800
+# optional OpenRouter reasoning control for reasoning models:
+export LENSLAB_VISION_REASONING_EFFORT="none" # "none"/"off" disables; "minimal"/"low"/... sets effort
+# optional OpenRouter attribution headers:
+export LENSLAB_VISION_APP_URL="http://localhost:3000"
+export LENSLAB_VISION_APP_TITLE="LensLab"
+```
+
+OpenRouter free vision models that accept image frames and support the chat-completions contract include `google/gemma-4-26b-a4b-it:free` (fast mixture-of-experts, reasoning off by default; good default for classification), `google/gemma-4-31b-it:free` (denser, likely slower), and `nvidia/nemotron-3.5-super-vl:free`. `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` accepts images/video/audio but enables reasoning by default; set `LENSLAB_VISION_REASONING_EFFORT=none` or `low` to keep latency down. Avoid `openrouter/free` for classification because it routes randomly across free models. Free-model availability and rate limits change; check `GET https://openrouter.ai/api/v1/models` for current `:free` models with `image` in `architecture.input_modalities`. The provider is labelled in `context.provider` and `context.classification_source`; estimates remain `estimate_not_measurement` and never become physics parameters automatically.
 
 ### Knowledge substrate: derivation DAGs and scientific claims
 

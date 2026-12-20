@@ -6,9 +6,17 @@ it?"  It never produces authoritative scientific values.  Local OpenCV
 heuristics always run; an optional OpenAI-compatible vision endpoint can
 supplement them when explicitly configured through environment variables::
 
-    LENSLAB_VISION_API_URL   e.g. https://api.example.com/v1/chat/completions
+    LENSLAB_VISION_API_URL   e.g. https://openrouter.ai/api/v1/chat/completions
     LENSLAB_VISION_API_KEY   bearer token (optional for local servers)
     LENSLAB_VISION_MODEL     model identifier
+    LENSLAB_VISION_TIMEOUT_S request timeout in seconds (default 20)
+    LENSLAB_VISION_JSON_MODE default "1"; set "0" to omit response_format
+    LENSLAB_VISION_REASONING_EFFORT optional "low"/"minimal"/"none"/"off"
+    LENSLAB_VISION_MAX_TOKENS output token budget (default 800)
+
+OpenRouter free vision models that accept image frames (e.g.
+``google/gemma-4-26b-a4b-it:free`` or ``nvidia/nemotron-3.5-super-vl:free``)
+work through the same OpenAI-compatible chat-completions contract.
 
 Every returned estimate is explicitly labelled as an estimate with a
 confidence band, basis, assumptions, and limitations.  Estimates are
@@ -322,6 +330,48 @@ def _temporal_motion_analysis(samples: list[tuple[float, np.ndarray]]) -> dict[s
         "periodic_y_range": round(y_range, 3),
         "particle_field": bool(particle_field),
     }
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Extract the first balanced JSON object from a model response.
+
+    Vision models sometimes wrap JSON in Markdown fences or surround it with
+    reasoning/prose.  Scanning for a balanced top-level object is more robust
+    than stripping only a leading fence.
+    """
+    cleaned = str(text or "").strip()
+    for start, character in enumerate(cleaned):
+        if character != "{":
+            continue
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(cleaned)):
+            char = cleaned[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = cleaned[start : index + 1]
+                    try:
+                        parsed = json.loads(candidate)
+                    except json.JSONDecodeError:
+                        break
+                    if isinstance(parsed, dict):
+                        return parsed
+                    break
+    raise _VisionAPIError("vision API did not return valid JSON")
 
 
 def _local_context(
@@ -702,6 +752,18 @@ def _call_vision_api(
     model = os.environ.get("LENSLAB_VISION_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
     if not url:
         raise _VisionAPIError("vision API URL is not configured")
+    try:
+        timeout_s = float(os.environ.get("LENSLAB_VISION_TIMEOUT_S", "20"))
+    except ValueError:
+        timeout_s = 20.0
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        timeout_s = 20.0
+    try:
+        max_tokens = int(os.environ.get("LENSLAB_VISION_MAX_TOKENS", "800"))
+    except ValueError:
+        max_tokens = 800
+    if max_tokens < 128:
+        max_tokens = 800
     # Pick up to three informative frames, preferring the analysis frame.
     chosen: list[tuple[float, np.ndarray]] = []
     if samples:
@@ -731,42 +793,61 @@ def _call_vision_api(
             continue
         content.append({"type": "text", "text": f"frame at t={time_s:.2f}s"})
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.1,
-        "max_tokens": 700,
+        "max_tokens": max_tokens,
     }
+    json_mode = os.environ.get("LENSLAB_VISION_JSON_MODE", "1").strip().lower()
+    if json_mode not in {"0", "false", "no", "off"}:
+        body["response_format"] = {"type": "json_object"}
+    reasoning_effort = os.environ.get("LENSLAB_VISION_REASONING_EFFORT", "").strip().lower()
+    if reasoning_effort in {"off", "none", "disabled"}:
+        body["reasoning"] = {"enabled": False}
+    elif reasoning_effort in {"minimal", "low", "medium", "high", "max", "xhigh"}:
+        body["reasoning"] = {"effort": reasoning_effort}
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+    referer = os.environ.get("LENSLAB_VISION_APP_URL", "").strip()
+    if referer:
+        headers["HTTP-Referer"] = referer
+    app_title = os.environ.get("LENSLAB_VISION_APP_TITLE", "").strip()
+    if app_title:
+        headers["X-OpenRouter-Title"] = app_title
     request = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})},
+        headers=headers,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=float(os.environ.get("LENSLAB_VISION_TIMEOUT_S", "12"))) as response:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
             payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            detail = error.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            detail = ""
+        raise _VisionAPIError(f"vision API request failed: HTTP {error.code} {detail}".strip()) from error
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
         raise _VisionAPIError(f"vision API request failed: {error}") from error
     try:
-        text = payload["choices"][0]["message"]["content"]
+        choice = payload["choices"][0]
+        message = choice["message"]
+        text = message.get("content")
     except (KeyError, IndexError, TypeError) as error:
         raise _VisionAPIError("vision API response did not contain message content") from error
+    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
     if isinstance(text, list):
         text = "".join(part.get("text", "") for part in text if isinstance(part, dict))
-    text = str(text).strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.startswith("json"):
-            text = text[4:].strip()
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise _VisionAPIError("vision API did not return valid JSON") from error
-    if not isinstance(parsed, dict):
-        raise _VisionAPIError("vision API JSON must be an object")
+    text = str(text or "").strip()
+    if not text:
+        if finish_reason == "length":
+            raise _VisionAPIError("vision API exhausted token budget before returning content")
+        raise _VisionAPIError("vision API returned empty content")
+    parsed = _extract_json_object(text)
     return {"provider": f"openai_compatible:{model}", "parsed": parsed}
-
 
 def _merge_vision_response(local: dict[str, Any], parsed: dict[str, Any], provider: str) -> dict[str, Any]:
     merged = dict(local)
