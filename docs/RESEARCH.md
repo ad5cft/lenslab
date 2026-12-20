@@ -179,6 +179,32 @@ checks across 9 domains).
   D-/A-/c-optimal planning, model-discrimination planning, and prospective
   planned-vs-random validation (`docs/experiment_planning_report.json`).
 
+## Hackathon Video Lab research (2026-12-20)
+
+We re-checked the open-source landscape for the "upload → select → science"
+flow and the plant-timelapse use case. Licenses are repository metadata only;
+model weights/training data can carry separate terms.
+
+| Project | License | Useful idea | Decision for the hackathon |
+| --- | --- | --- | --- |
+| [facebookresearch/sam2](https://github.com/facebookresearch/sam2) | Apache-2.0 | Box/point-prompted mask propagation through video. | Existing optional adapter retained; too heavy to make mandatory on CPU. |
+| [gaomingqi/track-anything](https://github.com/gaomingqi/track-anything) | MIT | Interactive click/box selection + propagation. | Confirms the UX: select first frame, propagate automatically. |
+| [z-x-yang/Segment-and-Track-Anything](https://github.com/z-x-yang/Segment-and-Track-Anything) | AGPL-3.0 | SAM + AOT promptable tracking. | Not adopted because of AGPL. |
+| [danforthcenter/plantcv](https://github.com/danforthcenter/plantcv) | MPL-2.0 | Plant phenotyping, foreground/background segmentation, leaf area over time. | Inspired the Lab colour-distribution foreground segmentation + area/time growth output. |
+| [OpenSourcePhysics/tracker](https://github.com/OpenSourcePhysics/tracker) | GPL-3.0 | Physics video analysis: select object, track, velocity/acceleration graphs. | Reference for units/graphs; implemented clean-room in LensLab. |
+| [michaellomuscio/motion-lab](https://github.com/michaellomuscio/motion-lab) | no SPDX license | Phone video → position/velocity graphs with OpenCV. | Not adopted: no clear license; validated the demand and data shape. |
+| [roboflow/supervision](https://github.com/roboflow/supervision) | MIT | Reusable detection/tracking/annotation utilities. | Future detector option; not required for single-object region tracking. |
+| [tryolabs/norfair](https://github.com/tryolabs/norfair) | BSD-3-Clause | Lightweight Kalman/appearance multi-object tracking. | Already conceptually mirrored by `lenslab_video/multi.py`; no new dependency. |
+| [facebookresearch/co-tracker](https://github.com/facebookresearch/co-tracker) | NOASSERTION | Dense point tracking. | Retained as future option pending license clarity. |
+
+The implemented path stays CPU-only and dependency-light: a new
+`lenslab_video/region_tracker.py` combines local template matching with Lab
+space foreground segmentation, and `lenslab_pipeline/video_lab.py` maps the
+tracked centre/area/colour series into Motion (existing Rust/Python mechanics
+kernel), Growth (existing biology domain), and Color kinetics. This lets the
+same selected-object interaction serve physics, plant timelapse and colour
+reaction clips without requiring model downloads in the hackathon environment.
+
 ## Production API pattern check (2026-12-20)
 
 The backend hardening follows common open-source FastAPI production templates

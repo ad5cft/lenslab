@@ -1,0 +1,888 @@
+"use client";
+
+import * as React from "react";
+import {
+  Activity,
+  ChevronDown,
+  Film,
+  Loader2,
+  Palette,
+  Pause,
+  Play,
+  RotateCcw,
+  Ruler,
+  Sparkles,
+  Sprout,
+  Upload,
+  Weight,
+} from "lucide-react";
+import { api, apiUrl } from "@/lib/api";
+import type { LabChart, LabMeasurement, LabMode, LabSeries, VideoLabResult, VideoRecord } from "@/lib/types";
+import { MotionPlot, type MotionSeries } from "@/components/motion-plot";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { cn, formatNumber } from "@/lib/utils";
+
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+const PALETTE = ["#5eead4", "#7dd3fc", "#fbbf24", "#fb7185", "#c4b5fd", "#34d399"];
+
+const MODES: Array<{
+  id: LabMode;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: "motion", label: "Motion", icon: Activity },
+  { id: "growth", label: "Growth", icon: Sprout },
+  { id: "color", label: "Color", icon: Palette },
+];
+
+const PRIORITY: Record<LabMode, string[]> = {
+  motion: ["peak-speed", "peak-acceleration", "peak-momentum", "gravity", "bounce-count", "restitution", "median-speed"],
+  growth: ["growth-rate", "doubling-time", "area-change", "growth-r2", "area-rate", "area-r2"],
+  color: ["delta-e-max", "brightness-change", "hue-shift", "brightness-half-life"],
+};
+
+function clampRect(rect: Rect, width: number, height: number): Rect {
+  const x = Math.max(0, Math.min(rect.x, width - 3));
+  const y = Math.max(0, Math.min(rect.y, height - 3));
+  const w = Math.max(3, Math.min(rect.w, width - x));
+  const h = Math.max(3, Math.min(rect.h, height - y));
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    w: Math.round(w),
+    h: Math.round(h),
+  };
+}
+
+function metricValue(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return "—";
+  const magnitude = Math.abs(value);
+  if (magnitude >= 1000) return formatNumber(value, 0);
+  if (magnitude >= 100) return formatNumber(value, 1);
+  if (magnitude >= 10) return formatNumber(value, 2);
+  return formatNumber(value, 3);
+}
+
+function seriesColor(index: number): string {
+  return PALETTE[index % PALETTE.length];
+}
+
+export function VideoLab() {
+  const videoRef = React.useRef<HTMLVideoElement>(null);
+  const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const objectUrlRef = React.useRef<string | null>(null);
+  const startRef = React.useRef<Point | null>(null);
+  const movedRef = React.useRef(false);
+
+  const [file, setFile] = React.useState<File | null>(null);
+  const [uploadedVideoId, setUploadedVideoId] = React.useState<string | null>(null);
+  const [videoSrc, setVideoSrc] = React.useState<string | null>(null);
+  const [videoName, setVideoName] = React.useState("");
+  const [natural, setNatural] = React.useState<{ width: number; height: number } | null>(null);
+  const [selection, setSelection] = React.useState<Rect | null>(null);
+  const [draft, setDraft] = React.useState<Rect | null>(null);
+  const [dragActive, setDragActive] = React.useState(false);
+  const [mode, setMode] = React.useState<LabMode>("motion");
+  const [massKg, setMassKg] = React.useState("1");
+  const [pixelsPerMeter, setPixelsPerMeter] = React.useState("");
+  const [busyStage, setBusyStage] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [result, setResult] = React.useState<VideoLabResult | null>(null);
+  const [activeChart, setActiveChart] = React.useState("");
+  const [playing, setPlaying] = React.useState(false);
+  const [currentTime, setCurrentTime] = React.useState(0);
+  const [duration, setDuration] = React.useState(0);
+  const [recentVideos, setRecentVideos] = React.useState<VideoRecord[]>([]);
+
+  React.useEffect(() => {
+    return () => {
+      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api<{ videos: VideoRecord[] }>("/v1/videos", { query: { limit: 6 } })
+      .then((response) => {
+        if (!cancelled) setRecentVideos(response.videos ?? []);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!playing) return;
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      if (video) setCurrentTime(video.currentTime);
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, [playing]);
+
+  const clearAnalysis = () => {
+    setResult(null);
+    setError(null);
+    setBusyStage(null);
+  };
+
+  const resetVideo = () => {
+    const video = videoRef.current;
+    if (video) video.pause();
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    setFile(null);
+    setUploadedVideoId(null);
+    setVideoSrc(null);
+    setVideoName("");
+    setNatural(null);
+    setSelection(null);
+    setDraft(null);
+    setResult(null);
+    setError(null);
+    setBusyStage(null);
+    setActiveChart("");
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+  };
+
+  const chooseFile = (nextFile: File) => {
+    if (!/\.(mp4|m4v|mov|avi|mkv|webm|mpg|mpeg)$/i.test(nextFile.name) && !nextFile.type.startsWith("video/")) {
+      setError("Choose a video file.");
+      return;
+    }
+    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    const url = URL.createObjectURL(nextFile);
+    objectUrlRef.current = url;
+    setFile(nextFile);
+    setUploadedVideoId(null);
+    setVideoSrc(url);
+    setVideoName(nextFile.name);
+    setNatural(null);
+    setSelection(null);
+    setDraft(null);
+    setResult(null);
+    setError(null);
+    setBusyStage(null);
+    setActiveChart("");
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+  };
+
+  const chooseRecent = (video: VideoRecord) => {
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    setFile(null);
+    setUploadedVideoId(video.video_id);
+    setVideoSrc(apiUrl(`/v1/videos/${video.video_id}/file`));
+    setVideoName(video.original_filename || video.video_id);
+    setNatural(null);
+    setSelection(null);
+    setDraft(null);
+    setResult(null);
+    setError(null);
+    setBusyStage(null);
+    setActiveChart("");
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+  };
+
+  const naturalPoint = (event: React.PointerEvent<HTMLCanvasElement>): Point | null => {
+    const canvas = canvasRef.current;
+    if (!canvas || !natural) return null;
+    const bounds = canvas.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return null;
+    return {
+      x: Math.max(0, Math.min(natural.width, ((event.clientX - bounds.left) / bounds.width) * natural.width)),
+      y: Math.max(0, Math.min(natural.height, ((event.clientY - bounds.top) / bounds.height) * natural.height)),
+    };
+  };
+
+  const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const point = naturalPoint(event);
+    if (!point) return;
+    startRef.current = point;
+    movedRef.current = false;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDraft({ x: point.x, y: point.y, w: 0, h: 0 });
+    if (result) clearAnalysis();
+  };
+
+  const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const start = startRef.current;
+    if (!start || !natural) return;
+    const point = naturalPoint(event);
+    if (!point) return;
+    if (Math.hypot(point.x - start.x, point.y - start.y) > 2) movedRef.current = true;
+    setDraft(clampRect({
+      x: Math.min(start.x, point.x),
+      y: Math.min(start.y, point.y),
+      w: Math.abs(point.x - start.x),
+      h: Math.abs(point.y - start.y),
+    }, natural.width, natural.height));
+  };
+
+  const onPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const start = startRef.current;
+    if (!start || !natural) return;
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      // pointer capture may already be released
+    }
+    const point = naturalPoint(event) ?? start;
+    let next: Rect;
+    if (movedRef.current) {
+      next = clampRect({
+        x: Math.min(start.x, point.x),
+        y: Math.min(start.y, point.y),
+        w: Math.abs(point.x - start.x),
+        h: Math.abs(point.y - start.y),
+      }, natural.width, natural.height);
+    } else {
+      // A click selects a compact box around the clicked point.
+      const side = Math.max(20, Math.min(180, Math.round(0.12 * Math.min(natural.width, natural.height))));
+      next = clampRect({
+        x: start.x - side / 2,
+        y: start.y - side / 2,
+        w: side,
+        h: side,
+      }, natural.width, natural.height);
+    }
+    startRef.current = null;
+    movedRef.current = false;
+    setDraft(null);
+    setSelection(next);
+    clearAnalysis();
+  };
+
+  const onPointerCancel = () => {
+    startRef.current = null;
+    movedRef.current = false;
+    setDraft(null);
+  };
+
+  // Draw selection / trajectory / current object on the overlay canvas.
+  React.useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !natural) return;
+    canvas.width = natural.width;
+    canvas.height = natural.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const { width, height } = natural;
+    ctx.clearRect(0, 0, width, height);
+    const unit = Math.max(1.5, width / 520);
+
+    const box = draft ?? selection;
+    if (box) {
+      ctx.fillStyle = "rgba(2, 6, 23, 0.4)";
+      const x = box.x;
+      const y = box.y;
+      const w = box.w;
+      const h = box.h;
+      if (y > 0) ctx.fillRect(0, 0, width, y);
+      if (y + h < height) ctx.fillRect(0, y + h, width, height - (y + h));
+      if (x > 0) ctx.fillRect(0, y, x, h);
+      if (x + w < width) ctx.fillRect(x + w, y, width - (x + w), h);
+      if (w > 0 && h > 0) {
+        ctx.save();
+        ctx.strokeStyle = "#5eead4";
+        ctx.shadowColor = "rgba(94, 234, 212, 0.7)";
+        ctx.shadowBlur = unit * 5;
+        ctx.lineWidth = unit;
+        ctx.strokeRect(x, y, w, h);
+        ctx.restore();
+        const corner = Math.min(w, h, unit * 8);
+        ctx.strokeStyle = "#ccfbf1";
+        ctx.lineWidth = unit * 1.8;
+        for (const [cx, cy, dx, dy] of [
+          [x, y, 1, 1],
+          [x + w, y, -1, 1],
+          [x, y + h, 1, -1],
+          [x + w, y + h, -1, -1],
+        ] as Array<[number, number, number, number]>) {
+          ctx.beginPath();
+          ctx.moveTo(cx + dx * corner, cy);
+          ctx.lineTo(cx, cy);
+          ctx.lineTo(cx, cy + dy * corner);
+          ctx.stroke();
+        }
+      }
+    }
+
+    if (result && result.path.length > 1) {
+      const path = result.path;
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = unit * 1.3;
+      ctx.strokeStyle = "rgba(125, 211, 252, 0.35)";
+      ctx.beginPath();
+      path.forEach((point, index) => {
+        const px = point[1];
+        const py = point[2];
+        if (index === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(94, 234, 212, 0.95)";
+      ctx.shadowColor = "rgba(94, 234, 212, 0.6)";
+      ctx.shadowBlur = unit * 4;
+      ctx.beginPath();
+      let started = false;
+      for (const point of path) {
+        if (point[0] > currentTime + 0.06) break;
+        if (!started) {
+          ctx.moveTo(point[1], point[2]);
+          started = true;
+        } else {
+          ctx.lineTo(point[1], point[2]);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (result && result.boxes.length > 0) {
+      let nearest = result.boxes[0];
+      let bestDelta = Infinity;
+      for (const sample of result.boxes) {
+        const delta = Math.abs(sample[0] - currentTime);
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          nearest = sample;
+        }
+      }
+      const [, cx, cy, w, h] = nearest;
+      ctx.save();
+      ctx.strokeStyle = "rgba(125, 211, 252, 0.9)";
+      ctx.lineWidth = unit;
+      ctx.shadowColor = "rgba(125, 211, 252, 0.55)";
+      ctx.shadowBlur = unit * 3;
+      ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
+      ctx.fillStyle = "#7dd3fc";
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(3, unit * 2.4), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }, [natural, selection, draft, result, currentTime]);
+
+  const analyze = async () => {
+    if (!selection || !natural || !videoSrc) return;
+    const mass = massKg.trim() === "" ? 1 : Number(massKg);
+    if (!Number.isFinite(mass) || mass <= 0) {
+      setError("Mass must be a positive number.");
+      return;
+    }
+    let ppm: number | null = null;
+    if (pixelsPerMeter.trim()) {
+      ppm = Number(pixelsPerMeter);
+      if (!Number.isFinite(ppm) || ppm <= 0) {
+        setError("Scale must be a positive number (pixels per metre).");
+        return;
+      }
+    }
+    setError(null);
+    try {
+      let videoId = uploadedVideoId;
+      if (!videoId) {
+        if (!file) throw new Error("No video file available.");
+        setBusyStage("Uploading…");
+        const form = new FormData();
+        form.append("file", file);
+        const uploaded = await api<VideoRecord>("/v1/videos", { method: "POST", formData: form });
+        videoId = uploaded.video_id;
+        setUploadedVideoId(videoId);
+        setRecentVideos((current) => [uploaded, ...current.filter((item) => item.video_id !== videoId)].slice(0, 6));
+      }
+      setBusyStage("Tracking selection…");
+      const body: Record<string, unknown> = {
+        video_id: videoId,
+        bbox: [selection.x, selection.y, selection.w, selection.h],
+        mode,
+        mass_kg: mass,
+      };
+      if (ppm !== null) body.pixels_per_meter = ppm;
+      const response = await api<VideoLabResult>("/v1/lab/analyze", { method: "POST", body });
+      setResult(response);
+      setActiveChart(response.charts[0]?.id ?? "");
+      setBusyStage(null);
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.currentTime = 0;
+      }
+      setCurrentTime(0);
+    } catch (caught) {
+      setBusyStage(null);
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
+  const togglePlay = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      if (video.ended) video.currentTime = 0;
+      void video.play();
+    } else {
+      video.pause();
+    }
+  };
+
+  const orderedMeasurements = React.useMemo<LabMeasurement[]>(() => {
+    if (!result) return [];
+    const byId = new Map(result.measurements.map((item) => [item.id, item]));
+    const ordered: LabMeasurement[] = [];
+    for (const id of PRIORITY[result.mode]) {
+      const item = byId.get(id);
+      if (item && item.value !== null) ordered.push(item);
+    }
+    for (const item of result.measurements) {
+      if (item.value !== null && !ordered.some((existing) => existing.id === item.id)) ordered.push(item);
+    }
+    return ordered;
+  }, [result]);
+
+  const chartDefinition: LabChart | null = React.useMemo(() => {
+    if (!result) return null;
+    return result.charts.find((chart) => chart.id === activeChart) ?? result.charts[0] ?? null;
+  }, [result, activeChart]);
+
+  const chartSeries = React.useMemo<MotionSeries[]>(() => {
+    if (!result || !chartDefinition) return [];
+    const byId = new Map<string, LabSeries>(result.series.map((series) => [series.id, series]));
+    return chartDefinition.series_ids
+      .map((seriesId, index) => {
+        const series = byId.get(seriesId);
+        if (!series) return null;
+        return {
+          name: series.label,
+          color: seriesColor(index),
+          points: series.points.map(([x, y]) => ({ x, y })),
+        };
+      })
+      .filter((item): item is MotionSeries => item !== null);
+  }, [result, chartDefinition]);
+
+  const chartMarkers = React.useMemo(() => {
+    if (!chartDefinition?.markers) return undefined;
+    return chartDefinition.markers.map((x) => ({ x }));
+  }, [chartDefinition]);
+
+  const selectedMode = MODES.find((item) => item.id === mode) ?? MODES[0];
+  const SelectedModeIcon = selectedMode.icon;
+
+  return (
+    <div className="mx-auto w-full max-w-6xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="flex size-9 items-center justify-center rounded-xl bg-primary/12 text-primary ring-1 ring-primary/25">
+            <Film className="size-4.5" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight">Video Lab</h1>
+            <p className="text-[11px] text-muted-foreground">Upload · select · measure</p>
+          </div>
+        </div>
+        {videoSrc ? (
+          <Button variant="ghost" size="sm" onClick={resetVideo}>
+            <RotateCcw className="size-4" /> New video
+          </Button>
+        ) : null}
+      </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,.avi,.mkv,.mov,.m4v,.webm"
+        className="hidden"
+        onChange={(event) => {
+          const next = event.target.files?.[0];
+          if (next) chooseFile(next);
+          event.target.value = "";
+        }}
+      />
+
+      {!videoSrc ? (
+        <div
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragActive(false);
+            const next = event.dataTransfer.files?.[0];
+            if (next) chooseFile(next);
+          }}
+          className={cn(
+            "flex min-h-[420px] flex-col items-center justify-center rounded-3xl border border-dashed px-6 py-12 text-center transition-all",
+            dragActive
+              ? "border-primary bg-primary/10 shadow-[0_0_60px_-20px] shadow-primary/50"
+              : "border-border/80 bg-card/30 hover:border-primary/45",
+          )}
+        >
+          <div className="flex size-16 items-center justify-center rounded-2xl border bg-background/60 text-primary shadow-sm">
+            <Upload className="size-6" />
+          </div>
+          <h2 className="mt-5 text-xl font-medium tracking-tight">Drop a video</h2>
+          <p className="mt-1 text-xs text-muted-foreground">MP4 · MOV · WebM</p>
+          <Button className="mt-5" onClick={() => fileInputRef.current?.click()}>
+            <Upload className="size-4" /> Choose file
+          </Button>
+          {recentVideos.length > 0 ? (
+            <div className="mt-8 flex max-w-xl flex-wrap items-center justify-center gap-2">
+              <span className="text-[11px] text-muted-foreground">Recent</span>
+              {recentVideos.map((video) => (
+                <button
+                  key={video.video_id}
+                  type="button"
+                  onClick={() => chooseRecent(video)}
+                  className="max-w-[220px] truncate rounded-full border bg-background/50 px-3 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                >
+                  {video.original_filename || video.video_id}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {error ? (
+        <div className="flex items-start justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/8 px-4 py-3 text-xs text-destructive">
+          <span className="break-words">{error}</span>
+          <button type="button" onClick={() => setError(null)} className="shrink-0 opacity-70 hover:opacity-100">
+            ×
+          </button>
+        </div>
+      ) : null}
+
+      {videoSrc ? (
+        <div className="grid gap-5 lg:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.75fr)]">
+          <div className="space-y-3">
+            <div className="overflow-hidden rounded-2xl border bg-black/80 shadow-2xl shadow-black/30">
+              <div
+                className="relative w-full bg-black"
+                style={natural ? { aspectRatio: `${natural.width} / ${natural.height}` } : { minHeight: 320 }}
+              >
+                <video
+                  ref={videoRef}
+                  src={videoSrc}
+                  playsInline
+                  className="absolute inset-0 h-full w-full object-contain"
+                  onLoadedMetadata={(event) => {
+                    const target = event.currentTarget;
+                    if (target.videoWidth > 0 && target.videoHeight > 0) {
+                      setNatural({ width: target.videoWidth, height: target.videoHeight });
+                    }
+                    setDuration(Number.isFinite(target.duration) ? target.duration : 0);
+                  }}
+                  onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onEnded={() => setPlaying(false)}
+                  onError={() => setError("This browser could not decode that video.")}
+                />
+                <canvas
+                  ref={canvasRef}
+                  className="absolute inset-0 h-full w-full touch-none cursor-crosshair"
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerCancel={onPointerCancel}
+                />
+                {!selection && !draft ? (
+                  <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/65 px-3 py-1 text-[11px] text-white/85 backdrop-blur">
+                    Drag over the object
+                  </div>
+                ) : null}
+                <div className="pointer-events-none absolute left-3 top-3 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[10px] text-white/70 backdrop-blur">
+                  {videoName}
+                </div>
+              </div>
+              <div className="flex items-center gap-3 border-t border-border/70 px-3 py-2">
+                <Button size="icon" variant="ghost" className="size-8" onClick={togglePlay} aria-label="Play or pause">
+                  {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
+                </Button>
+                <span className="w-24 font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {currentTime.toFixed(2)} / {duration > 0 ? duration.toFixed(2) : "—"} s
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={duration > 0 ? duration : 0}
+                  step={0.01}
+                  value={Math.min(currentTime, duration || 0)}
+                  onChange={(event) => {
+                    const next = Number(event.target.value);
+                    const video = videoRef.current;
+                    if (video) video.currentTime = next;
+                    setCurrentTime(next);
+                  }}
+                  className="h-1 flex-1 cursor-pointer accent-[color:var(--primary)]"
+                  aria-label="Video time"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1 rounded-full border bg-background/40 px-2.5 py-1">
+                <SelectedModeIcon className="size-3 text-primary" />
+                {result ? result.mode : mode}
+              </span>
+              {selection ? (
+                <span className="font-mono">
+                  {selection.x},{selection.y} · {selection.w}×{selection.h}px
+                </span>
+              ) : null}
+              {result ? (
+                <Badge variant={result.tracking.status === "ok" ? "success" : "warning"}>
+                  {result.tracking.tracked_frame_count}/{result.tracking.frame_count} frames
+                </Badge>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div className="rounded-2xl border bg-card/45 p-4">
+              <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Mode</div>
+              <div className="mt-2.5 grid grid-cols-3 gap-2">
+                {MODES.map((item) => {
+                  const Icon = item.icon;
+                  const active = mode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setMode(item.id);
+                        clearAnalysis();
+                      }}
+                      className={cn(
+                        "flex flex-col items-center gap-1.5 rounded-xl border px-2 py-3 text-xs font-medium transition-all",
+                        active
+                          ? "border-primary/55 bg-primary/10 text-primary shadow-[0_0_24px_-12px] shadow-primary/70"
+                          : "border-transparent bg-background/35 text-muted-foreground hover:border-border hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="size-4" />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <details className="group mt-3 rounded-xl border border-border/70 bg-background/30">
+                <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
+                  <Ruler className="size-3.5" />
+                  Scale &amp; mass
+                  <ChevronDown className="ml-auto size-3.5 transition-transform group-open:rotate-180" />
+                </summary>
+                <div className="grid grid-cols-2 gap-2 border-t border-border/60 p-3">
+                  <label className="space-y-1">
+                    <span className="block text-[10px] uppercase tracking-wide text-muted-foreground">px / m</span>
+                    <input
+                      value={pixelsPerMeter}
+                      onChange={(event) => {
+                        setPixelsPerMeter(event.target.value);
+                        if (result) clearAnalysis();
+                      }}
+                      inputMode="decimal"
+                      placeholder="optional"
+                      className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs outline-none focus:border-primary/60"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted-foreground">
+                      <Weight className="size-3" /> mass kg
+                    </span>
+                    <input
+                      value={massKg}
+                      onChange={(event) => {
+                        setMassKg(event.target.value);
+                        if (result) clearAnalysis();
+                      }}
+                      inputMode="decimal"
+                      className="h-8 w-full rounded-lg border border-input bg-background/70 px-2 text-xs outline-none focus:border-primary/60"
+                    />
+                  </label>
+                </div>
+              </details>
+
+              <Button
+                className="mt-3 w-full shadow-[0_0_36px_-16px] shadow-primary/70"
+                size="lg"
+                onClick={() => void analyze()}
+                disabled={!selection || Boolean(busyStage)}
+              >
+                {busyStage ? (
+                  <>
+                    <Loader2 className="size-4 animate-spin" /> {busyStage}
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="size-4" /> {selection ? "Analyze selection" : "Select an object"}
+                  </>
+                )}
+              </Button>
+            </div>
+
+            {result ? (
+              <div className="rounded-2xl border bg-card/45 p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                    Readout
+                  </div>
+                  <Badge variant="outline">{result.mode}</Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {orderedMeasurements.slice(0, 6).map((measurement) => (
+                    <div
+                      key={measurement.id}
+                      className="rounded-xl border border-border/70 bg-background/45 p-3"
+                      title={measurement.note ?? undefined}
+                    >
+                      <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                        {measurement.label}
+                      </div>
+                      <div className="mt-0.5 break-words text-xl font-semibold tabular-nums leading-tight">
+                        {metricValue(measurement.value)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-muted-foreground">
+                        {measurement.unit}
+                        {measurement.uncertainty !== null ? ` · ±${metricValue(measurement.uncertainty)}` : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {orderedMeasurements.length > 6 ? (
+                  <details className="mt-3 text-[11px] text-muted-foreground">
+                    <summary className="cursor-pointer select-none">More values</summary>
+                    <div className="mt-2 space-y-1.5">
+                      {orderedMeasurements.slice(6).map((measurement) => (
+                        <div key={measurement.id} className="flex items-baseline justify-between gap-3">
+                          <span>{measurement.label}</span>
+                          <span className="font-mono tabular-nums text-foreground/90">
+                            {metricValue(measurement.value)} {measurement.unit}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                ) : null}
+                {orderedMeasurements.some((item) => item.note) ? (
+                  <div className="mt-2.5 space-y-1 text-[10px] leading-relaxed text-muted-foreground">
+                    {orderedMeasurements
+                      .filter((item) => item.note)
+                      .slice(0, 3)
+                      .map((item) => (
+                        <div key={item.id}>{item.note}</div>
+                      ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-border/70 bg-background/20 px-4 py-6 text-center text-xs text-muted-foreground">
+                {selection ? "Ready." : "Draw a box on the video."}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {result && result.charts.length > 0 ? (
+        <div className="rounded-2xl border bg-card/45 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {result.charts.map((chart) => (
+                <button
+                  key={chart.id}
+                  type="button"
+                  onClick={() => setActiveChart(chart.id)}
+                  className={cn(
+                    "rounded-full border px-3 py-1 text-xs transition-colors",
+                    chartDefinition?.id === chart.id
+                      ? "border-primary/50 bg-primary/12 text-primary"
+                      : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  )}
+                >
+                  {chart.label}
+                </button>
+              ))}
+            </div>
+            <span className="text-[10px] text-muted-foreground">
+              {result.source.width}×{result.source.height} · {result.source.fps ? formatNumber(result.source.fps, 2) : "—"} fps
+            </span>
+          </div>
+          {chartDefinition ? (
+            <MotionPlot
+              series={chartSeries}
+              xLabel={chartDefinition.x_label}
+              yLabel={chartDefinition.y_label}
+              markers={chartMarkers}
+              height={270}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {result ? (
+        <details className="rounded-2xl border bg-card/25 px-4 py-3 text-xs text-muted-foreground">
+          <summary className="cursor-pointer select-none">Method, limitations &amp; raw result</summary>
+          <div className="mt-3 grid gap-4 lg:grid-cols-2">
+            <div>
+              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-foreground/80">
+                Limitations
+              </div>
+              <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                {result.limitations.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+              {result.warnings.length > 0 ? (
+                <>
+                  <div className="mb-1.5 mt-3 text-[10px] font-semibold uppercase tracking-wide text-foreground/80">
+                    Warnings
+                  </div>
+                  <ul className="list-disc space-y-1 pl-4 leading-relaxed text-amber-300/90">
+                    {result.warnings.slice(0, 8).map((item, index) => (
+                      <li key={`${item}-${index}`}>{item}</li>
+                    ))}
+                  </ul>
+                </>
+              ) : null}
+            </div>
+            <pre className="scrollbar-thin max-h-72 overflow-auto rounded-xl border bg-background/60 p-3 font-mono text-[10px] leading-relaxed">
+              {JSON.stringify(result, null, 2)}
+            </pre>
+          </div>
+        </details>
+      ) : null}
+    </div>
+  );
+}

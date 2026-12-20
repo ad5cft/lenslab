@@ -28,27 +28,27 @@
 }
 
 .dark {
-  --background: oklch(0.155 0.018 264);
-  --foreground: oklch(0.955 0.008 250);
-  --card: oklch(0.19 0.02 264);
-  --card-foreground: oklch(0.955 0.008 250);
-  --popover: oklch(0.2 0.022 264);
-  --popover-foreground: oklch(0.955 0.008 250);
-  --primary: oklch(0.72 0.16 245);
-  --primary-foreground: oklch(0.14 0.02 264);
-  --secondary: oklch(0.24 0.022 264);
-  --secondary-foreground: oklch(0.94 0.008 250);
-  --muted: oklch(0.235 0.02 264);
-  --muted-foreground: oklch(0.7 0.02 258);
-  --accent: oklch(0.26 0.03 260);
-  --accent-foreground: oklch(0.96 0.008 250);
-  --destructive: oklch(0.62 0.2 22);
+  --background: oklch(0.125 0.014 265);
+  --foreground: oklch(0.965 0.004 250);
+  --card: oklch(0.175 0.018 265);
+  --card-foreground: oklch(0.965 0.004 250);
+  --popover: oklch(0.185 0.02 265);
+  --popover-foreground: oklch(0.965 0.004 250);
+  --primary: oklch(0.82 0.15 175);
+  --primary-foreground: oklch(0.12 0.02 265);
+  --secondary: oklch(0.22 0.02 265);
+  --secondary-foreground: oklch(0.94 0.006 250);
+  --muted: oklch(0.215 0.018 265);
+  --muted-foreground: oklch(0.68 0.02 255);
+  --accent: oklch(0.235 0.024 265);
+  --accent-foreground: oklch(0.97 0.004 250);
+  --destructive: oklch(0.66 0.2 22);
   --destructive-foreground: oklch(0.98 0.005 250);
-  --border: oklch(0.29 0.024 264);
-  --input: oklch(0.29 0.024 264);
-  --ring: oklch(0.72 0.16 245);
-  --success: oklch(0.72 0.15 158);
-  --warning: oklch(0.78 0.15 70);
+  --border: oklch(0.27 0.02 265);
+  --input: oklch(0.31 0.02 265);
+  --ring: oklch(0.82 0.15 175);
+  --success: oklch(0.79 0.15 158);
+  --warning: oklch(0.82 0.15 82);
 }
 
 @theme inline {
@@ -90,6 +90,10 @@
   }
   body {
     @apply bg-background text-foreground antialiased;
+    background-image:
+      radial-gradient(ellipse 80% 55% at 50% -22%, color-mix(in oklch, var(--primary) 11%, transparent), transparent 68%),
+      radial-gradient(ellipse 45% 40% at 100% 0%, color-mix(in oklch, #7dd3fc 7%, transparent), transparent 70%);
+    background-attachment: fixed;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
   ::selection {

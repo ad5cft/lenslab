@@ -258,6 +258,7 @@ def create_app(
         "pipeline_jobs_total": 0,
         "corrections_total": 0,
         "audio_uploads_total": 0,
+        "video_lab_analyses_total": 0,
         "domain_analyses_total": 0,
         "model_comparisons_total": 0,
         "experiment_plans_total": 0,
@@ -449,6 +450,9 @@ def create_app(
             "# HELP lenslab_pipeline_jobs_total Pipeline jobs created.",
             "# TYPE lenslab_pipeline_jobs_total counter",
             f"lenslab_pipeline_jobs_total {snapshot.get('pipeline_jobs_total', 0)}",
+            "# HELP lenslab_video_lab_analyses_total Video Lab selected-object analyses.",
+            "# TYPE lenslab_video_lab_analyses_total counter",
+            f"lenslab_video_lab_analyses_total {snapshot.get('video_lab_analyses_total', 0)}",
             "# HELP lenslab_domain_analyses_total Scientific domain analyses.",
             "# TYPE lenslab_domain_analyses_total counter",
             f"lenslab_domain_analyses_total {snapshot.get('domain_analyses_total', 0)}",
@@ -2026,6 +2030,123 @@ def create_app(
             ) from error
         increment_metric("experiment_validations_total")
         return report
+
+    # ------------------------------------------------------------------
+    # Video Lab: user-selected region -> motion / growth / colour science.
+    # ------------------------------------------------------------------
+    @app.post("/v1/lab/analyze")
+    def video_lab_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        from lenslab_pipeline.video_lab import analyze_video_lab
+        from lenslab_video import TrackingError
+
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "request body must be a JSON object"}},
+            )
+        analysis_id = validated_analysis_id(payload)
+        source = payload.get("input") if isinstance(payload.get("input"), dict) else payload
+        video_id = source.get("video_id")
+        if not video_id:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "video_id is required"}},
+            )
+        video_spec = {"type": "video", "video_id": str(video_id)}
+        if source.get("path"):
+            video_spec["path"] = source.get("path")
+        video_path = resolve_video_path_for_request(video_spec)
+        bbox_raw = source.get("bbox", payload.get("bbox"))
+        if not isinstance(bbox_raw, (list, tuple)) or len(bbox_raw) != 4:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "bbox must be [x, y, width, height]"}},
+            )
+        try:
+            bbox = tuple(int(round(float(value))) for value in bbox_raw)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "bbox values must be numeric"}},
+            ) from error
+        if any(value < 0 for value in bbox[:2]) or bbox[2] < 3 or bbox[3] < 3:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "bbox requires non-negative x/y and width/height of at least 3 px",
+                    }
+                },
+            )
+        mode = str(source.get("mode", payload.get("mode", "motion"))).strip().lower()
+        if mode not in ("motion", "growth", "color"):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "invalid_request", "message": "mode must be motion, growth, or color"}},
+            )
+        mass_raw = source.get("mass_kg", payload.get("mass_kg"))
+        mass_kg: float | None = None
+        if mass_raw is not None:
+            try:
+                mass_kg = float(mass_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "mass_kg must be a number"}},
+                ) from error
+            if not math.isfinite(mass_kg) or mass_kg <= 0.0:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "mass_kg must be positive"}},
+                )
+        calibration_raw = source.get("calibration", payload.get("calibration"))
+        pixels_per_meter_raw = source.get("pixels_per_meter", payload.get("pixels_per_meter"))
+        calibration: dict[str, float] | None = None
+        if pixels_per_meter_raw is not None:
+            try:
+                pixels_per_meter = float(pixels_per_meter_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "pixels_per_meter must be a number"}},
+                ) from error
+            if not math.isfinite(pixels_per_meter) or pixels_per_meter <= 0.0:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "pixels_per_meter must be positive"}},
+                )
+            calibration = {
+                "reference_px": pixels_per_meter,
+                "reference_m": 1.0,
+                "origin_x": 0.0,
+                "origin_y": 0.0,
+            }
+        if calibration_raw is not None:
+            try:
+                calibration = _validate_calibration(calibration_raw)
+            except KernelError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": str(error)}},
+                ) from error
+        try:
+            result = analyze_video_lab(
+                video_path,
+                bbox,  # type: ignore[arg-type]
+                mode=mode,
+                analysis_id=analysis_id,
+                video_id=str(video_id),
+                calibration=calibration,
+                mass_kg=mass_kg,
+            )
+        except (TrackingError, VideoProbeError, KernelError, DomainError, ValueError, OSError) as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": {"code": "video_lab_error", "message": str(error)}},
+            ) from error
+        increment_metric("video_lab_analyses_total")
+        return result
 
     # ------------------------------------------------------------------
     # Scientific domain modules (chemistry, biology, physics, astronomy,

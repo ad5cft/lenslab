@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Domains-7%20scientific%20modules-ff6b6b?style=flat-square" alt="7 scientific domain modules">
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/Python%20tests-140%20passing-2ea44f?style=flat-square" alt="Python tests">
+  <img src="https://img.shields.io/badge/Python%20tests-172%20passing-2ea44f?style=flat-square" alt="Python tests">
   <img src="https://img.shields.io/badge/Real%20data-33%2F33%20checks-2ea44f?style=flat-square" alt="Real data validation">
   <img src="https://img.shields.io/badge/Rust%20tests-53%20passing-2ea44f?style=flat-square" alt="Rust tests">
   <img src="https://img.shields.io/badge/Rendered%20GT%20bench-12%2F12-2ea44f?style=flat-square" alt="Rendered benchmark">
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 7 scientific domain modules plus mechanics, 140 Python tests, 53 Rust kernel tests, 12/12 rendered ground-truth checks, 9/9 real clip smoke checks, V3 versioned contracts">
+  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 7 scientific domain modules plus mechanics, 172 Python tests, 53 Rust kernel tests, 12/12 rendered ground-truth checks, 9/9 real clip smoke checks, V3 versioned contracts">
 </p>
 
 <p align="center">
@@ -69,6 +69,13 @@ Worse, most systems blur what was **observed** with what was **inferred**, and q
 ```text
 Reality → Observations → Evidence-linked World Models → Verifiable Knowledge
 ```
+
+### Explain it simply
+
+1. **Watch something.** Upload a video of a bouncing ball, a leaf growing, or a colour changing (or paste a scientific dataset such as a spectrum).
+2. **Tell LensLab what to look at.** Draw a box around the ball/leaf/region, or choose a domain dataset.
+3. **Get structured science.** LensLab tracks or parses the observations and returns numbers with units, method, graphs and limitations — e.g. peak speed, acceleration, momentum, gravity, bounces; area growth rate and doubling time; colour change ΔE; or spectral peaks.
+4. **Keep it honest.** If a scale or mass is missing, units stay in pixels; if the data cannot identify a quantity, the result says `indeterminate`/not quantified instead of inventing a number. Every claim links back to the frames or data rows that produced it.
 
 Design principles:
 
@@ -192,11 +199,31 @@ npm run dev    # http://localhost:3000
 
 The console defaults to `NEXT_PUBLIC_LENSLAB_API_URL` or `http://localhost:8000`;
 the API base URL and optional `X-API-Key` can also be changed at runtime under
-**Connection settings** in the sidebar. Routes: `/` (health/metrics/catalog/API
-index), `/analysis` (sync analyses, jobs, pipeline), `/domains`, `/media`
-(video/audio/alignment), `/worlds` (revisions, corrections, entities, advice),
-and `/tools` (model comparison, uncertainty propagation, experiment planning).
+**Connection settings** in the sidebar. The root route `/` (and `/lab`) is the
+Video Lab: upload a clip, drag a box around a ball/leaf/colour patch, choose
+Motion / Growth / Color, and read the derived measurements and graphs. Other
+routes: `/domains` (sample-enabled cross-domain lab), `/overview` (API status
+and endpoint index), `/analysis`, `/media`, `/worlds`, and `/tools`.
 See [`frontend/README.md`](frontend/README.md). Requires Node.js 20+.
+
+### Video Lab API example
+
+Upload a video, then analyse a user-selected box in one request:
+
+```sh
+VIDEO_ID=$(curl -s -F "file=@clip.mp4" http://localhost:8000/v1/videos \
+  | python -c "import sys,json; print(json.load(sys.stdin)['video_id'])")
+
+curl -s -X POST http://localhost:8000/v1/lab/analyze \
+  -H 'content-type: application/json' \
+  -d "{\"video_id\":\"$VIDEO_ID\",\"bbox\":[616,285,76,72],\"mode\":\"motion\",\"mass_kg\":0.45}"
+```
+
+Supported modes: `motion` (velocity, acceleration, momentum, bounces, fitted
+gravity), `growth` (segmented area, growth rate, doubling time), and `color`
+(RGB/HSV/Lab kinetics, colour change ΔE). Add `pixels_per_meter` (or a
+`calibration` object) to convert pixel-space quantities into SI units; without
+it every speed/acceleration/momentum unit explicitly remains in pixels.
 
 If the console shows "Could not reach LensLab at http://localhost:8000", the API
 is not running or the configured base URL is wrong; start it with `lenslab-api`
@@ -285,7 +312,7 @@ Observation/calibration/recompute corrections rerun the measurement kernel from 
 
 | Suite | Result | What it covers |
 | --- | --- | --- |
-| Python test suite | **140 passing** | API contract/security, domains, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
+| Python test suite | **172 passing** | API contract/security, domains, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, Video Lab growth/motion/colour, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
 | Real-data validation | **33/33 checks across 9 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, NOAA Mauna Loa CO₂, BlueBrain eFEL neuron traces, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
 | Reference console | **typecheck + build clean** | Next.js 16 App Router, 7 routes, runtime API base/key settings, shadcn/ui-style components |
 | Rust kernel tests | **53 passing** | OLS/Student-t CIs, bounce detection, reflection, calibration, validation, JSON codec, CLI round-trips |

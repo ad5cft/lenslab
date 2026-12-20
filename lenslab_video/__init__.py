@@ -3,6 +3,7 @@
 from .audio import AudioError, probe_wav, wav_envelope
 from .bright_blob import track_bright_blob
 from .motion import CameraStabilizer, track_motion_blobs
+from .region_tracker import RegionSample, RegionTrackResult, track_selected_region
 from .multi import (
     MultiTrackResult,
     track_blobs,
@@ -37,6 +38,9 @@ __all__ = [
     "mask_logits_to_point",
     "probe_wav",
     "wav_envelope",
+    "RegionSample",
+    "RegionTrackResult",
+    "track_selected_region",
     "opencv_tracker_available",
     "source_timing_from_points",
     "timestamp_basis_is_valid",

@@ -9,11 +9,11 @@ are stated explicitly rather than hidden.
 
 | Check | Result |
 | --- | --- |
-| Python test suite (`pytest -q`, `unittest discover`) | **140 passing** |
+| Python test suite (`pytest -q`, `unittest discover`) | **172 passing** |
 | Rust kernel tests | **53 passing** |
 | Validation corpus (`lenslab-validate-corpus`) | **8/8 checks across 13 cases** |
 | Real-data validation (`lenslab-validate-real`) | **33/33 checks across 9 domains** |
-| Reference console (`frontend`, `npm run typecheck` / `npm run build`) | **clean, 7 static routes** |
+| Reference console (`frontend`, `npm run typecheck` / `npm run build`) | **clean production build** |
 | Cross-modal fusion experiment (`lenslab-validate-fusion`) | **3/3 checks** (video-only 0.0250 s → fused 0.0000 s mean abs error; 2 conflicts exposed) |
 | Experiment-planning validation (`lenslab-validate-experiments`) | **6/6 checks** (planned designs beat random sampling) |
 | Rendered ground-truth benchmark | **12/12 checks** |

@@ -9,12 +9,24 @@ response payloads for engineers building on the API.
 
 | Route | Purpose |
 | --- | --- |
-| `/` | Health, readiness, metrics probes, stored worlds, domain catalog, and the full API endpoint list. |
+| `/` and `/lab` | **Video Lab**: upload/drop a video, draw a selection box on the object, choose Motion / Growth / Color, inspect metrics, graphs, video overlay and raw result. |
+| `/domains` | Sample-enabled lab for the seven scientific domain modules (chemistry, biology, physics, astronomy, materials, earth, neuroscience) with live measurements and charts. |
+| `/overview` | API status, probes, metrics, domains and endpoint index. |
 | `/analysis` | Sync analyses (`POST /v1/analyses`), async analysis jobs, video pipeline, pipeline jobs and artifacts. |
-| `/domains` | Catalog and dispatch for the seven scientific domain modules with preloaded sample data. |
 | `/media` | Video upload/list/stream, WAV audio upload/envelope, channel align/fuse, envelope plot. |
 | `/worlds` | World import/list/delete, immutable revisions, graph, corrections, query, entity resolution and catalog CRUD, advice, uncertainty budget. |
 | `/tools` | Model comparison, uncertainty propagation, advice, experiment planning (parameter estimation, model discrimination, uncertainty drivers), prospective validation, world view. |
+
+## Video Lab flow
+
+1. Drop a video or choose a recent upload.
+2. Drag a box (or click) on the first frame over the ball, leaf or coloured region.
+3. Pick a mode:
+   - **Motion** — local-quadratic velocity/acceleration, momentum (mass input), bounces, fitted gravity and restitution.
+   - **Growth** — Lab-space foreground segmentation area over time, exponential growth rate and doubling time through the biology domain.
+   - **Color** — RGB/HSV/Lab colour channels, ΔE colour change, hue/brightness kinetics.
+4. Optionally open **Scale & mass** to enter `px/m` and `kg`; without a scale, units stay explicitly in pixels.
+5. Press **Analyze selection**. The video overlay shows the trajectory/box; the readout, graphs and raw JSON update from `POST /v1/lab/analyze`.
 
 ## Configuration
 

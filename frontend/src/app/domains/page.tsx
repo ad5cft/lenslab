@@ -1,429 +1,391 @@
 "use client";
 
 import * as React from "react";
-import { BookOpen, FlaskConical, Play, RefreshCw } from "lucide-react";
+import {
+  Atom,
+  Beaker,
+  BrainCircuit,
+  ChevronDown,
+  Dna,
+  FlaskConical,
+  Globe2,
+  Layers,
+  Play,
+  RefreshCw,
+  Telescope,
+} from "lucide-react";
 import { api } from "@/lib/api";
-import { useAsync, parseJsonObject } from "@/lib/hooks";
 import { DOMAIN_SAMPLES } from "@/lib/samples";
-import type { DomainResult, DomainSpec } from "@/lib/types";
-import { PageHeader } from "@/components/app-shell";
-import { ErrorNotice } from "@/components/api-feedback";
-import { JsonBlock } from "@/components/json-block";
-import { ResultExplorer } from "@/components/result-explorer";
+import type { DomainResult, DomainSpec, Measurement } from "@/lib/types";
+import { MotionPlot, type MotionSeries } from "@/components/motion-plot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
+import { cn, formatNumber } from "@/lib/utils";
+
+interface DomainMeta {
+  id: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}
+
+const DOMAIN_META: DomainMeta[] = [
+  { id: "chemistry", label: "Chemistry", icon: Beaker },
+  { id: "biology", label: "Biology", icon: Dna },
+  { id: "physics", label: "Physics", icon: Atom },
+  { id: "astronomy", label: "Astronomy", icon: Telescope },
+  { id: "materials", label: "Materials", icon: Layers },
+  { id: "earth", label: "Earth", icon: Globe2 },
+  { id: "neuroscience", label: "Neuroscience", icon: BrainCircuit },
+];
+
+function parseSampleSeries(csv: string): Array<{ x: number; y: number }> {
+  const points: Array<{ x: number; y: number }> = [];
+  const lines = csv.trim().split(/\r?\n/);
+  for (let index = 1; index < lines.length; index += 1) {
+    const cells = lines[index].split(/[,;\t]/).map((cell) => cell.trim());
+    if (cells.length < 2) continue;
+    const x = Number(cells[0]);
+    const y = Number(cells[1]);
+    if (Number.isFinite(x) && Number.isFinite(y)) points.push({ x, y });
+  }
+  return points;
+}
+
+function humanize(value: string): string {
+  const text = value.replace(/[-_]+/g, " ").trim();
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function measurementValue(measurement: Measurement): string {
+  const raw = Array.isArray(measurement.value) ? measurement.value[0] : measurement.value;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return "—";
+  const magnitude = Math.abs(raw);
+  if (magnitude >= 100000 || (magnitude > 0 && magnitude < 0.001)) return raw.toExponential(2);
+  return formatNumber(raw, magnitude >= 100 ? 1 : magnitude >= 1 ? 3 : 4);
+}
 
 export default function DomainsPage() {
-  const [domains, setDomains] = React.useState<DomainSpec[]>([]);
-  const [loadingDomains, setLoadingDomains] = React.useState(true);
-  const [loadError, setLoadError] = React.useState<string | null>(null);
   const [domain, setDomain] = React.useState("chemistry");
   const [operation, setOperation] = React.useState("spectrum");
-  const [inputMode, setInputMode] = React.useState<"csv" | "series">("csv");
+  const [catalog, setCatalog] = React.useState<DomainSpec[]>([]);
   const [csvText, setCsvText] = React.useState("");
-  const [xText, setXText] = React.useState("[]");
-  const [yText, setYText] = React.useState("[]");
   const [parametersText, setParametersText] = React.useState("{}");
-  const [analysisId, setAnalysisId] = React.useState("");
-  const [formError, setFormError] = React.useState<string | null>(null);
-  const [domainSpec, setDomainSpec] = React.useState<DomainSpec | null>(null);
-  const [domainSpecError, setDomainSpecError] = React.useState<string | null>(null);
-  const action = useAsync<DomainResult>();
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const [result, setResult] = React.useState<DomainResult | null>(null);
 
-  const fetchDomains = React.useCallback(async () => {
-    setLoadingDomains(true);
-    setLoadError(null);
-    try {
-      const response = await api<{ domains: DomainSpec[] }>("/v1/domains");
-      setDomains(response.domains);
-      if (response.domains.length && !response.domains.some((entry) => entry.domain === domain)) {
-        setDomain(response.domains[0].domain);
-        setOperation(response.domains[0].operations[0]?.operation ?? "");
-      }
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setLoadingDomains(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  const samples = DOMAIN_SAMPLES[domain] ?? {};
+  const operations = React.useMemo(() => Object.keys(samples), [samples]);
+
+  React.useEffect(() => {
+    api<{ domains: DomainSpec[] }>("/v1/domains")
+      .then((response) => setCatalog(response.domains ?? []))
+      .catch(() => undefined);
+  }, []);
+
+  const loadSample = React.useCallback((nextDomain: string, nextOperation: string) => {
+    const sample = DOMAIN_SAMPLES[nextDomain]?.[nextOperation];
+    setCsvText(sample?.csv ?? "");
+    setParametersText(JSON.stringify(sample?.parameters ?? {}, null, 2));
+    setResult(null);
+    setError(null);
   }, []);
 
   React.useEffect(() => {
-    void fetchDomains();
-  }, [fetchDomains]);
-
-  const currentDomain = React.useMemo(
-    () => domains.find((entry) => entry.domain === domain) ?? null,
-    [domains, domain],
-  );
-  const currentOperation = React.useMemo(
-    () => currentDomain?.operations.find((entry) => entry.operation === operation) ?? null,
-    [currentDomain, operation],
-  );
-
-  const loadSample = React.useCallback((domainName: string, operationName: string) => {
-    const sample = DOMAIN_SAMPLES[domainName]?.[operationName];
-    if (sample) {
-      setCsvText(sample.csv);
-      setParametersText(JSON.stringify(sample.parameters, null, 2));
-      setInputMode("csv");
-      const lines = sample.csv.trim().split("\n");
-      if (lines.length > 1) {
-        const xs: number[] = [];
-        const ys: number[] = [];
-        for (const line of lines.slice(1)) {
-          const [left, right] = line.split(",");
-          const x = Number(left);
-          const y = Number(right);
-          if (Number.isFinite(x) && Number.isFinite(y)) {
-            xs.push(x);
-            ys.push(y);
-          }
-        }
-        if (xs.length) {
-          setXText(JSON.stringify(xs));
-          setYText(JSON.stringify(ys));
-        }
-      }
-    } else {
-      setCsvText("");
-      setParametersText("{}");
-      setXText("[]");
-      setYText("[]");
-    }
-  }, []);
-
-  React.useEffect(() => {
-    if (!domain || !operation) return;
     loadSample(domain, operation);
-    setDomainSpec(null);
-    setDomainSpecError(null);
-    let cancelled = false;
-    api<DomainSpec>(`/v1/domains/${domain}`)
-      .then((value) => {
-        if (!cancelled) setDomainSpec(value);
-      })
-      .catch((error) => {
-        if (!cancelled) setDomainSpecError(error instanceof Error ? error.message : String(error));
-      });
-    return () => {
-      cancelled = true;
-    };
   }, [domain, operation, loadSample]);
+
+  const preview = React.useMemo(() => {
+    const points = parseSampleSeries(csvText);
+    return points;
+  }, [csvText]);
+
+  const previewLabels = React.useMemo(() => {
+    const header = (csvText.trim().split(/\r?\n/)[0] ?? "").split(/[,;\t]/).map((cell) => cell.trim());
+    return {
+      xLabel: header[0] || "x",
+      yLabel: header[1] || "y",
+    };
+  }, [csvText]);
+
+  const previewSeries = React.useMemo<MotionSeries[]>(() => {
+    if (preview.length < 2) return [];
+    return [{ name: `${domain}.${operation}`, color: "#5eead4", points: preview }];
+  }, [preview, domain, operation]);
 
   const selectDomain = (nextDomain: string) => {
     setDomain(nextDomain);
-    const entry = domains.find((item) => item.domain === nextDomain);
-    setOperation(entry?.operations[0]?.operation ?? "");
-    setFormError(null);
-    action.clear();
+    const nextOperations = Object.keys(DOMAIN_SAMPLES[nextDomain] ?? {});
+    setOperation(nextOperations[0] ?? "");
   };
 
   const run = async () => {
-    if (!currentOperation?.dispatchable) return;
-    const parsedParams = parseJsonObject(parametersText, "parameters");
-    if (parsedParams.error) {
-      setFormError(parsedParams.error);
+    let parameters: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(parametersText || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("parameters must be a JSON object");
+      parameters = parsed as Record<string, unknown>;
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
       return;
     }
-    let input: Record<string, unknown>;
-    if (inputMode === "csv") {
-      if (!csvText.trim()) {
-        setFormError("CSV text is required");
-        return;
-      }
-      input = { type: "csv", csv_text: csvText };
-    } else {
-      let xs: unknown;
-      let ys: unknown;
-      try {
-        xs = JSON.parse(xText);
-        ys = JSON.parse(yText);
-      } catch (error) {
-        setFormError(`series arrays must be valid JSON: ${error instanceof Error ? error.message : String(error)}`);
-        return;
-      }
-      if (!Array.isArray(xs) || !Array.isArray(ys)) {
-        setFormError("x and y must both be JSON arrays of numbers");
-        return;
-      }
-      input = { type: "series", x: xs, y: ys };
+    if (!csvText.trim()) {
+      setError("Data is empty.");
+      return;
     }
-    const payload: Record<string, unknown> = { input, parameters: parsedParams.value ?? {} };
-    if (analysisId.trim()) payload.analysis_id = analysisId.trim();
-    setFormError(null);
-    await action.execute(() => api<DomainResult>(`/v1/domains/${domain}/${operation}`, { body: payload }));
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await api<DomainResult>(`/v1/domains/${domain}/${operation}`, {
+        method: "POST",
+        body: {
+          analysis_id: `ui-${domain}-${operation}`,
+          input: { type: "csv", csv_text: csvText },
+          parameters,
+        },
+      });
+      setResult(response);
+    } catch (caught) {
+      setResult(null);
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setLoading(false);
+    }
   };
 
+  const resultSeries = React.useMemo<MotionSeries[]>(() => {
+    if (!result) return [];
+    const points = (result.observations ?? [])
+      .map((observation) => ({ x: Number(observation.x), y: Number(observation.y) }))
+      .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
+    if (points.length < 2) return [];
+    return [{ name: `${domain}.${operation}`, color: "#7dd3fc", points }];
+  }, [result, domain, operation]);
+
+  const activeMeta = DOMAIN_META.find((item) => item.id === domain) ?? DOMAIN_META[0];
+  const ActiveIcon = activeMeta.icon;
+  const catalogDomain = catalog.find((item) => item.domain === domain);
+  const catalogOperation = catalogDomain?.operations.find((item) => item.operation === operation);
+
   return (
-    <div>
-      <PageHeader
-        title="Scientific domains"
-        description="Each module returns evidence-linked measurements with units, uncertainty intervals, assumptions, and limitations. CSV, series, or confined path inputs are accepted."
-        icon={FlaskConical}
-      >
-        <Button variant="outline" size="sm" onClick={() => void fetchDomains()} disabled={loadingDomains}>
-          <RefreshCw className={loadingDomains ? "size-4 animate-spin" : "size-4"} /> Refresh catalog
+    <div className="mx-auto w-full max-w-6xl space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="flex size-9 items-center justify-center rounded-xl bg-primary/12 text-primary ring-1 ring-primary/25">
+            <FlaskConical className="size-4.5" />
+          </div>
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight">Domains</h1>
+            <p className="text-[11px] text-muted-foreground">One contract, seven sciences.</p>
+          </div>
+        </div>
+        <Button variant="ghost" size="sm" onClick={() => loadSample(domain, operation)}>
+          <RefreshCw className="size-4" /> Reset sample
         </Button>
-      </PageHeader>
+      </div>
 
-      <ErrorNotice message={loadError} className="mb-4" />
-
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
-        <div className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Domain & operation</CardTitle>
-              <CardDescription>GET /v1/domains and GET /v1/domains/&#123;domain&#125;</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label>domain</Label>
-                  {/* A <select> whose value matches no option renders blank, so
-                      give the empty/loading states an explicit placeholder. */}
-                  <Select
-                    value={domains.length > 0 ? domain : ""}
-                    onChange={(event) => selectDomain(event.target.value)}
-                  >
-                    {domains.length === 0 && (
-                      <option value="" disabled>
-                        {loadingDomains ? "Loading domains…" : "No domains available"}
-                      </option>
-                    )}
-                    {domains.map((entry) => (
-                      <option key={entry.domain} value={entry.domain}>{entry.domain}</option>
-                    ))}
-                  </Select>
-                </div>
-                <div className="space-y-1.5">
-                  <Label>operation</Label>
-                  <Select
-                    value={currentDomain && currentDomain.operations.length > 0 ? operation : ""}
-                    onChange={(event) => {
-                      setOperation(event.target.value);
-                      action.clear();
-                      setFormError(null);
-                    }}
-                  >
-                    {(!currentDomain || currentDomain.operations.length === 0) && (
-                      <option value="" disabled>
-                        {loadingDomains ? "Loading…" : "No operations"}
-                      </option>
-                    )}
-                    {currentDomain?.operations.map((entry) => (
-                      <option key={entry.operation} value={entry.operation}>
-                        {entry.operation}{entry.dispatchable ? "" : " (API elsewhere)"}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {domains.flatMap((entry) =>
-                  entry.operations.map((item) => (
-                    <button
-                      key={`${entry.domain}.${item.operation}`}
-                      type="button"
-                      onClick={() => {
-                        setDomain(entry.domain);
-                        setOperation(item.operation);
-                        action.clear();
-                        setFormError(null);
-                      }}
-                      className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
-                        entry.domain === domain && item.operation === operation
-                          ? "border-primary/40 bg-primary/15 text-primary"
-                          : "text-muted-foreground hover:bg-muted"
-                      } ${item.dispatchable ? "" : "line-through opacity-70"}`}
-                    >
-                      {entry.domain}.{item.operation}
-                    </button>
-                  )),
-                )}
-              </div>
-
-              <div className="rounded-lg border bg-background/60 p-3 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge
-                    variant={
-                      currentOperation ? (currentOperation.dispatchable ? "success" : "warning") : "muted"
-                    }
-                  >
-                    {!currentOperation
-                      ? loadingDomains
-                        ? "loading…"
-                        : "no operation"
-                      : currentOperation.dispatchable
-                        ? "dispatchable"
-                        : "served by analysis API"}
-                  </Badge>
-                  <span className="font-mono text-muted-foreground">
-                    POST /v1/domains/{domain}/{operation}
-                  </span>
-                </div>
-                <p className="mt-2 leading-relaxed text-muted-foreground">
-                  {currentOperation?.description ?? "Select an operation."}
-                </p>
-                <p className="mt-2 font-mono text-[11px] break-words text-muted-foreground">
-                  inputs: {currentOperation?.input_columns ?? "—"}
-                </p>
-                {currentOperation?.api && (
-                  <p className="mt-1 font-mono text-[11px] text-primary">
-                    use instead: {currentOperation.api.join(", ")}
-                  </p>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-
-          {currentOperation ? (
-            currentOperation.dispatchable ? (
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">Request</CardTitle>
-                <CardDescription>Sample data is preloaded where available; every field is editable.</CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="flex flex-wrap items-end gap-3">
-                  <div className="space-y-1.5">
-                    <Label>input mode</Label>
-                    <Select value={inputMode} onChange={(event) => setInputMode(event.target.value as "csv" | "series")} className="w-36">
-                      <option value="csv">csv</option>
-                      <option value="series">series</option>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>analysis_id</Label>
-                    <Input value={analysisId} onChange={(event) => setAnalysisId(event.target.value)} placeholder="auto" className="w-48" />
-                  </div>
-                  <Button variant="outline" size="sm" onClick={() => loadSample(domain, operation)}>
-                    Reset to sample
-                  </Button>
-                </div>
-
-                {inputMode === "csv" ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="domain-csv">csv_text</Label>
-                    <Textarea
-                      id="domain-csv"
-                      value={csvText}
-                      onChange={(event) => setCsvText(event.target.value)}
-                      className="min-h-[180px] text-xs"
-                      spellCheck={false}
-                    />
-                  </div>
-                ) : (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label>x array</Label>
-                      <Textarea value={xText} onChange={(event) => setXText(event.target.value)} className="min-h-[140px] text-xs" />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label>y array</Label>
-                      <Textarea value={yText} onChange={(event) => setYText(event.target.value)} className="min-h-[140px] text-xs" />
-                    </div>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="domain-params">parameters (JSON object)</Label>
-                  <Textarea
-                    id="domain-params"
-                    value={parametersText}
-                    onChange={(event) => setParametersText(event.target.value)}
-                    className="min-h-[110px] text-xs"
-                    spellCheck={false}
-                  />
-                </div>
-
-                <ErrorNotice message={formError ?? action.error} />
-                <Button onClick={() => void run()} disabled={action.loading}>
-                  <Play className="size-4" />
-                  {action.loading ? "Analyzing…" : `POST /v1/domains/${domain}/${operation}`}
-                </Button>
-              </CardContent>
-            </Card>
-          ) : (
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <BookOpen className="size-4" /> Mechanics guidance
-                </CardTitle>
-                <CardDescription>Video-based mechanics is served by the existing analysis/pipeline endpoints.</CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-2 text-sm">
-                <p className="text-muted-foreground">
-                  Use <span className="font-mono text-xs">POST /v1/analyses</span> with CSV, observations, or an uploaded video, or
-                  run <span className="font-mono text-xs">POST /v1/pipeline</span> for tracking plus derived mechanics. Both are
-                  available in the Analysis page.
-                </p>
-                <Button asChild variant="outline" size="sm">
-                  <a href="/analysis">Open analysis workspace</a>
-                </Button>
-              </CardContent>
-            </Card>
-          )
-          ) : (
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">
-                  {loadingDomains ? "Loading the domain catalog…" : "No operation selected"}
-                </CardTitle>
-                <CardDescription>
-                  {loadingDomains
-                    ? "Fetching GET /v1/domains from the API."
-                    : loadError
-                      ? "The catalog could not be loaded — fix the connection above, then press Refresh catalog."
-                      : "Choose a domain and operation above to build a request."}
-                </CardDescription>
-              </CardHeader>
-            </Card>
-          )}
-
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Domain specification payload</CardTitle>
-              <CardDescription>GET /v1/domains/{domain}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {domainSpecError ? (
-                <ErrorNotice message={domainSpecError} />
-              ) : domainSpec ? (
-                <JsonBlock value={domainSpec} maxHeight="18rem" filename={`domain-${domain}.json`} />
-              ) : (
-                <p className="text-xs text-muted-foreground">Loading…</p>
+      <div className="flex flex-wrap gap-1.5">
+        {DOMAIN_META.map((item) => {
+          const Icon = item.icon;
+          const active = domain === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => selectDomain(item.id)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors",
+                active
+                  ? "border-primary/50 bg-primary/12 text-primary"
+                  : "border-border/70 bg-card/30 text-muted-foreground hover:text-foreground",
               )}
-            </CardContent>
-          </Card>
+            >
+              <Icon className="size-3.5" />
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {operations.length > 1 ? (
+        <div className="flex flex-wrap gap-1.5">
+          {operations.map((item) => (
+            <button
+              key={item}
+              type="button"
+              onClick={() => setOperation(item)}
+              className={cn(
+                "rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                operation === item
+                  ? "border-primary/40 bg-primary/10 text-primary"
+                  : "border-transparent bg-background/30 text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {item}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {error ? (
+        <div className="rounded-xl border border-destructive/35 bg-destructive/8 px-4 py-3 text-xs text-destructive">
+          {error}
+        </div>
+      ) : null}
+
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        <div className="space-y-3">
+          <div className="rounded-2xl border bg-card/45 p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <ActiveIcon className="size-4 text-primary" />
+                <span className="capitalize">{domain}</span>
+                <span className="text-muted-foreground">/</span>
+                <span className="font-mono text-xs text-muted-foreground">{operation}</span>
+              </div>
+              <Badge variant={catalogOperation ? (catalogOperation.dispatchable ? "success" : "warning") : "muted"}>
+                {catalogOperation ? (catalogOperation.dispatchable ? "ready" : "API") : "sample"}
+              </Badge>
+            </div>
+            <MotionPlot
+              series={previewSeries}
+              xLabel={previewLabels.xLabel}
+              yLabel={previewLabels.yLabel}
+              height={240}
+            />
+            <Button className="mt-3 w-full" size="lg" onClick={() => void run()} disabled={loading}>
+              {loading ? (
+                <>
+                  <RefreshCw className="size-4 animate-spin" /> Computing…
+                </>
+              ) : (
+                <>
+                  <Play className="size-4" /> Run {operation.replace("_", " ")}
+                </>
+              )}
+            </Button>
+          </div>
+
+          <details className="group rounded-2xl border bg-card/25 px-4 py-3 text-xs text-muted-foreground">
+            <summary className="flex cursor-pointer list-none items-center gap-2">
+              <ChevronDown className="size-3.5 transition-transform group-open:rotate-180" />
+              Data &amp; parameters
+            </summary>
+            <div className="mt-3 space-y-3">
+              <div>
+                <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-foreground/75">
+                  <span>CSV</span>
+                  <label className="cursor-pointer rounded-full border border-border/70 px-2 py-0.5 text-[10px] font-normal normal-case tracking-normal text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground">
+                    Load file
+                    <input
+                      type="file"
+                      accept=".csv,.tsv,.txt"
+                      className="hidden"
+                      onChange={async (event) => {
+                        const file = event.target.files?.[0];
+                        if (file) {
+                          setCsvText(await file.text());
+                          setResult(null);
+                          setError(null);
+                        }
+                        event.target.value = "";
+                      }}
+                    />
+                  </label>
+                </div>
+                <textarea
+                  value={csvText}
+                  onChange={(event) => {
+                    setCsvText(event.target.value);
+                    setResult(null);
+                  }}
+                  spellCheck={false}
+                  className="min-h-[150px] w-full rounded-xl border border-input bg-background/60 p-3 font-mono text-[11px] text-foreground outline-none focus:border-primary/60"
+                />
+              </div>
+              <div>
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-foreground/75">
+                  Parameters JSON
+                </div>
+                <textarea
+                  value={parametersText}
+                  onChange={(event) => setParametersText(event.target.value)}
+                  spellCheck={false}
+                  className="min-h-[90px] w-full rounded-xl border border-input bg-background/60 p-3 font-mono text-[11px] text-foreground outline-none focus:border-primary/60"
+                />
+              </div>
+            </div>
+          </details>
         </div>
 
-        <div className="space-y-4">
-          {action.data ? (
+        <div className="space-y-3">
+          {result ? (
             <>
-              <ResultExplorer value={action.data} title={`${action.data.domain}.${action.data.operation} result`} />
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-base">Raw domain response</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <JsonBlock value={action.data} maxHeight="30rem" filename={`${action.data.domain}-${action.data.operation}.json`} />
-                </CardContent>
-              </Card>
+              <div className="rounded-2xl border bg-card/45 p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                    Measurements
+                  </div>
+                  <Badge variant="outline">{result.measurements.length} values</Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {result.measurements.map((measurement) => (
+                    <div key={measurement.id} className="rounded-xl border border-border/70 bg-background/45 p-3">
+                      <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                        {humanize(measurement.id)}
+                      </div>
+                      <div className="mt-0.5 break-words text-xl font-semibold tabular-nums leading-tight">
+                        {measurementValue(measurement)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-muted-foreground">
+                        {measurement.unit || "—"}
+                        {Array.isArray(measurement.uncertainty) && typeof measurement.uncertainty[0] === "number"
+                          ? ` · ±${formatNumber(measurement.uncertainty[0], 3)}`
+                          : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {result.warnings.length > 0 ? (
+                  <div className="mt-3 space-y-1 text-[11px] text-amber-300/90">
+                    {result.warnings.map((warning, index) => (
+                      <div key={`${warning}-${index}`}>{warning}</div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              {resultSeries.length > 0 ? (
+                <div className="rounded-2xl border bg-card/45 p-4">
+                  <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                    Result
+                  </div>
+                  <MotionPlot
+                    series={resultSeries}
+                    xLabel={String(result.input_summary?.x_label ?? "x")}
+                    yLabel={String(result.input_summary?.y_label ?? "y")}
+                    height={240}
+                  />
+                </div>
+              ) : null}
+              <details className="rounded-2xl border bg-card/25 px-4 py-3 text-xs text-muted-foreground">
+                <summary className="cursor-pointer select-none">Method, limitations &amp; raw result</summary>
+                <ul className="mt-3 list-disc space-y-1 pl-4 leading-relaxed">
+                  {result.limitations.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+                <pre className="scrollbar-thin mt-3 max-h-72 overflow-auto rounded-xl border bg-background/60 p-3 font-mono text-[10px] leading-relaxed">
+                  {JSON.stringify(result, null, 2)}
+                </pre>
+              </details>
             </>
           ) : (
-            <Card>
-              <CardContent className="flex h-72 flex-col items-center justify-center gap-2 p-6 text-center text-sm text-muted-foreground">
-                <FlaskConical className="size-8 opacity-50" />
-                Pick a domain operation and run it to see measurements, fitted models, events, and limitations.
-              </CardContent>
-            </Card>
+            <div className="flex min-h-[300px] flex-col items-center justify-center rounded-2xl border border-dashed border-border/70 bg-background/20 p-8 text-center">
+              <ActiveIcon className="size-8 text-muted-foreground/40" />
+              <div className="mt-3 text-sm text-muted-foreground">
+                Sample preloaded. Press run.
+              </div>
+            </div>
           )}
         </div>
       </div>

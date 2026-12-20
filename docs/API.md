@@ -224,6 +224,70 @@ Response (`200`):
 }
 ```
 
+### `POST /v1/lab/analyze`
+
+Track a user-selected box and return mode-specific science. The client normally
+uploads a video with `POST /v1/videos` first, draws a box on the first frame,
+then calls this endpoint.
+
+Request body:
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `video_id` | yes | Uploaded video id (a confined `path` is also accepted inside `input`). |
+| `bbox` | yes | `[x, y, width, height]` in video pixels (origin top-left, width/height ≥ 3). |
+| `mode` | no | `motion` (default), `growth`, or `color`. |
+| `mass_kg` | no | Positive object mass used for momentum; defaults to `1.0` and is recorded as assumed. |
+| `pixels_per_meter` | no | Positive scale factor; converts speeds to m/s, accelerations to m/s², areas to m². |
+| `calibration` | no | Alternative existing `{reference_px, reference_m, origin_x, origin_y}` scale map. |
+| `input` | no | Optional object carrying `video_id`/`bbox`/`mode`/etc.; top-level fields also accepted. |
+
+Tracking is a transparent classical region tracker (`lenslab_region_tracker`):
+local template matching for rigid motion plus Lab colour-distribution foreground
+segmentation for deformable/growing objects. Response (`200`):
+
+```json
+{
+  "schema_version": 1,
+  "result_kind": "video_lab",
+  "analysis_id": "lab-clip",
+  "video_id": "8d0f5f...",
+  "mode": "motion",
+  "source": {"filename": "clip.mp4", "width": 1280, "height": 720, "fps": 29.97, "frame_count": 247, "duration_s": 10.25},
+  "selection": {"bbox": [616, 285, 76, 72]},
+  "tracking": {"provider": "lenslab_region_tracker", "status": "ok", "frame_count": 247, "tracked_frame_count": 247, "coverage": 1.0, "warnings": []},
+  "series": [{"id": "speed", "label": "Speed", "unit": "px/s", "points": [[0.0, 123.4], "..."]}],
+  "charts": [{"id": "speed", "label": "Speed", "x_label": "time (s)", "y_label": "px/s", "series_ids": ["speed"], "markers": [1.2]}],
+  "measurements": [
+    {"id": "peak-speed", "label": "Peak speed", "value": 1259.56, "unit": "px/s", "uncertainty": null, "note": "…", "status": "estimated", "method": "…", "limitations": ["…"]}
+  ],
+  "events": [{"id": "bounce-1", "type": "bounce", "time_s": 1.23, "status": "estimated"}],
+  "path": [[0.0, 654.0, 321.0]],
+  "boxes": [[0.0, 654.0, 321.0, 76.0, 72.0]],
+  "domain_results": {"mechanics_envelope": {}},
+  "warnings": [],
+  "limitations": ["…"],
+  "provenance": {"module": "lenslab_pipeline.video_lab", "mode": "motion", "mass_kg": 0.45, "calibration": null}
+}
+```
+
+Mode behaviour:
+
+- `motion` returns speed/velocity/acceleration/momentum series and charts, plus
+  the existing mechanics kernel envelope, bounce events, fitted gravity and
+  coefficient of restitution when visible arcs exist.
+- `growth` segments the selected object's foreground area and runs the
+  evidence-linked biology growth domain (`growth-rate`, `doubling-time`, R²),
+  plus a descriptive linear area rate; `domain_results.biology_growth` contains
+  the full domain result.
+- `color` returns RGB/HSV/Lab-derived colour series, ΔE from the first frame,
+  brightness change and hue shift; if brightness decays exponentially with
+  R² ≥ 0.85 it also reports a single-exponential brightness half-life. RGB video
+  is not a calibrated spectrum and cannot identify a chemical species by itself.
+
+Errors: `422 video_lab_error` (tracking rejected the selection, invalid box or
+parameters), `404 video_not_found`, `422 invalid_request`.
+
 ### `POST /v1/pipeline`
 
 Runs the opinionated end-to-end pipeline (auto provider selection, whole-track and per-arc measurement, derived physics estimates, JSON + report + overlay):

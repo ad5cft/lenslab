@@ -159,6 +159,73 @@ export interface AnalysisResponse {
   progress: Record<string, unknown>;
 }
 
+export type LabMode = "motion" | "growth" | "color";
+
+export interface LabSeries {
+  id: string;
+  label: string;
+  unit: string;
+  points: Array<[number, number]>;
+}
+
+export interface LabChart {
+  id: string;
+  label: string;
+  x_label: string;
+  y_label: string;
+  series_ids: string[];
+  markers?: number[];
+}
+
+export interface LabMeasurement {
+  id: string;
+  label: string;
+  value: number | null;
+  unit: string;
+  uncertainty: number | null;
+  note: string | null;
+  status: string;
+  method: string;
+  limitations: string[];
+}
+
+export interface VideoLabResult {
+  schema_version: number;
+  result_kind: string;
+  analysis_id: string;
+  video_id: string | null;
+  mode: LabMode;
+  source: {
+    filename: string;
+    width: number;
+    height: number;
+    fps: number;
+    frame_count: number;
+    duration_s: number;
+  };
+  selection: { bbox: number[] };
+  tracking: {
+    provider: string;
+    status: string;
+    time_basis: string;
+    frame_count: number;
+    tracked_frame_count: number;
+    coverage: number;
+    warnings: string[];
+    sources: string[];
+  };
+  series: LabSeries[];
+  charts: LabChart[];
+  measurements: LabMeasurement[];
+  events: Array<{ id: string; type: string; time_s: number; status: string }>;
+  path: Array<[number, number, number]>;
+  boxes: Array<[number, number, number, number, number]>;
+  domain_results: Record<string, unknown>;
+  warnings: string[];
+  limitations: string[];
+  provenance: Record<string, unknown>;
+}
+
 export interface WorldRecord {
   analysis_id: string;
   revision: number;
