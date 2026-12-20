@@ -43,14 +43,20 @@ def _local_peaks(
         if not (y[index] > y[index - 1] and y[index] >= y[index + 1]):
             continue
         left_min = y[index]
+        left_min_index = index
         left_index = index - 1
         while left_index >= 0 and y[left_index] <= y[index]:
-            left_min = min(left_min, y[left_index])
+            if y[left_index] < left_min:
+                left_min = y[left_index]
+                left_min_index = left_index
             left_index -= 1
         right_min = y[index]
+        right_min_index = index
         right_index = index + 1
         while right_index < count and y[right_index] <= y[index]:
-            right_min = min(right_min, y[right_index])
+            if y[right_index] < right_min:
+                right_min = y[right_index]
+                right_min_index = right_index
             right_index += 1
         base_level = max(left_min, right_min)
         prominence = y[index] - base_level
@@ -60,8 +66,9 @@ def _local_peaks(
                 "x": x[index],
                 "y": y[index],
                 "prominence": prominence,
-                "left_base_index": max(0, left_index),
-                "right_base_index": min(count - 1, right_index),
+                "base_level": base_level,
+                "left_base_index": left_min_index,
+                "right_base_index": right_min_index,
             })
     candidates.sort(key=lambda item: (-item["prominence"], item["index"]))
     selected: list[dict[str, Any]] = []
@@ -75,6 +82,26 @@ def _local_peaks(
     return selected
 
 
+def _local_corrected_region(
+    x: list[float],
+    y: list[float],
+    left_index: int,
+    right_index: int,
+) -> tuple[list[float], list[float]]:
+    if left_index == right_index or x[right_index] == x[left_index]:
+        base = y[left_index]
+        return list(x[left_index:right_index + 1]), [
+            value - base for value in y[left_index:right_index + 1]
+        ]
+    slope = (y[right_index] - y[left_index]) / (x[right_index] - x[left_index])
+    region_x = x[left_index:right_index + 1]
+    region_y = [
+        value - (y[left_index] + slope * (x_value - x[left_index]))
+        for x_value, value in zip(region_x, y[left_index:right_index + 1])
+    ]
+    return region_x, region_y
+
+
 def _fit_gaussian_peak(
     x: list[float],
     y: list[float],
@@ -84,18 +111,30 @@ def _fit_gaussian_peak(
 ) -> dict[str, Any]:
     count = len(x)
     peak_index = peak["index"]
-    peak_height = y[peak_index]
+    left_base = int(peak.get("left_base_index", max(0, peak_index - 1)))
+    right_base = int(peak.get("right_base_index", min(count - 1, peak_index + 1)))
+    if left_base >= peak_index:
+        left_base = max(0, peak_index - 1)
+    if right_base <= peak_index:
+        right_base = min(count - 1, peak_index + 1)
+    region_x_full, region_corr_full = _local_corrected_region(x, y, left_base, right_base)
+    offset = peak_index - left_base
+    if offset < 0 or offset >= len(region_corr_full):
+        return {"fit_ok": False, "reason": "peak lies outside local baseline region"}
+    peak_height = region_corr_full[offset]
     if peak_height <= 0.0:
-        return {"fit_ok": False, "reason": "peak height is not positive in log space"}
+        return {"fit_ok": False, "reason": "peak height above local baseline is not positive"}
     threshold = max(peak_height * 0.12, 1e-9)
-    start = peak_index
-    while start > 0 and y[start - 1] >= threshold:
-        start -= 1
-    end = peak_index
-    while end + 1 < count and y[end + 1] >= threshold:
-        end += 1
-    region_x = x[start:end + 1]
-    region_y = y[start:end + 1]
+    start_offset = offset
+    while start_offset > 0 and region_corr_full[start_offset - 1] >= threshold:
+        start_offset -= 1
+    end_offset = offset
+    while end_offset + 1 < len(region_corr_full) and region_corr_full[end_offset + 1] >= threshold:
+        end_offset += 1
+    region_x = region_x_full[start_offset:end_offset + 1]
+    region_y = region_corr_full[start_offset:end_offset + 1]
+    start = left_base + start_offset
+    end = left_base + end_offset
     if len(region_x) < 5:
         return {"fit_ok": False, "reason": "too few positive samples above threshold for Gaussian fit"}
     log_y = [math.log(max(value, 1e-12)) for value in region_y]
@@ -109,9 +148,27 @@ def _fit_gaussian_peak(
     center = -c1 / (2.0 * c2)
     sigma = math.sqrt(-1.0 / (2.0 * c2))
     log_amplitude = c0 - c1 * c1 / (4.0 * c2)
+    if not math.isfinite(log_amplitude) or log_amplitude > 700.0 or log_amplitude < -700.0:
+        return {"fit_ok": False, "reason": "fitted Gaussian amplitude is numerically out of range"}
     amplitude = math.exp(log_amplitude)
     fwhm = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sigma
     area = amplitude * sigma * math.sqrt(2.0 * math.pi)
+    baseline_low = min(x[left_base], x[right_base])
+    baseline_high = max(x[left_base], x[right_base])
+    region_span = abs(x[end] - x[start])
+    if (
+        not all(math.isfinite(value) for value in (center, sigma, amplitude, fwhm, area))
+        or center < baseline_low
+        or center > baseline_high
+        or fwhm <= 0.0
+        or fwhm > max(1.25 * region_span, 1e-12)
+        or amplitude > 10.0 * max(peak_height, 1e-12)
+        or amplitude < 0.05 * max(peak_height, 1e-12)
+    ):
+        return {
+            "fit_ok": False,
+            "reason": "Gaussian fit center/width/amplitude is not supported by the local peak region",
+        }
     covariance = fit["covariance"]
     critical = fit["critical_value"]
     center_width = None
@@ -146,31 +203,51 @@ def _fit_gaussian_peak(
         "amplitude_half_width": amplitude_width,
         "region_start": start,
         "region_end": end,
+        "local_baseline": [left_base, right_base],
+        "local_peak_height": peak_height,
     }
     return result
 
 
 def _fallback_peak(x: list[float], y: list[float], peak: dict[str, Any]) -> dict[str, Any]:
+    count = len(x)
     index = peak["index"]
-    half = peak["y"] * 0.5
-    left = index
-    while left > 0 and y[left] > half:
-        left -= 1
-    right = index
-    while right + 1 < len(x) and y[right + 1] > half:
-        right += 1
-    fwhm = abs(x[right] - x[left]) if right > left else 0.0
+    left_base = int(peak.get("left_base_index", max(0, index - 1)))
+    right_base = int(peak.get("right_base_index", min(count - 1, index + 1)))
+    if left_base >= index:
+        left_base = max(0, index - 1)
+    if right_base <= index:
+        right_base = min(count - 1, index + 1)
+    region_x_full, corrected_full = _local_corrected_region(x, y, left_base, right_base)
+    offset = index - left_base
+    peak_height = corrected_full[offset] if 0 <= offset < len(corrected_full) else peak["y"]
+    half = max(peak_height * 0.5, 0.0)
+    left_offset = offset
+    while left_offset > 0 and corrected_full[left_offset - 1] > half:
+        left_offset -= 1
+    right_offset = offset
+    while right_offset + 1 < len(corrected_full) and corrected_full[right_offset + 1] > half:
+        right_offset += 1
+    if right_offset > left_offset:
+        fwhm = abs(region_x_full[right_offset] - region_x_full[left_offset])
+    else:
+        fwhm = 0.0
     return {
         "fit_ok": False,
         "center": x[index],
         "sigma": fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0))) if fwhm > 0 else None,
-        "amplitude": peak["y"],
-        "fwhm": fwhm,
-        "area": _trapezoid_area(x[left:right + 1], y[left:right + 1]),
+        "amplitude": peak_height,
+        "fwhm": fwhm if fwhm > 0 else None,
+        "area": _trapezoid_area(
+            region_x_full[left_offset:right_offset + 1],
+            corrected_full[left_offset:right_offset + 1],
+        ),
         "center_half_width": None,
         "amplitude_half_width": None,
-        "region_start": left,
-        "region_end": right,
+        "region_start": left_base + left_offset,
+        "region_end": left_base + right_offset,
+        "local_baseline": [left_base, right_base],
+        "local_peak_height": peak_height,
     }
 
 
@@ -305,17 +382,31 @@ def analyze_spectrum(
                 "detector response nonlinearity and saturation are not modeled",
             ],
         ))
-        measurements.append(make_measurement(
-            f"peak-{peak_number}-fwhm",
-            "spectrum.peak_fwhm",
-            [float(fitted["fwhm"])],
-            uncertainty=None,
-            uncertainty_status=not_quantified("FWHM uncertainty requires a full nonlinear line-shape fit"),
-            unit=x_label,
-            method="log_gaussian_quadratic_least_squares" if fitted.get("fit_ok") else "half_maximum_crossing",
-            evidence_ids=peak_evidence,
-            limitations=["width is an apparent width in the input x units; instrumental broadening is not deconvolved"],
-        ))
+        fwhm_value = fitted.get("fwhm")
+        if fwhm_value is None:
+            measurements.append(make_measurement(
+                f"peak-{peak_number}-fwhm",
+                "spectrum.peak_fwhm",
+                None,
+                uncertainty=None,
+                uncertainty_status=not_quantified("peak width is narrower than the sampling resolution"),
+                unit=x_label,
+                method="half_maximum_crossing",
+                evidence_ids=peak_evidence,
+                limitations=["width could not be resolved on the sampling grid; value is indeterminate"],
+            ))
+        else:
+            measurements.append(make_measurement(
+                f"peak-{peak_number}-fwhm",
+                "spectrum.peak_fwhm",
+                [float(fwhm_value)],
+                uncertainty=None,
+                uncertainty_status=not_quantified("FWHM uncertainty requires a full nonlinear line-shape fit"),
+                unit=x_label,
+                method="log_gaussian_quadratic_least_squares" if fitted.get("fit_ok") else "half_maximum_crossing",
+                evidence_ids=peak_evidence,
+                limitations=["width is an apparent width in the input x units; instrumental broadening is not deconvolved"],
+            ))
         measurements.append(make_measurement(
             f"peak-{peak_number}-area",
             "spectrum.peak_area",
@@ -334,13 +425,14 @@ def analyze_spectrum(
             "center": center,
             "sigma": fitted.get("sigma"),
             "amplitude": height,
-            "fwhm": float(fitted["fwhm"]),
+            "fwhm": float(fwhm_value) if fwhm_value is not None else None,
             "area": float(fitted["area"]),
             "prominence": float(peak["prominence"]),
             "r_squared": fitted.get("r_squared"),
             "residual_rms": fitted.get("residual_rms"),
             "fit_observation_count": fitted.get("observation_count"),
             "region_indices": [start, end],
+            "local_baseline_indices": fitted.get("local_baseline"),
             **({"fallback_reason": fitted.get("reason")} if not fitted.get("fit_ok") else {}),
         })
         events.append({

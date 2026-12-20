@@ -16,7 +16,7 @@ from .opencv_tracker import (
     track_opencv_tracker,
 )
 from .sam2_adapter import mask_logits_to_point, track_sam2
-from .timing import TimingReport, analyze_timestamps, timestamp_basis_is_valid
+from .timing import TimingReport, analyze_timestamps, source_timing_from_points, timestamp_basis_is_valid
 from .tracking import (
     ON_MISSING_POLICIES,
     TrackingError,
@@ -38,6 +38,7 @@ __all__ = [
     "probe_wav",
     "wav_envelope",
     "opencv_tracker_available",
+    "source_timing_from_points",
     "timestamp_basis_is_valid",
     "MultiTrackResult",
     "track_bright_blob",

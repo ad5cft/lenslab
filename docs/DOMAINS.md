@@ -66,17 +66,21 @@ Request body:
 
 Input forms: `{"type": "csv", "csv_text": "..."}`, `{"type": "csv", "path": "..."}`
 (path-confined like all API inputs), or `{"type": "series", "x": [...], "y": [...]}`.
+CSV parsing auto-detects comma/tab/semicolon/whitespace delimiters, ignores
+comments/BOM, replaces blank header cells with `column_<i>`, and converts only
+the selected x/y columns so text metadata columns are tolerated. Select columns
+with `parameters.x_column` / `y_column` (names or zero-based indices).
 
 ## Domains and operations
 
 | Domain | Operation | What it does | Key assumptions / limits |
 | --- | --- | --- | --- |
-| **Chemistry** | `spectrum` | Local-maximum peak detection with prominence threshold; isolated-Gaussian log-quadratic fit; peak center/height with delta-method Student-t intervals; FWHM, area, integrated signal; provisional peak events. | No chemical identification/deconvolution; overlapping peaks bias fits; wavelength calibration uncertainty not included. |
+| **Chemistry** | `spectrum` | Local-maximum peak detection with prominence threshold; local valley-to-valley baseline; isolated-Gaussian log-quadratic fit; peak center/height with delta-method Student-t intervals; FWHM, area, integrated signal; provisional peak events; sanity-validation rejects pathological fits. | No chemical identification/deconvolution; overlapping peaks bias fits; wavelength calibration uncertainty not included. |
 | **Chemistry** | `calibration` | Linear Beer-Lambert-style calibration with slope/intercept Student-t intervals, R², optional inverse concentration prediction with delta-method interval. | Linear range only; matrix effects/stray light/instrument drift not modeled. |
 | **Biology** | `growth` | Log-linear exponential fit → specific growth rate and doubling time with Student-t intervals. | Single exponential phase only; no lag/stationary/death modeling; positive signal required. |
-| **Biology** | `michaelis_menten` | Lineweaver-Burk linearization → Vmax/Km with delta-method intervals. | Linearization bias; no substrate inhibition/cooperativity/inactivation. |
+| **Biology** | `michaelis_menten` | Levenberg-Marquardt nonlinear least squares on `v = Vmax*S/(Km+S)` with jacobian covariance/delta-method Student-t intervals and heuristic initialization/warnings. | Unweighted additive-error NLS; no substrate inhibition/cooperativity/inactivation; local linearized covariance. |
 | **Physics** | `decay` | Single-exponential decay rate and half-life with intervals. | No background offset or multi-exponential decomposition. |
-| **Physics** | `oscillation` | Inter-peak period/frequency with Student-t interval; logarithmic-decrement damping ratio/rate; peak events. | Single dominant mode; noise/aliasing/waveform shape affect peaks. |
+| **Physics** | `oscillation` | Golden-section-refined least-squares sinusoid periodogram for dominant period/frequency with periodogram-curvature Student-t intervals; distance-filtered peak events; logarithmic-decrement damping estimate and mixed-mode warnings. | Single dominant sinusoid model; multi-mode/forced waveforms bias period/damping intervals; noise/aliasing affect peaks. |
 | **Astronomy** | `periodicity` | Vectorized least-squares sinusoid periodogram over uneven sampling; parabolic peak refinement; residual-bootstrap period interval. | Single sinusoid only; no false-alarm probability/red-noise test; cadence aliases require validation. |
 | **Materials** | `stress_strain` | Linear elastic slope (Young's modulus), intercept, R² with intervals inside a caller-selected strain window. | No automatic yield detection; plasticity/fracture/unit consistency are caller responsibilities. |
 | **Mechanics** | video pipeline | `/v1/analyses`, `/v1/pipeline`, `/v1/pipeline-jobs`: observations → Rust measurement kernel → bounce hypotheses → arcs → derived physics → advice/artifacts. | Single-candidate bounce detector; planar scale calibration; multi-object identity heuristic. |

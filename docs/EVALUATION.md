@@ -106,6 +106,15 @@ relative errors for supplied metrics, nearest event-time error, and explicit
 limitations. Results are only as trustworthy as the supplied annotations and
 do not constitute a general accuracy claim.
 
+## Real-data multi-domain validation
+
+`lenslab-validate-real` (also `python -m lenslab_eval.real_data`) fetches public
+datasets from the internet and validates real Raman spectra, enzyme kinetics,
+growth curves, pharmacokinetic decay, NOAA tide oscillations, solar-cycle
+records, tensile stress-strain curves, WAV fixtures, and real video clips. See
+[REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md) for results, defects fixed,
+and limitations.
+
 ## Real-footage smoke benchmark
 
 Synthetic scenarios have ground truth; real footage does not. The real-footage

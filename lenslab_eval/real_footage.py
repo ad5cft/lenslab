@@ -32,6 +32,7 @@ import numpy as np
 
 from lenslab_api.kernel import run_kernel
 from lenslab_api.video_probe import VideoProbeError, probe_video
+from lenslab_video.timing import source_timing_from_points
 
 DEFAULT_MIN_TRACK_FRACTION = 0.75
 DEFAULT_MAX_JITTER_CV = 0.25
@@ -349,14 +350,24 @@ def run_real_footage_benchmark(
         "minimum": min_track_fraction,
     })
 
-    timing = track.timing.to_dict() if track.timing is not None else {}
-    jitter_cv = float(timing.get("jitter_cv", 0.0)) if timing else 0.0
-    timestamp_ok = bool(timing) and jitter_cv <= max_jitter_cv and timing.get("duplicate_count", 0) == 0
+    timing = source_timing_from_points(list(track.points))
+    jitter_cv = float(timing.get("jitter_cv", 0.0)) if timing and timing.get("jitter_cv") is not None else 0.0
+    timestamp_ok = (
+        bool(timing)
+        and jitter_cv <= max_jitter_cv
+        and timing.get("duplicate_count", 0) == 0
+        and timing.get("non_monotonic_count", 0) == 0
+    )
     record("timestamp_quality", timestamp_ok, {
         "jitter_cv": jitter_cv,
         "maximum": max_jitter_cv,
         "duplicate_count": timing.get("duplicate_count"),
+        "non_monotonic_count": timing.get("non_monotonic_count"),
         "time_basis": track.time_basis,
+        "timing_basis": "Source frame-index-normalized clock (omitted frames do not count as jitter)",
+        "observed_track_jitter_cv": (
+            track.timing.jitter_cv if track.timing is not None else None
+        ),
     })
     record("provider_failure_status", track.failure_status in ("ok", "degraded"), {
         "failure_status": track.failure_status,
@@ -481,6 +492,7 @@ def _assemble(
             "failure_status": track.failure_status,
             "warnings": list(track.warnings),
             "timing": track.timing.to_dict() if track.timing is not None else None,
+            "source_timing": source_timing_from_points(list(track.points)),
         },
         "segment_arcs": segment_arcs,
         "arcs": arcs,

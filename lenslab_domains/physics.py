@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 from lenslab_api.kernel import KernelError, _t_critical_two_sided
 
 from .base import (
@@ -196,6 +198,134 @@ def _moving_average(values: list[float], window: int) -> list[float]:
     return result
 
 
+def _sinusoid_power(times: np.ndarray, values: np.ndarray, frequencies: np.ndarray) -> np.ndarray:
+    power = np.empty(len(frequencies), dtype=np.float64)
+    chunk_size = 256
+    for start in range(0, len(frequencies), chunk_size):
+        block = frequencies[start:start + chunk_size]
+        angles = 2.0 * np.pi * np.abs(block)[:, None] * times[None, :]
+        cos_matrix = np.cos(angles)
+        sin_matrix = np.sin(angles)
+        scc = np.sum(cos_matrix * cos_matrix, axis=1)
+        sss = np.sum(sin_matrix * sin_matrix, axis=1)
+        scs = np.sum(cos_matrix * sin_matrix, axis=1)
+        det = scc * sss - scs * scs
+        det = np.where(np.abs(det) < 1e-18, 1e-18, det)
+        rhs_c = cos_matrix @ values
+        rhs_s = sin_matrix @ values
+        beta_c = (sss * rhs_c - scs * rhs_s) / det
+        beta_s = (scc * rhs_s - scs * rhs_c) / det
+        power[start:start + len(block)] = beta_c * rhs_c + beta_s * rhs_s
+    return power
+
+
+def _fit_sinusoid(frequency: float, times: np.ndarray, values: np.ndarray):
+    angle = 2.0 * np.pi * frequency * times
+    cos_values = np.cos(angle)
+    sin_values = np.sin(angle)
+    design = np.column_stack([cos_values, sin_values])
+    beta = np.linalg.lstsq(design, values, rcond=None)[0]
+    predicted = design @ beta
+    residual = values - predicted
+    sse = float(residual @ residual)
+    return float(beta[0]), float(beta[1]), sse
+
+
+def _estimate_oscillation_spectral(
+    times: np.ndarray,
+    values: np.ndarray,
+    *,
+    min_period: float,
+    max_period: float,
+    grid_size: int,
+    confidence_level: float,
+) -> dict[str, Any]:
+    centered_times = times - times.mean()
+    centered_values = values - values.mean()
+    stt = float(centered_values @ centered_values)
+    if stt <= 0.0:
+        return {"ok": False, "reason": "signal has zero variance"}
+    frequencies = np.linspace(1.0 / max_period, 1.0 / min_period, grid_size)
+    power = _sinusoid_power(centered_times, centered_values, frequencies)
+    best_index = int(np.argmax(power))
+    best_frequency = float(frequencies[best_index])
+    if 0 < best_index < len(frequencies) - 1:
+        low = float(frequencies[best_index - 1])
+        high = float(frequencies[best_index + 1])
+        golden = (math.sqrt(5.0) - 1.0) / 2.0
+        left_probe = high - golden * (high - low)
+        right_probe = low + golden * (high - low)
+        left_value = _fit_sinusoid(left_probe, centered_times, centered_values)[2]
+        right_value = _fit_sinusoid(right_probe, centered_times, centered_values)[2]
+        for _ in range(70):
+            if high - low <= 1e-12 * max(1.0, best_frequency):
+                break
+            if left_value <= right_value:
+                high = right_probe
+                right_probe = left_probe
+                right_value = left_value
+                left_probe = high - golden * (high - low)
+                left_value = _fit_sinusoid(left_probe, centered_times, centered_values)[2]
+            else:
+                low = left_probe
+                left_probe = right_probe
+                left_value = right_value
+                right_probe = low + golden * (high - low)
+                right_value = _fit_sinusoid(right_probe, centered_times, centered_values)[2]
+        best_frequency = float(0.5 * (low + high))
+    beta_c, beta_s, sse = _fit_sinusoid(best_frequency, centered_times, centered_values)
+    amplitude = math.hypot(beta_c, beta_s)
+    r_squared = max(0.0, 1.0 - sse / stt) if stt > 0.0 else 0.0
+    period = 1.0 / best_frequency
+    frequency_half_width = None
+    status_reason = None
+    count = len(times)
+    dof = count - 2
+    if dof > 0:
+        step = float(frequencies[1] - frequencies[0]) if len(frequencies) > 1 else best_frequency * 0.01
+        delta = max(best_frequency * 1e-3, min(step, best_frequency * 1e-2), 1e-6)
+        _, _, sse_plus = _fit_sinusoid(min(best_frequency + delta, frequencies[-1]), centered_times, centered_values)
+        _, _, sse_minus = _fit_sinusoid(max(best_frequency - delta, frequencies[0]), centered_times, centered_values)
+        curvature = (sse_plus - 2.0 * sse + sse_minus) / (delta * delta)
+        if curvature > 1e-18:
+            variance = sse / dof
+            try:
+                critical = _student_t(1.0 - confidence_level, float(dof))
+            except DomainError:
+                critical = None
+            if critical is not None:
+                frequency_half_width = float(critical * math.sqrt(2.0 * variance / curvature))
+        else:
+            status_reason = "periodogram curvature is not positive; frequency interval is unavailable"
+    if frequency_half_width is None and status_reason is None:
+        status_reason = "fewer than three observations prevents frequency interval estimation"
+    period_half_width = (
+        frequency_half_width / (best_frequency * best_frequency)
+        if frequency_half_width is not None else None
+    )
+    return {
+        "ok": True,
+        "frequency": best_frequency,
+        "period": period,
+        "frequency_half_width": frequency_half_width,
+        "period_half_width": period_half_width,
+        "amplitude": amplitude,
+        "r_squared": r_squared,
+        "sse": sse,
+        "residual_rms": math.sqrt(sse / count),
+        "beta_cos": beta_c,
+        "beta_sin": beta_s,
+        "frequency_range": [float(frequencies[0]), float(frequencies[-1])],
+        "grid_size": grid_size,
+        "boundary_peak": best_index in (0, len(frequencies) - 1),
+        "uncertainty_reason": status_reason,
+        "critical_value": (
+            _student_t(1.0 - confidence_level, float(dof)) if dof > 0 else None
+        ),
+        "confidence_level": confidence_level,
+    }
+
+
 def analyze_oscillation(
     input_spec: Any,
     *,
@@ -209,11 +339,29 @@ def analyze_oscillation(
     if len(xs) < 6:
         raise DomainError("oscillation analysis requires at least six observations")
     confidence_level = float(parameters.get("confidence_level", 0.95))
+    if not 0.0 < confidence_level < 1.0:
+        raise DomainError("confidence_level must be strictly between 0 and 1")
     order = sorted(range(len(xs)), key=lambda index: xs[index])
     xs = [xs[index] for index in order]
     ys = [ys[index] for index in order]
     if any(second <= first for first, second in zip(xs, xs[1:])):
         raise DomainError("oscillation time values must be strictly increasing after sorting (duplicates not allowed)")
+    times_array = np.asarray(xs, dtype=np.float64)
+    values_array = np.asarray(ys, dtype=np.float64)
+    intervals = np.diff(times_array)
+    median_dt = float(np.median(intervals))
+    span = float(times_array[-1] - times_array[0])
+    if median_dt <= 0.0 or span <= 0.0:
+        raise DomainError("oscillation time span and spacing must be positive")
+    min_period = parameters.get("min_period")
+    max_period = parameters.get("max_period")
+    min_period = max(3.0 * median_dt, span / 500.0) if min_period is None else float(min_period)
+    max_period = 0.9 * span if max_period is None else float(max_period)
+    if not (math.isfinite(min_period) and math.isfinite(max_period)) or min_period <= 0.0 or max_period <= min_period:
+        raise DomainError("require 0 < min_period < max_period with finite values")
+    grid_size = int(parameters.get("frequency_grid", 1600))
+    if grid_size < 64 or grid_size > 50000:
+        raise DomainError("frequency_grid must be within [64, 50000]")
     smooth_window = int(parameters.get("smooth_window", 1))
     if smooth_window < 1:
         raise DomainError("smooth_window must be a positive integer")
@@ -226,14 +374,35 @@ def analyze_oscillation(
     min_peak_fraction = float(parameters.get("min_peak_fraction", 0.2))
     if not 0.0 <= min_peak_fraction <= 1.0:
         raise DomainError("min_peak_fraction must be within [0, 1]")
+    spectral = _estimate_oscillation_spectral(
+        times_array,
+        np.asarray(smoothed, dtype=np.float64),
+        min_period=min_period,
+        max_period=max_period,
+        grid_size=grid_size,
+        confidence_level=confidence_level,
+    )
     threshold = min_peak_fraction * max_positive
-    peak_indices: list[int] = []
+    raw_peak_indices: list[int] = []
     for index in range(1, len(centered) - 1):
         if centered[index] > centered[index - 1] and centered[index] >= centered[index + 1] and centered[index] >= threshold:
-            peak_indices.append(index)
+            raw_peak_indices.append(index)
+    # Filter peak candidates closer than half the spectral period, keeping the
+    # largest amplitude in each local neighborhood. This suppresses ripples and
+    # shoulders on real oscillatory signals while preserving cycle peaks.
+    peak_indices: list[int] = []
+    if spectral.get("ok"):
+        min_distance = 0.5 * float(spectral["period"])
+        candidates = sorted(raw_peak_indices, key=lambda index: -centered[index])
+        for candidate in candidates:
+            if all(abs(xs[candidate] - xs[existing]) >= min_distance for existing in peak_indices):
+                peak_indices.append(candidate)
+        peak_indices.sort()
+    else:
+        peak_indices = raw_peak_indices
     peak_times = [xs[index] for index in peak_indices]
     peak_values = [centered[index] for index in peak_indices]
-    intervals = [later - earlier for earlier, later in zip(peak_times, peak_times[1:])]
+    inter_peak_intervals = [later - earlier for earlier, later in zip(peak_times, peak_times[1:])]
     observation_ids = [f"obs-{index}" for index in range(len(xs))]
     measurements: list[dict[str, Any]] = []
     models: list[dict[str, Any]] = []
@@ -252,67 +421,78 @@ def analyze_oscillation(
             "confidence_basis": None,
             "evidence_observation_ids": local_evidence,
         })
-    if len(peak_indices) >= 2:
-        period = sum(intervals) / len(intervals)
-        period_width = None
-        period_status = not_quantified("at least three peaks are required for an interval on the period")
-        if len(intervals) >= 2:
-            mean_interval = period
-            variance = sum((value - mean_interval) ** 2 for value in intervals) / (len(intervals) - 1)
-            standard_error = math.sqrt(max(variance, 0.0) / len(intervals))
-            critical = _student_t(1.0 - confidence_level, float(len(intervals) - 1))
-            period_width = critical * standard_error
-            period_status = quantified(
-                "student_t_interval_over_inter_peak_intervals",
+    if spectral.get("ok") and len(peak_indices) >= 2:
+        period = float(spectral["period"])
+        period_width = spectral.get("period_half_width")
+        frequency = float(spectral["frequency"])
+        frequency_width = spectral.get("frequency_half_width")
+        if spectral.get("uncertainty_reason"):
+            warnings.append(str(spectral["uncertainty_reason"]))
+        period_status = (
+            quantified(
+                "sinusoid_periodogram_curvature_student_t",
                 confidence_level,
                 [
-                    "peak times are independent and identically distributed estimates of cycle boundaries",
-                    "signal is periodic with a dominant single frequency and low noise relative to peaks",
-                    "confidence interval describes inter-peak scatter only",
+                    "signal is modeled as a single dominant sinusoid plus independent equal-variance residuals",
+                    "time values are exact and uniform sampling is not required",
+                    "interval derives from local periodogram curvature at the fitted frequency",
                 ],
             )
-        frequency = 1.0 / period
-        frequency_width = period_width / (period * period) if period_width is not None else None
+            if period_width is not None else
+            not_quantified(str(spectral.get("uncertainty_reason") or "period interval is unavailable"))
+        )
+        frequency_status = (
+            quantified(
+                "delta_method_from_periodogram_period",
+                confidence_level,
+                ["frequency = 1 / period", "period interval derives from sinusoid periodogram curvature"],
+            )
+            if frequency_width is not None else
+            not_quantified(str(spectral.get("uncertainty_reason") or "frequency interval is unavailable"))
+        )
         evidence_ids = observation_ids
         measurements.append(make_measurement(
             "oscillation-period",
             "physics.oscillation_period",
-            [float(period)],
+            [period],
             uncertainty=[float(period_width)] if period_width is not None else None,
             uncertainty_status=period_status,
             unit=x_label,
-            method="mean_inter_peak_interval",
+            method="least_squares_sinusoid_periodogram_with_peak_events",
             evidence_ids=evidence_ids,
             limitations=[
-                "period is the mean time between detected local maxima",
-                "noise, non-sinusoidal waveforms, and missing peaks can bias the period",
-                "peak detection uses a relative amplitude threshold",
+                "period estimate assumes a single dominant sinusoidal component",
+                "multi-mode/forced/non-sinusoidal signals can bias the dominant frequency",
+                "period uncertainty uses local periodogram curvature under a white-residual assumption",
             ],
         ))
         measurements.append(make_measurement(
             "oscillation-frequency",
             "physics.oscillation_frequency",
-            [float(frequency)],
+            [frequency],
             uncertainty=[float(frequency_width)] if frequency_width is not None else None,
-            uncertainty_status=(
-                quantified(
-                    "delta_method_from_oscillation_period",
-                    confidence_level,
-                    ["frequency = 1 / period", "inter-peak periods approximate independent cycle estimates"],
-                )
-                if frequency_width is not None else
-                not_quantified("period interval is unavailable")
-            ),
+            uncertainty_status=frequency_status,
             unit=f"1/{x_label}",
             method="inverse_period",
             evidence_ids=evidence_ids,
-            limitations=["frequency uncertainty inherits period-estimation assumptions"],
+            limitations=["frequency uncertainty inherits periodogram assumptions"],
         ))
-        # Damping from the envelope of positive peaks, when amplitudes permit it.
+        # Damping is estimated from the envelope of detected peaks when positive
+        # amplitudes exist; constant-amplitude periodic forcing yields ~0 decrement.
         if peak_values and peak_values[0] > 0.0 and peak_values[-1] > 0.0 and len(peak_values) >= 2:
             log_decrement = math.log(peak_values[0] / peak_values[-1]) / (len(peak_values) - 1)
             damping_ratio = log_decrement / math.sqrt((2.0 * math.pi) ** 2 + log_decrement ** 2)
             damping_rate = log_decrement / period
+            if len(peak_values) >= 3:
+                log_amplitudes = [math.log(max(value, 1e-12)) for value in peak_values]
+                try:
+                    envelope_fit = ols_linear(peak_times, log_amplitudes, confidence_level=confidence_level)
+                    if envelope_fit["r_squared"] < 0.5:
+                        warnings.append(
+                            "peak-envelope damping fit is weak (R²<0.5); damping estimate is approximate"
+                        )
+                except StatisticsError:
+                    pass
             measurements.append(make_measurement(
                 "oscillation-damping-ratio",
                 "physics.damping_ratio",
@@ -357,19 +537,29 @@ def analyze_oscillation(
                 evidence_ids=observation_ids,
                 limitations=["damping rate is not identifiable without resolved decaying peaks"],
             ))
+        mean_peak_interval = sum(inter_peak_intervals) / len(inter_peak_intervals) if inter_peak_intervals else None
+        if mean_peak_interval is not None and abs(mean_peak_interval - period) > 0.1 * period:
+            warnings.append(
+                f"mean peak spacing ({mean_peak_interval:.4g} {x_label}) differs from periodogram period "
+                f"({period:.4g} {x_label}); signal may contain multiple modes or asymmetric cycles"
+            )
+        if spectral.get("boundary_peak"):
+            warnings.append("dominant frequency is near the search boundary; expand min_period/max_period")
         models.append({
             "model": "harmonic_oscillation",
             "peak_times": peak_times,
             "peak_amplitudes_centered": peak_values,
-            "inter_peak_intervals": intervals,
+            "inter_peak_intervals": inter_peak_intervals,
+            "mean_peak_interval": mean_peak_interval,
             "period": period,
             "frequency": frequency,
-            "damping_ratio": (
-                measurements[-2]["value"][0] if measurements[-2]["value"] is not None else None
-            ),
-            "damping_rate": (
-                measurements[-1]["value"][0] if measurements[-1]["value"] is not None else None
-            ),
+            "amplitude": spectral.get("amplitude"),
+            "r_squared": spectral.get("r_squared"),
+            "residual_rms": spectral.get("residual_rms"),
+            "period_search": spectral.get("frequency_range"),
+            "frequency_grid": grid_size,
+            "damping_ratio": measurements[-2]["value"][0] if measurements[-2]["value"] is not None else None,
+            "damping_rate": measurements[-1]["value"][0] if measurements[-1]["value"] is not None else None,
             "observation_count": len(xs),
             "confidence_level": confidence_level,
         })
@@ -381,9 +571,9 @@ def analyze_oscillation(
             "oscillation-period",
             "physics.oscillation_period",
             None,
-            uncertainty_status=not_quantified("at least two local maxima are required for a period"),
+            uncertainty_status=not_quantified("at least two resolved local maxima are required for a period"),
             unit=x_label,
-            method="mean_inter_peak_interval",
+            method="least_squares_sinusoid_periodogram_with_peak_events",
             evidence_ids=observation_ids,
             limitations=["insufficient oscillation cycles or threshold too high to locate peaks"],
         ))
@@ -421,7 +611,7 @@ def analyze_oscillation(
             "model": "harmonic_oscillation",
             "peak_times": peak_times,
             "peak_amplitudes_centered": peak_values,
-            "inter_peak_intervals": intervals,
+            "inter_peak_intervals": inter_peak_intervals,
             "period": None,
             "frequency": None,
             "observation_count": len(xs),
@@ -435,17 +625,24 @@ def analyze_oscillation(
         y=ys,
         x_label=x_label,
         y_label=y_label,
-        parameters=parameters,
+        parameters={
+            **parameters,
+            "smooth_window": smooth_window,
+            "min_period": min_period,
+            "max_period": max_period,
+            "frequency_grid": grid_size,
+        },
         measurements=measurements,
         models=models,
         events=events,
         warnings=warnings,
         limitations=[
-            "period detection assumes a single dominant oscillation mode",
-            "peak-based estimates are sensitive to noise, sampling rate, and waveform shape",
+            "period estimation assumes a dominant single sinusoidal mode",
+            "multi-mode/forced/non-sinusoidal oscillations can bias period and damping estimates",
+            "peak-based events are sensitive to noise, sampling rate, and waveform shape",
             "sampling below Nyquist can alias the true frequency",
         ],
-        provenance={"smooth_window": smooth_window},
+        provenance={"smooth_window": smooth_window, "estimator": "sinusoid_periodogram"},
     )
 
 

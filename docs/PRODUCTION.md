@@ -129,6 +129,9 @@ URLs from the documented routes). All errors use the JSON envelope
   rendered ground-truth benchmark; `--reference-manifest manifest.json`
   evaluates clips against supplied reference annotations and reports position
   error, coverage, metric error, and event-time error.
+- **Real-data validation:** `lenslab-validate-real --output report.json` fetches
+  public scientific datasets at runtime and checks LensLab across seven domains;
+  see [REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md).
 
 ## Known boundaries (do not over-claim)
 

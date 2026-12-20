@@ -25,6 +25,7 @@ from typing import Any
 from lenslab_analysis import build_advice
 from lenslab_api.kernel import run_kernel
 from lenslab_api.video_probe import VideoProbeError, probe_video
+from lenslab_video.timing import source_timing_from_points
 from lenslab_eval.real_footage import (
     _points_to_csv,
     analyze_arc,
@@ -506,6 +507,7 @@ def run_pipeline(
             "time_basis": track.time_basis,
             "warnings": list(track.warnings),
             "timing": track.timing.to_dict() if track.timing is not None else None,
+            "source_timing": source_timing_from_points(list(track.points)),
             "provider": track.points[0].score_provider if track.points else None,
             "envelope": envelope,
             "arcs": arcs,
@@ -541,6 +543,7 @@ def run_pipeline(
             "failure_status": primary["failure_status"],
             "warnings": primary["warnings"],
             "timing": primary["timing"],
+            "source_timing": primary["source_timing"],
         },
         "method_attempts": [
             {

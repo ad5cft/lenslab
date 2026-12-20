@@ -113,7 +113,14 @@ def analyze_domain(
     identifier = str(analysis_id or uuid.uuid4().hex)
     if not identifier.strip():
         raise DomainError("analysis_id cannot be empty")
-    result = function(input_spec, analysis_id=identifier, parameters=parameters or {})
+    try:
+        result = function(input_spec, analysis_id=identifier, parameters=parameters or {})
+    except DomainError:
+        raise
+    except (ValueError, TypeError, KeyError, IndexError, ArithmeticError, AttributeError) as error:
+        raise DomainError(
+            f"invalid input or parameter for {domain}.{operation}: {error}"
+        ) from error
     validate_domain_result(result)
     return result
 

@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+from lenslab_api.kernel import KernelError, _t_critical_two_sided
+
 from .base import (
     DomainError,
     build_domain_result,
@@ -177,6 +179,173 @@ def analyze_growth(
     )
 
 
+def _fit_michaelis_menten_nls(
+    substrate: list[float],
+    velocity: list[float],
+    *,
+    confidence_level: float,
+) -> dict[str, Any]:
+    """Fit ``v = Vmax*S/(Km+S)`` by unweighted Levenberg-Marquardt NLS."""
+    s = np.asarray(substrate, dtype=np.float64)
+    v = np.asarray(velocity, dtype=np.float64)
+    count = len(s)
+    if count < 3:
+        raise DomainError("Michaelis-Menten nonlinear fit requires at least three positive pairs")
+    warnings: list[str] = []
+    initialization = "lineweaver_burk_initialization"
+    initial_vmax = None
+    initial_km = None
+    try:
+        linearized = ols_linear(
+            [1.0 / value for value in substrate],
+            [1.0 / value for value in velocity],
+            confidence_level=confidence_level,
+        )
+        if linearized["intercept"] > 0.0 and linearized["slope"] > 0.0:
+            initial_vmax = 1.0 / linearized["intercept"]
+            initial_km = linearized["slope"] / linearized["intercept"]
+    except StatisticsError:
+        linearized = None
+    if (
+        initial_vmax is None
+        or initial_km is None
+        or not math.isfinite(initial_vmax)
+        or not math.isfinite(initial_km)
+        or initial_vmax <= 0.0
+        or initial_km <= 0.0
+    ):
+        initialization = "heuristic_initialization"
+        initial_vmax = max(float(np.max(v)) * 1.5, 1e-9)
+        positive_s = [value for value in substrate if value > 0.0]
+        initial_km = float(np.median(positive_s)) if positive_s else 1.0
+        warnings.append(
+            "linearized parameters were not positive; using heuristic nonlinear-fit initialization"
+        )
+    theta = np.log(np.asarray([initial_vmax, initial_km], dtype=np.float64))
+
+    def evaluate(parameters: np.ndarray):
+        if not np.isfinite(parameters).all() or np.max(np.abs(parameters)) > 60.0:
+            return None
+        vmax = float(np.exp(parameters[0]))
+        km = float(np.exp(parameters[1]))
+        denominator = km + s
+        predicted = vmax * s / denominator
+        residual = v - predicted
+        sse = float(residual @ residual)
+        jacobian = np.column_stack([
+            predicted,
+            -predicted * km / denominator,
+        ])
+        return {
+            "vmax": vmax,
+            "km": km,
+            "predicted": predicted,
+            "residual": residual,
+            "sse": sse,
+            "jacobian": jacobian,
+        }
+
+    current = evaluate(theta)
+    if current is None:
+        raise DomainError("Michaelis-Menten nonlinear fit failed to initialize numerically")
+    damping = 1e-3
+    converged = False
+    iterations = 0
+    for iteration in range(1, 201):
+        iterations = iteration
+        jacobian = current["jacobian"]
+        residual = current["residual"]
+        normal = jacobian.T @ jacobian
+        gradient = jacobian.T @ residual
+        diagonal = np.maximum(np.diag(normal), 1e-12)
+        try:
+            step = np.linalg.solve(
+                normal + damping * np.diag(diagonal),
+                gradient,
+            )
+        except np.linalg.LinAlgError:
+            damping *= 10.0
+            if damping > 1e12:
+                break
+            continue
+        candidate_theta = theta + step
+        candidate = evaluate(candidate_theta)
+        if candidate is not None and candidate["sse"] < current["sse"]:
+            improvement = (current["sse"] - candidate["sse"]) / max(current["sse"], 1e-300)
+            theta = candidate_theta
+            current = candidate
+            damping = max(damping / 3.0, 1e-12)
+            if np.linalg.norm(step) < 1e-10 or improvement < 1e-13:
+                converged = True
+                break
+        else:
+            damping *= 10.0
+            if damping > 1e12:
+                break
+    if not converged:
+        # Accept when the gradient is negligible even if the last step improved little.
+        gradient_norm = float(np.linalg.norm(current["jacobian"].T @ current["residual"]))
+        if gradient_norm <= 1e-8 * max(1.0, float(np.linalg.norm(current["residual"]))):
+            converged = True
+    vmax = current["vmax"]
+    km = current["km"]
+    sse = current["sse"]
+    predicted = current["predicted"]
+    jacobian = current["jacobian"]
+    variance = sse / (count - 2) if count > 2 else None
+    covariance_log = None
+    vmax_half_width = None
+    km_half_width = None
+    critical = None
+    if variance is not None:
+        try:
+            information_inverse = np.linalg.inv(jacobian.T @ jacobian)
+        except np.linalg.LinAlgError:
+            information_inverse = None
+        if information_inverse is not None:
+            covariance_log = variance * information_inverse
+            try:
+                critical = _t_critical_two_sided(1.0 - confidence_level, float(count - 2))
+            except KernelError:
+                critical = None
+            if critical is not None:
+                se_log_vmax = math.sqrt(max(float(covariance_log[0, 0]), 0.0))
+                se_log_km = math.sqrt(max(float(covariance_log[1, 1]), 0.0))
+                vmax_half_width = float(critical * vmax * se_log_vmax)
+                km_half_width = float(critical * km * se_log_km)
+    mean_velocity = float(np.mean(v))
+    total_sum_squares = float(np.sum((v - mean_velocity) ** 2))
+    r_squared = 1.0 - sse / total_sum_squares if total_sum_squares > 0.0 else (1.0 if sse <= 1e-18 else 0.0)
+    if not converged:
+        warnings.append("Michaelis-Menten nonlinear least squares did not reach strict convergence tolerance")
+    return {
+        "vmax": vmax,
+        "km": km,
+        "vmax_half_width": vmax_half_width,
+        "km_half_width": km_half_width,
+        "r_squared": r_squared,
+        "residual_rms": math.sqrt(sse / count),
+        "sse": sse,
+        "observation_count": count,
+        "degrees_of_freedom": count - 2,
+        "confidence_level": confidence_level,
+        "converged": converged,
+        "iterations": iterations,
+        "initialization": initialization,
+        "initial_vmax": initial_vmax,
+        "initial_km": initial_km,
+        "linearized_fit": (
+            {
+                "intercept": linearized["intercept"],
+                "slope": linearized["slope"],
+                "r_squared": linearized["r_squared"],
+            }
+            if linearized is not None else None
+        ),
+        "warnings": warnings,
+    }
+
+
 def analyze_michaelis_menten(
     input_spec: Any,
     *,
@@ -190,6 +359,8 @@ def analyze_michaelis_menten(
     if len(xs) < 3:
         raise DomainError("Michaelis-Menten analysis requires at least three substrate/rate pairs")
     confidence_level = float(parameters.get("confidence_level", 0.95))
+    if not 0.0 < confidence_level < 1.0:
+        raise DomainError("confidence_level must be strictly between 0 and 1")
     used_indices = [
         index for index, (xv, yv) in enumerate(zip(xs, ys))
         if xv > 0.0 and yv > 0.0
@@ -198,89 +369,61 @@ def analyze_michaelis_menten(
     if len(used_indices) < len(xs):
         warnings.append(f"ignored {len(xs) - len(used_indices)} non-positive substrate/rate observation(s)")
     if len(used_indices) < 3:
-        raise DomainError("Michaelis-Menten linearization requires at least three positive pairs")
-    inverse_substrate = [1.0 / xs[index] for index in used_indices]
-    inverse_rate = [1.0 / ys[index] for index in used_indices]
-    if len(set(inverse_substrate)) < 2:
+        raise DomainError("Michaelis-Menten fit requires at least three positive pairs")
+    substrate = [xs[index] for index in used_indices]
+    velocity = [ys[index] for index in used_indices]
+    if len(set(substrate)) < 2:
         raise DomainError("Michaelis-Menten fit requires at least two distinct substrate concentrations")
-    try:
-        fit = ols_linear(inverse_substrate, inverse_rate, confidence_level=confidence_level)
-    except StatisticsError as error:
-        raise DomainError(str(error)) from error
-    intercept = fit["intercept"]
-    slope = fit["slope"]
-    if intercept <= 0.0 or slope <= 0.0:
-        diagnostics = not_quantified(
-            "Lineweaver-Burk intercept and slope must both be positive to identify Vmax and Km"
-        )
-        vmax = None
-        km = None
-        vmax_width = km_width = None
-    else:
-        vmax = 1.0 / intercept
-        km = slope / intercept
-        covariance = fit["covariance"]
-        critical = fit["critical_value"]
-        vmax_width = km_width = None
-        if covariance is not None and critical is not None:
-            cov = np.asarray(covariance, dtype=np.float64)
-            gradient_vmax = np.asarray([-1.0 / (intercept * intercept), 0.0])
-            variance_vmax = float(gradient_vmax @ cov @ gradient_vmax)
-            if variance_vmax >= 0.0:
-                vmax_width = float(critical * math.sqrt(variance_vmax))
-            gradient_km = np.asarray([-slope / (intercept * intercept), 1.0 / intercept])
-            variance_km = float(gradient_km @ cov @ gradient_km)
-            if variance_km >= 0.0:
-                km_width = float(critical * math.sqrt(variance_km))
-        diagnostics = (
-            quantified(
-                "lineweaver_burk_linearization_delta_method",
-                confidence_level,
-                [
-                    "velocities follow the Michaelis-Menten model v = Vmax*S/(Km+S)",
-                    "initial-rate measurements are positive and independent",
-                    "linearization residuals in reciprocal space are independent with equal variance",
-                ],
-            )
-            if vmax_width is not None and km_width is not None else
-            not_quantified("fewer than four positive observations prevents covariance-based intervals")
-        )
+    fit = _fit_michaelis_menten_nls(substrate, velocity, confidence_level=confidence_level)
+    warnings.extend(fit["warnings"])
     evidence_ids = [f"obs-{index}" for index in used_indices]
+    assumptions = [
+        "velocities follow the single-site Michaelis-Menten model v = Vmax*S/(Km+S)",
+        "initial-rate velocity residuals are independent, zero-mean, and equal-variance on the original scale",
+        "substrate concentration is exact or its error is negligible",
+        "no cooperativity, substrate inhibition, or enzyme inactivation is present",
+    ]
+    diagnostics = (
+        quantified(
+            "levenberg_marquardt_nonlinear_least_squares_jacobian_covariance",
+            confidence_level,
+            assumptions,
+        )
+        if fit["vmax_half_width"] is not None and fit["km_half_width"] is not None else
+        not_quantified("nonlinear least-squares covariance is unavailable")
+    )
     measurements: list[dict[str, Any]] = []
     for measurement_id, quantity, value, half_width, unit, description in (
-        ("mm-vmax", "biology.michaelis_menten_vmax", vmax, vmax_width, y_label, "maximum velocity Vmax"),
-        ("mm-km", "biology.michaelis_menten_km", km, km_width, x_label, "Michaelis constant Km"),
+        ("mm-vmax", "biology.michaelis_menten_vmax", fit["vmax"], fit["vmax_half_width"], y_label, "maximum velocity Vmax"),
+        ("mm-km", "biology.michaelis_menten_km", fit["km"], fit["km_half_width"], x_label, "Michaelis constant Km"),
     ):
         measurements.append(make_measurement(
             measurement_id,
             quantity,
-            [float(value)] if value is not None else None,
-            uncertainty=[float(half_width)] if half_width is not None and value is not None else None,
-            uncertainty_status=(
-                diagnostics if value is not None else
-                not_quantified("Lineweaver-Burk intercept and slope are not both positive")
-            ),
+            [float(value)],
+            uncertainty=[float(half_width)] if half_width is not None else None,
+            uncertainty_status=diagnostics if half_width is not None else not_quantified("nonlinear covariance unavailable"),
             unit=unit,
-            method="lineweaver_burk_ordinary_least_squares",
+            method="levenberg_marquardt_nonlinear_least_squares",
             evidence_ids=evidence_ids,
             limitations=[
-                f"{description} is obtained from reciprocal linearization, which amplifies low-value noise",
-                "substrate inhibition, cooperativity, and enzyme inactivation are not modeled",
-                "uncertainty assumes independent equal-variance residuals in reciprocal space",
+                f"{description} is estimated by unweighted nonlinear least squares on original-scale velocities",
+                "outliers, heteroscedasticity, substrate inhibition, and enzyme inactivation are not modeled",
+                "uncertainty is based on a local linearized covariance (delta method in log-parameter space)",
             ],
         ))
     measurements.append(make_measurement(
-        "mm-lineweaver-burk-r-squared",
-        "biology.lineweaver_burk_r_squared",
+        "mm-fit-r-squared",
+        "biology.michaelis_menten_r_squared",
         [float(fit["r_squared"])],
         uncertainty_status=not_quantified("R² is descriptive and has no confidence interval here"),
         unit="dimensionless",
-        method="lineweaver_burk_ordinary_least_squares",
+        method="levenberg_marquardt_nonlinear_least_squares",
         evidence_ids=evidence_ids,
-        limitations=["high reciprocal-space R² can still hide systematic Michaelis-Menten misspecification"],
+        limitations=["high R² does not prove the Michaelis-Menten mechanism"],
     ))
     if fit["r_squared"] < 0.9:
-        warnings.append(f"Lineweaver-Burk fit R² is low ({fit['r_squared']:.3f}); kinetic model may be misspecified")
+        warnings.append(f"Michaelis-Menten fit R² is low ({fit['r_squared']:.3f}); kinetic model may be misspecified")
     return build_domain_result(
         analysis_id=analysis_id,
         domain="biology",
@@ -294,23 +437,27 @@ def analyze_michaelis_menten(
         models=[{
             "model": "michaelis_menten",
             "equation": f"{y_label} = Vmax * {x_label} / (Km + {x_label})",
-            "linearized_intercept": intercept,
-            "linearized_slope": slope,
-            "vmax": vmax,
-            "km": km,
-            "r_squared_reciprocal_space": fit["r_squared"],
+            "vmax": fit["vmax"],
+            "km": fit["km"],
+            "r_squared": fit["r_squared"],
+            "residual_rms": fit["residual_rms"],
             "observation_count": fit["observation_count"],
             "used_observation_indices": used_indices,
+            "degrees_of_freedom": fit["degrees_of_freedom"],
             "confidence_level": confidence_level,
+            "converged": fit["converged"],
+            "iterations": fit["iterations"],
+            "initialization": fit["initialization"],
+            "linearized_initial_fit": fit["linearized_fit"],
         }],
         events=[],
         warnings=warnings,
         limitations=[
-            "Lineweaver-Burk linearization is biased compared with nonlinear weighted least squares",
+            "unweighted nonlinear least squares assumes additive equal-variance velocity errors",
             "only initial-rate, non-cooperative Michaelis-Menten kinetics are modeled",
             "units of Vmax and Km follow the supplied column labels",
         ],
-        provenance={"fit": "lineweaver_burk_ordinary_least_squares"},
+        provenance={"fit": "levenberg_marquardt_nonlinear_least_squares"},
     )
 
 

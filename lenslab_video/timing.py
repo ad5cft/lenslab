@@ -106,6 +106,75 @@ def analyze_timestamps(timestamps: list[float], *, uniform_cv_threshold: float =
     )
 
 
+def source_timing_from_points(points: list[object], *, uniform_cv_threshold: float = 0.02) -> dict[str, object]:
+    """Estimate source timing quality from observed ``(frame_index, timestamp_s)`` pairs.
+
+    When a tracker omits frames, naive timestamp intervals between consecutive
+    observed points include gaps and look irregular even for a perfectly uniform
+    source clock. Dividing elapsed time by the frame-index step recovers the
+    source per-frame interval for every observed pair, so decoder timing
+    quality can be evaluated independently from detection coverage.
+    """
+    intervals: list[float] = []
+    duplicate = 0
+    non_monotonic = 0
+    previous = None
+    for point in points:
+        try:
+            frame_index = int(getattr(point, "frame_index"))
+            timestamp = float(getattr(point, "timestamp_s"))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if previous is not None:
+            prev_index, prev_time = previous
+            delta_index = frame_index - prev_index
+            delta_time = timestamp - prev_time
+            if not (math.isfinite(timestamp) and math.isfinite(prev_time)):
+                non_monotonic += 1
+            elif delta_index <= 0 or delta_time < 0.0:
+                non_monotonic += 1
+            elif delta_time == 0.0:
+                duplicate += 1
+            else:
+                intervals.append(delta_time / delta_index)
+        previous = (frame_index, timestamp)
+    if not intervals:
+        return {
+            "source": "source_frame_clock",
+            "sample_count": len(points),
+            "dt_median_s": None,
+            "dt_mean_s": None,
+            "jitter_rms_s": None,
+            "jitter_cv": None,
+            "is_uniform": None,
+            "duplicate_count": duplicate,
+            "non_monotonic_count": non_monotonic,
+        }
+    ordered = sorted(intervals)
+    middle = len(ordered) // 2
+    median = ordered[middle] if len(ordered) % 2 else 0.5 * (ordered[middle - 1] + ordered[middle])
+    mean = sum(intervals) / len(intervals)
+    variance = sum((value - mean) ** 2 for value in intervals) / len(intervals)
+    jitter_rms = math.sqrt(variance)
+    jitter_cv = jitter_rms / mean if mean > 0.0 else None
+    return {
+        "source": "source_frame_clock",
+        "sample_count": len(points),
+        "dt_median_s": median,
+        "dt_mean_s": mean,
+        "jitter_rms_s": jitter_rms,
+        "jitter_cv": jitter_cv,
+        "is_uniform": (
+            non_monotonic == 0
+            and duplicate == 0
+            and jitter_cv is not None
+            and jitter_cv <= uniform_cv_threshold
+        ),
+        "duplicate_count": duplicate,
+        "non_monotonic_count": non_monotonic,
+    }
+
+
 def timestamp_basis_is_valid(timestamps: list[float]) -> bool:
     """True when timestamps are all finite, non-negative, and strictly increasing."""
     if not timestamps:

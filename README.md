@@ -20,7 +20,8 @@
   <img src="https://img.shields.io/badge/Domains-6%20sciences-ff6b6b?style=flat-square" alt="6 domains">
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/Python%20tests-108%20passing-2ea44f?style=flat-square" alt="Python tests">
+  <img src="https://img.shields.io/badge/Python%20tests-115%20passing-2ea44f?style=flat-square" alt="Python tests">
+  <img src="https://img.shields.io/badge/Real%20data-26%2F26%20checks-2ea44f?style=flat-square" alt="Real data validation">
   <img src="https://img.shields.io/badge/Rust%20tests-53%20passing-2ea44f?style=flat-square" alt="Rust tests">
   <img src="https://img.shields.io/badge/Rendered%20GT%20bench-12%2F12-2ea44f?style=flat-square" alt="Rendered benchmark">
   <img src="https://img.shields.io/badge/Real%20clip%20smoke-9%2F9-2ea44f?style=flat-square" alt="Real clip smoke">
@@ -29,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 6 scientific domains, 108 Python tests, 53 Rust kernel tests, 12/12 rendered GT checks, 9/9 real clip smoke checks, V3 versioned contracts">
+  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 6 scientific domains, 115 Python tests, 53 Rust kernel tests, 12/12 rendered GT checks, 9/9 real clip smoke checks, V3 versioned contracts">
 </p>
 
 <p align="center">
@@ -241,7 +242,8 @@ Observation/calibration/recompute corrections rerun the measurement kernel from 
 
 | Suite | Result | What it covers |
 | --- | --- | --- |
-| Python test suite | **108 passing** | API contract/security, domains, tracking, multi-object, world revisions/corrections, audio, advice, benchmark harness |
+| Python test suite | **115 passing** | API contract/security, domains, tracking, multi-object, world revisions/corrections, audio, advice, benchmark harness, real-data regressions, Monte Carlo interval coverage |
+| Real-data validation | **26/26 checks across 7 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
 | Rust kernel tests | **53 passing** | OLS/Student-t CIs, bounce detection, reflection, calibration, validation, JSON codec, CLI round-trips |
 | Synthetic evaluation | **32/32 checks** | Noise, irregular sampling, missing frames, ballistic, bounce; interval coverage |
 | Rendered ground-truth benchmark | **12/12 checks** | Codec-aware rendered clips: tracking RMSE, gravity, restitution, bounce interval |
@@ -253,8 +255,13 @@ pytest -q
 cargo test --workspace --all-targets
 python -m lenslab_eval --seeds 5
 lenslab-bench --rendered-benchmark
+lenslab-validate-real --output docs/real_data_validation_report.json
 lenslab-bench --reference-manifest path/to/manifest.json
 ```
+
+See [`docs/REAL_DATA_VALIDATION.md`](docs/REAL_DATA_VALIDATION.md) for the
+internet-data validation report: datasets, exact accuracy numbers, defects
+discovered, fixes applied, and honest limitations.
 
 **Honest limits are stated in every report:** synthetic/rendered clips are not real-world accuracy claims; reference benchmarks are only as trustworthy as supplied annotations; intervals cover model scatter under stated assumptions unless explicitly extended.
 
@@ -270,6 +277,7 @@ lenslab-bench --reference-manifest path/to/manifest.json
 | [`docs/MEASUREMENT_AND_EVIDENCE.md`](docs/MEASUREMENT_AND_EVIDENCE.md) | Evidence, uncertainty, identifiability rules |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries and data flow |
 | [`docs/EVALUATION.md`](docs/EVALUATION.md) | Evaluation design, rendered/reference/real benchmarks, findings |
+| [`docs/REAL_DATA_VALIDATION.md`](docs/REAL_DATA_VALIDATION.md) | Internet-sourced multi-domain validation results, defects fixed, limitations |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | Open-source landscape, licenses, decisions, domain integration survey |
 | [`docs/MVP.md`](docs/MVP.md) | First milestone workflow and acceptance criteria |
 | [`ROADMAP.md`](ROADMAP.md) | Stage 0–7 capability roadmap and implementation status |

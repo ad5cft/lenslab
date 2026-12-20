@@ -1,0 +1,632 @@
+{
+  "schema_version": 1,
+  "report_kind": "real_data_validation",
+  "generated_at_utc": "2026-12-20T04:53:10.078169+00:00",
+  "cache_directory": "/home/von/Projects/lenslab/var/real-data",
+  "sources": {
+    "Rdatasets": {
+      "url": "https://github.com/vincentarelbundock/Rdatasets",
+      "datasets": "Puromycin, ChickWeight, Indometh, DNase, sunspot.year, sunspot.month",
+      "note": "Mirror of R datasets package CSV exports; fetched at runtime for validation only."
+    },
+    "SpectraPepper": {
+      "url": "https://github.com/spectrapepper/spectrapepper",
+      "license": "MIT code (see repository for dataset provenance)",
+      "datasets": "spectras.txt",
+      "note": "196 real Raman spectra with 1024-point axis."
+    },
+    "Stress_and_Strain": {
+      "url": "https://github.com/melyndaschreiber/Stress_and_Strain",
+      "license": "MIT",
+      "datasets": "ABS/HIPS/PLA tensile test CSV and summary tables",
+      "note": "3D-printed tensile specimens (ABS, HIPS, PLA) with automatic Young's modulus."
+    },
+    "NOAA_CO-OPS": {
+      "url": "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?begin_date=20260101&end_date=20260116&station=9414290&product=water_level&datum=MSL&units=metric&time_zone=gmt&format=csv&application=LensLab",
+      "license": "U.S. Government public data",
+      "datasets": "San Francisco station 9414290 water level, 2026-01-01..2026-01-16, 6-min",
+      "note": "Mixed semidiurnal tide; principal lunar M2 constituent period ~12.4206 h."
+    },
+    "SciPy_io_tests": {
+      "url": "https://github.com/scipy/scipy/tree/main/scipy/io/tests/data",
+      "license": "BSD-3-Clause (SciPy)",
+      "datasets": "test-44100Hz-le-1ch-4bytes.wav, test-8000Hz-le-2ch-1byteu.wav",
+      "note": "Real WAV format fixtures fetched at runtime."
+    },
+    "SAM2_gallery": {
+      "url": "https://github.com/facebookresearch/sam2",
+      "license": "Apache-2.0 code; third-party media (fetched at runtime, not vendored)",
+      "datasets": "01_dog, 02_cups, 03_blocks, 04_coffee, 05_default_juggle MP4 clips",
+      "note": "Real-world video clips for decode/tracking robustness and juggle smoke benchmark."
+    }
+  },
+  "elapsed_s": 58.593,
+  "summary": {
+    "checks_passed": 26,
+    "checks_total": 26,
+    "failed_checks": [],
+    "passed": true,
+    "domains_tested": [
+      "astronomy",
+      "audio",
+      "biology",
+      "chemistry",
+      "materials",
+      "physics",
+      "video"
+    ]
+  },
+  "domains": {
+    "chemistry": {
+      "dataset": "SpectraPepper real Raman spectra (196 x 1024)",
+      "spectra_processed": 196,
+      "failures": 0,
+      "total_peaks": 1034,
+      "quantified_centers": 998,
+      "quantified_fraction": 0.9652,
+      "bad_fits": 0,
+      "median_abs_center_vs_raw_max": 1.5127,
+      "median_diff_over_fwhm": 0.0647,
+      "p95_diff_over_fwhm": 0.2567,
+      "peak_count_range": [
+        4,
+        8
+      ]
+    },
+    "biology": {
+      "puromycin_reference_fit": {
+        "treated": {
+          "vmax": 212.683742667224,
+          "km": 0.06412128094104616,
+          "vmax_relative_error": 2.006135120949676e-07,
+          "km_relative_error": 1.997724650910701e-05,
+          "vmax_ci": [
+            15.479226264938774
+          ],
+          "km_ci": [
+            0.018451105132522762
+          ],
+          "r_squared": 0.9612608301402017
+        },
+        "untreated": {
+          "vmax": 160.28004596177513,
+          "km": 0.047708184164416065,
+          "vmax_relative_error": 2.8675926584068056e-07,
+          "km_relative_error": 3.805985294356756e-05,
+          "vmax_ci": [
+            14.659333751039517
+          ],
+          "km_ci": [
+            0.017603824718370416
+          ],
+          "r_squared": 0.9355724344418719
+        }
+      },
+      "dnase": {
+        "runs": 11,
+        "successful": 11,
+        "vmax_cv": 0.07054496535117909,
+        "km_cv": 0.11552467018707002,
+        "r_squared_min": 0.9947759468151134,
+        "note": "Lineweaver-Burk linearization previously gave indeterminate/failed runs; NLS recovers all runs"
+      },
+      "chickweight": {
+        "chicks_total": 50,
+        "eligible": 49,
+        "successful": 49,
+        "median_doubling_time_days": 9.038,
+        "r_squared_median": 0.973
+      }
+    },
+    "physics": {
+      "indometh": {
+        "subjects": 6,
+        "half_life_hours_median": 1.6649,
+        "r_squared_range": [
+          0.774,
+          0.8822
+        ],
+        "subjects_with_misspecification_warning": 6
+      },
+      "noaa_tide": {
+        "station": "9414290",
+        "samples": 3840,
+        "recovered_period_hours": 12.430059740280251,
+        "reference_m2_period_hours": 12.4206,
+        "relative_error": 0.0007616170136910442,
+        "interval_half_width_hours": 0.008625001498056886,
+        "peak_events": 27,
+        "warnings": [
+          "peak-envelope damping fit is weak (R\u00b2<0.5); damping estimate is approximate",
+          "mean peak spacing (14.26 time_s) differs from periodogram period (12.43 time_s); signal may contain multiple modes or asymmetric cycles"
+        ]
+      }
+    },
+    "astronomy": {
+      "sunspot_year": {
+        "period_years": 11.03618118923485,
+        "uncertainty_years": 0.03121422965862008,
+        "r_squared": 0.28455701731193606,
+        "warnings": [
+          "dominant sinusoid explains little variance (R\u00b2=0.285); periodicity may be weak or non-sinusoidal"
+        ],
+        "observations": 289
+      },
+      "sunspot_month": {
+        "period_years": 11.002824817610529,
+        "uncertainty_years": 0.016887862866675252,
+        "r_squared": 0.24270703569965557,
+        "warnings": [
+          "dominant sinusoid explains little variance (R\u00b2=0.243); periodicity may be weak or non-sinusoidal"
+        ],
+        "observations": 3310
+      }
+    },
+    "materials": {
+      "ABS": {
+        "modulus_mpa": 1158.776040884609,
+        "uncertainty_mpa": 40.11957571635686,
+        "summary_mean_modulus_mpa": 1199.0,
+        "relative_error": 0.0335479225316021,
+        "r_squared": 0.9433109175231633
+      },
+      "HIPS": {
+        "modulus_mpa": 1098.838074065596,
+        "uncertainty_mpa": 16.161970493643622,
+        "summary_mean_modulus_mpa": 1145.0,
+        "relative_error": 0.040316092519130174,
+        "r_squared": 0.9915354983968263
+      },
+      "PLA": {
+        "modulus_mpa": 1433.2513035263014,
+        "uncertainty_mpa": 14.691356255707376,
+        "summary_mean_modulus_mpa": 1546.0,
+        "relative_error": 0.07292929914210776,
+        "r_squared": 0.9949765994392427
+      }
+    },
+    "audio": {
+      "test-44100Hz-le-1ch-4bytes.wav": {
+        "header": {
+          "sample_rate": 44100,
+          "channels": 1,
+          "sample_width_bytes": 4,
+          "frame_count": 4410
+        },
+        "duration_s": 0.1,
+        "envelope_points": 4,
+        "peak_rms": 0.4985103237387963,
+        "mean_rms": 0.49851029501109234
+      },
+      "test-8000Hz-le-2ch-1byteu.wav": {
+        "header": {
+          "sample_rate": 8000,
+          "channels": 2,
+          "sample_width_bytes": 1,
+          "frame_count": 800
+        },
+        "duration_s": 0.1,
+        "envelope_points": 5,
+        "peak_rms": 0.4928490446542941,
+        "mean_rms": 0.492617571891062
+      }
+    },
+    "video": {
+      "clips": {
+        "01_dog.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 289,
+          "duration_s": 9.642966666666666,
+          "decodable": true
+        },
+        "02_cups.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 300,
+          "duration_s": 10.01,
+          "decodable": true
+        },
+        "03_blocks.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 292,
+          "duration_s": 9.743066666666667,
+          "decodable": true
+        },
+        "04_coffee.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 287,
+          "duration_s": 9.576233333333333,
+          "decodable": true
+        },
+        "05_default_juggle.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 24.0,
+          "frame_count": 247,
+          "duration_s": 10.291666666666666,
+          "decodable": true
+        }
+      },
+      "tracking_smoke": {
+        "01_dog.mp4": {
+          "bright_blob_points": 233,
+          "motion_points": 286,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        },
+        "02_cups.mp4": {
+          "bright_blob_points": 300,
+          "motion_points": 295,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        },
+        "03_blocks.mp4": {
+          "bright_blob_points": 292,
+          "motion_points": 289,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        },
+        "04_coffee.mp4": {
+          "bright_blob_points": 192,
+          "motion_points": 282,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        }
+      },
+      "juggle_smoke": {
+        "passed": true,
+        "checks_passed": 9,
+        "checks_total": 9,
+        "confirmed_arc_bounces": 11
+      }
+    }
+  },
+  "checks": [
+    {
+      "name": "chemistry_real_spectra_processed",
+      "passed": true,
+      "spectra": 196,
+      "processed": 196,
+      "failures": 0,
+      "elapsed_s": 4.196
+    },
+    {
+      "name": "chemistry_real_peak_fit_consistency",
+      "passed": true,
+      "bad_fits": 0,
+      "total_peaks": 1034
+    },
+    {
+      "name": "chemistry_real_peak_quantification",
+      "passed": true,
+      "quantified_centers": 998,
+      "total_peaks": 1034,
+      "fraction": 0.9652
+    },
+    {
+      "name": "chemistry_peak_center_vs_raw_maximum",
+      "passed": true,
+      "median_abs_center_vs_raw_max": 1.5127,
+      "median_diff_over_fwhm": 0.0647,
+      "p95_diff_over_fwhm": 0.2567,
+      "note": "raw local maximum is an internal proxy, not independent chemical ground truth"
+    },
+    {
+      "name": "biology_puromycin_treated_accuracy",
+      "passed": true,
+      "vmax": 212.683742667224,
+      "reference_vmax": 212.6837,
+      "vmax_relative_error": 2.006135120949676e-07,
+      "km": 0.06412128094104616,
+      "reference_km": 0.06412,
+      "km_relative_error": 1.997724650910701e-05,
+      "vmax_ci_contains_reference": true,
+      "km_ci_contains_reference": true,
+      "r_squared": 0.9612608301402017
+    },
+    {
+      "name": "biology_puromycin_untreated_accuracy",
+      "passed": true,
+      "vmax": 160.28004596177513,
+      "reference_vmax": 160.28,
+      "vmax_relative_error": 2.8675926584068056e-07,
+      "km": 0.047708184164416065,
+      "reference_km": 0.04771,
+      "km_relative_error": 3.805985294356756e-05,
+      "vmax_ci_contains_reference": true,
+      "km_ci_contains_reference": true,
+      "r_squared": 0.9355724344418719
+    },
+    {
+      "name": "biology_dnase_all_runs",
+      "passed": true,
+      "runs": 11,
+      "successful": 11,
+      "failures": [],
+      "vmax_range": [
+        2.0870563395108372,
+        2.5910092142024137
+      ],
+      "km_range": [
+        3.032813415660263,
+        4.305742045168052
+      ],
+      "r_squared_min": 0.9947759468151134,
+      "vmax_cv": 0.07054496535117909,
+      "km_cv": 0.11552467018707002
+    },
+    {
+      "name": "biology_chickweight_all_eligible_chicks",
+      "passed": true,
+      "chicks_total": 50,
+      "eligible_with_ge4_points": 49,
+      "successful": 49,
+      "failures": [],
+      "growth_rate_range_per_day": [
+        0.020232604501109405,
+        0.10957351448735303
+      ],
+      "median_doubling_time_days": 9.038,
+      "r_squared_median": 0.973
+    },
+    {
+      "name": "physics_indometh_all_subjects",
+      "passed": true,
+      "subjects": 6,
+      "successful": 6,
+      "failures": [],
+      "half_life_hours_range": [
+        1.50690939204696,
+        1.8720461289835204
+      ],
+      "r_squared_range": [
+        0.7739684142209253,
+        0.8822436625336256
+      ],
+      "subjects_with_misspecification_warning": 6
+    },
+    {
+      "name": "physics_indometh_misspecification_warning",
+      "passed": true,
+      "warnings_count": 6,
+      "subjects": 6,
+      "expectation": "single-exponential R^2 < 0.9 warns on real multi-phase pharmacokinetic decay"
+    },
+    {
+      "name": "physics_tide_oscillation_accuracy",
+      "passed": true,
+      "recovered_period_hours": 12.430059740280251,
+      "reference_m2_period_hours": 12.4206,
+      "relative_error": 0.0007616170136910442,
+      "interval_half_width_hours": 0.008625001498056886,
+      "frequency": 0.08045013627403964,
+      "peak_events": 27,
+      "warnings": [
+        "peak-envelope damping fit is weak (R\u00b2<0.5); damping estimate is approximate",
+        "mean peak spacing (14.26 time_s) differs from periodogram period (12.43 time_s); signal may contain multiple modes or asymmetric cycles"
+      ],
+      "note": "NOAA mixed semidiurnal tide is not a pure sinusoid; dominant M2 period recovered despite multi-constituent spectrum"
+    },
+    {
+      "name": "astronomy_sunspot.year_solar_cycle",
+      "passed": true,
+      "recovered_period_years": 11.03618118923485,
+      "uncertainty_years": 0.03121422965862008,
+      "r_squared": 0.28455701731193606,
+      "warnings": [
+        "dominant sinusoid explains little variance (R\u00b2=0.285); periodicity may be weak or non-sinusoidal"
+      ],
+      "reference": "Schwabe solar cycle ~11 years (varies and is amplitude-modulated)"
+    },
+    {
+      "name": "astronomy_sunspot.year_weak_sinusoid_warning",
+      "passed": true,
+      "warnings": [
+        "dominant sinusoid explains little variance (R\u00b2=0.285); periodicity may be weak or non-sinusoidal"
+      ]
+    },
+    {
+      "name": "astronomy_sunspot.month_solar_cycle",
+      "passed": true,
+      "recovered_period_years": 11.002824817610529,
+      "uncertainty_years": 0.016887862866675252,
+      "r_squared": 0.24270703569965557,
+      "warnings": [
+        "dominant sinusoid explains little variance (R\u00b2=0.243); periodicity may be weak or non-sinusoidal"
+      ],
+      "reference": "Schwabe solar cycle ~11 years (varies and is amplitude-modulated)"
+    },
+    {
+      "name": "astronomy_sunspot.month_weak_sinusoid_warning",
+      "passed": true,
+      "warnings": [
+        "dominant sinusoid explains little variance (R\u00b2=0.243); periodicity may be weak or non-sinusoidal"
+      ]
+    },
+    {
+      "name": "astronomy_yearly_monthly_agreement",
+      "passed": true,
+      "yearly_period": 11.03618118923485,
+      "monthly_period": 11.002824817610529,
+      "difference_years": 0.03335637162432015
+    },
+    {
+      "name": "materials_abs_modulus_vs_summary",
+      "passed": true,
+      "modulus_mpa": 1158.776040884609,
+      "uncertainty_mpa": 40.11957571635686,
+      "summary_mean_modulus_mpa": 1199.0,
+      "relative_error_vs_summary_mean": 0.0335479225316021,
+      "r_squared": 0.9433109175231633,
+      "observation_count": 197,
+      "note": "summary mean is over three specimens; the individual file is a related specimen, so <=10% is a plausibility bound"
+    },
+    {
+      "name": "materials_hips_modulus_vs_summary",
+      "passed": true,
+      "modulus_mpa": 1098.838074065596,
+      "uncertainty_mpa": 16.161970493643622,
+      "summary_mean_modulus_mpa": 1145.0,
+      "relative_error_vs_summary_mean": 0.040316092519130174,
+      "r_squared": 0.9915354983968263,
+      "observation_count": 156,
+      "note": "summary mean is over three specimens; the individual file is a related specimen, so <=10% is a plausibility bound"
+    },
+    {
+      "name": "materials_pla_modulus_vs_summary",
+      "passed": true,
+      "modulus_mpa": 1433.2513035263014,
+      "uncertainty_mpa": 14.691356255707376,
+      "summary_mean_modulus_mpa": 1546.0,
+      "relative_error_vs_summary_mean": 0.07292929914210776,
+      "r_squared": 0.9949765994392427,
+      "observation_count": 189,
+      "note": "summary mean is over three specimens; the individual file is a related specimen, so <=10% is a plausibility bound"
+    },
+    {
+      "name": "materials_full_curve_misspecification_warning",
+      "passed": true,
+      "full_curve_r_squared": 0.7373241088477993,
+      "warnings": [
+        "linear elastic fit R\u00b2 is low (0.737); verify the elastic strain window"
+      ]
+    },
+    {
+      "name": "audio_test-44100Hz-le-1ch-4bytes.wav_envelope",
+      "passed": true,
+      "header": {
+        "sample_rate": 44100,
+        "channels": 1,
+        "sample_width_bytes": 4,
+        "frame_count": 4410
+      },
+      "duration_s": 0.1,
+      "envelope_points": 4,
+      "peak_rms": 0.4985103237387963,
+      "mean_rms": 0.49851029501109234
+    },
+    {
+      "name": "audio_test-8000Hz-le-2ch-1byteu.wav_envelope",
+      "passed": true,
+      "header": {
+        "sample_rate": 8000,
+        "channels": 2,
+        "sample_width_bytes": 1,
+        "frame_count": 800
+      },
+      "duration_s": 0.1,
+      "envelope_points": 5,
+      "peak_rms": 0.4928490446542941,
+      "mean_rms": 0.492617571891062
+    },
+    {
+      "name": "video_sam2_clips_decode",
+      "passed": true,
+      "clips": {
+        "01_dog.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 289,
+          "duration_s": 9.642966666666666,
+          "decodable": true
+        },
+        "02_cups.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 300,
+          "duration_s": 10.01,
+          "decodable": true
+        },
+        "03_blocks.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 292,
+          "duration_s": 9.743066666666667,
+          "decodable": true
+        },
+        "04_coffee.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 29.97002997002997,
+          "frame_count": 287,
+          "duration_s": 9.576233333333333,
+          "decodable": true
+        },
+        "05_default_juggle.mp4": {
+          "width": 1280,
+          "height": 720,
+          "fps": 24.0,
+          "frame_count": 247,
+          "duration_s": 10.291666666666666,
+          "decodable": true
+        }
+      },
+      "failures": []
+    },
+    {
+      "name": "video_juggle_real_footage_smoke",
+      "passed": true,
+      "checks_passed": 9,
+      "checks_total": 9,
+      "tracked_points": 247,
+      "confirmed_arc_bounces": 11,
+      "source_timing_jitter_cv": 1.156274370999801e-14,
+      "kernel_backend": "rust"
+    },
+    {
+      "name": "video_unrelated_clips_tracking_smoke",
+      "passed": true,
+      "clips": {
+        "01_dog.mp4": {
+          "bright_blob_points": 233,
+          "motion_points": 286,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        },
+        "02_cups.mp4": {
+          "bright_blob_points": 300,
+          "motion_points": 295,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        },
+        "03_blocks.mp4": {
+          "bright_blob_points": 292,
+          "motion_points": 289,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        },
+        "04_coffee.mp4": {
+          "bright_blob_points": 192,
+          "motion_points": 282,
+          "bright_blob_source_timing_uniform": true,
+          "motion_source_timing_uniform": true
+        }
+      },
+      "failures": [],
+      "note": "operational decode/track/timing smoke only; these scenes are not bouncing-ball ground truth"
+    },
+    {
+      "name": "video_source_timing_separates_missed_detections",
+      "passed": true,
+      "source_timing_jitter_cv": 1.2090394786556604e-14,
+      "observed_track_jitter_cv": 0.7375510026306522,
+      "coverage": 0.8062283737024222
+    }
+  ],
+  "limitations": [
+    "real-data validation uses public datasets fetched from the internet; availability depends on upstream URLs",
+    "some references are approximate physical/literature values or summary-table means, not per-sample ground truth",
+    "raw-local-maximum agreement is an internal consistency proxy for spectra, not independent peak truth",
+    "a pass validates the tested clips/datasets/conditions, not universal accuracy across all scientific data"
+  ]
+}

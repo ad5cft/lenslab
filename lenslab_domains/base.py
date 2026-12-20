@@ -16,19 +16,56 @@ def normalize_name(value: str) -> str:
     return "_".join(str(value).strip().lower().replace("-", " ").split())
 
 
-def parse_csv_table(csv_text: str) -> tuple[list[str], list[list[float]]]:
+def parse_csv_rows(csv_text: str) -> tuple[list[str], list[list[str]]]:
+    """Parse a CSV with a header into raw string rows, tolerating metadata columns.
+
+    Blank header cells get stable ``column_<i>`` names and a UTF-8 BOM is
+    stripped from the first header name. Only the selected x/y columns are
+    converted to floats later, so real-world tables may carry text metadata
+    columns alongside numeric measurements.
+    """
     if not isinstance(csv_text, str) or not csv_text.strip():
         raise DomainError("csv_text must be a non-empty string")
-    rows = [row for row in csv.reader(io.StringIO(csv_text)) if any(cell.strip() for cell in row)]
+    lines = [
+        line for line in csv_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(lines) < 2:
+        raise DomainError("CSV input requires a header and at least one data row")
+    first_line = lines[0]
+    if "," in first_line:
+        delimiter: str | None = ","
+    elif "\t" in first_line:
+        delimiter = "\t"
+    elif ";" in first_line:
+        delimiter = ";"
+    else:
+        delimiter = None
+    if delimiter is not None:
+        rows = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter))
+    else:
+        rows = [line.split() for line in lines]
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
     if len(rows) < 2:
         raise DomainError("CSV input requires a header and at least one data row")
-    header = [cell.strip() for cell in rows[0]]
-    if any(not name for name in header):
-        raise DomainError("CSV header contains an empty column name")
-    parsed: list[list[float]] = []
+    header = []
+    for index, cell in enumerate(rows[0]):
+        name = cell.strip()
+        if index == 0:
+            name = name.lstrip("\ufeff")
+        header.append(name if name else f"column_{index}")
+    data_rows: list[list[str]] = []
     for line_number, row in enumerate(rows[1:], start=2):
         if len(row) != len(header):
             raise DomainError(f"line {line_number}: expected {len(header)} columns, got {len(row)}")
+        data_rows.append(row)
+    return header, data_rows
+
+
+def parse_csv_table(csv_text: str) -> tuple[list[str], list[list[float]]]:
+    header, data_rows = parse_csv_rows(csv_text)
+    parsed: list[list[float]] = []
+    for line_number, row in enumerate(data_rows, start=2):
         try:
             values = [float(cell) for cell in row]
         except ValueError as error:
@@ -97,7 +134,7 @@ def resolve_xy(
     csv_text = input_spec.get("csv_text")
     if not isinstance(csv_text, str):
         raise DomainError("csv input requires csv_text (resolve local paths before calling the domain layer)")
-    header, rows = parse_csv_table(csv_text)
+    header, data_rows = parse_csv_rows(csv_text)
     if len(header) < 2:
         raise DomainError("CSV requires at least two numeric columns")
     x_index = _match_column(header, parameters.get("x_column"), x_aliases, "x")
@@ -112,10 +149,22 @@ def resolve_xy(
         raise DomainError(f"could not identify y column among {header}; pass parameters.y_column")
     if x_index == y_index:
         raise DomainError("x and y columns must be different")
-    if len(rows) < 2:
+    if len(data_rows) < 2:
         raise DomainError("at least two data rows are required")
-    x = [row[x_index] for row in rows]
-    y = [row[y_index] for row in rows]
+    x: list[float] = []
+    y: list[float] = []
+    for line_number, row in enumerate(data_rows, start=2):
+        try:
+            x_value = float(row[x_index])
+            y_value = float(row[y_index])
+        except ValueError as error:
+            raise DomainError(
+                f"line {line_number}: selected columns ({header[x_index]!r}, {header[y_index]!r}) must be numeric: {error}"
+            ) from error
+        if not (math.isfinite(x_value) and math.isfinite(y_value)):
+            raise DomainError(f"line {line_number}: selected x/y values must be finite")
+        x.append(x_value)
+        y.append(y_value)
     x_label = str(parameters.get("x_label") or header[x_index])
     y_label = str(parameters.get("y_label") or header[y_index])
     return x, y, x_label, y_label
@@ -355,6 +404,7 @@ __all__ = [
     "make_measurement",
     "make_observation",
     "not_quantified",
+    "parse_csv_rows",
     "parse_csv_table",
     "quantified",
     "resolve_xy",

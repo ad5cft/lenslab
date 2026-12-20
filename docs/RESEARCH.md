@@ -139,6 +139,19 @@ capability add, not a replacement for the bright-blob path on this scene.
   ground-truth end-to-end benchmark and a reference-manifest evaluator for
   annotated real footage.
 
+## Real-data validation sweep (2026-12-20)
+
+`lenslab_eval.real_data` / `lenslab-validate-real` fetches public datasets at
+runtime and validates real scientific data across chemistry (SpectraPepper
+Raman spectra), biology (R `Puromycin`, `DNase`, `ChickWeight`), physics
+(R `Indometh`, NOAA tide gauge), astronomy (R `sunspot` records), materials
+(ABS/HIPS/PLA tensile tests), audio (SciPy WAV fixtures), and video (SAM 2
+gallery clips). The sweep found and drove fixes for real-world CSV parsing,
+Michaelis-Menten linearization bias, background-bearing spectral peak fitting,
+multi-mode oscillation period estimation, and source-timing diagnostics. See
+[REAL_DATA_VALIDATION.md](REAL_DATA_VALIDATION.md) and the committed JSON report
+at `docs/real_data_validation_report.json` (26/26 checks across 7 domains).
+
 ## Production API pattern check (2026-12-20)
 
 The backend hardening follows common open-source FastAPI production templates
