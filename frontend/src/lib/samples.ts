@@ -127,6 +127,14 @@ export const DOMAIN_SAMPLES: Record<string, Record<string, DomainSample>> = {
       }).join("\n").replace(/^/, "time_s,displacement\n"),
       parameters: { confidence_level: 0.95 },
     },
+    diffusion: {
+      csv: Array.from({ length: 10 }, (_, index) => {
+        const lag = Number(((index + 1) * 0.1).toFixed(2));
+        const msd = 4 * 0.42 * lag + 0.03 * Math.sin(index * 1.7);
+        return `${lag},${msd.toFixed(5)}`;
+      }).join("\n").replace(/^/, "time_s,msd\n"),
+      parameters: { dimension: 2, confidence_level: 0.95 },
+    },
   },
   astronomy: {
     periodicity: {

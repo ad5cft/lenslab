@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Domains-7%20scientific%20modules-ff6b6b?style=flat-square" alt="7 scientific domain modules">
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/Python%20tests-172%20passing-2ea44f?style=flat-square" alt="Python tests">
+  <img src="https://img.shields.io/badge/Python%20tests-178%20passing-2ea44f?style=flat-square" alt="Python tests">
   <img src="https://img.shields.io/badge/Real%20data-33%2F33%20checks-2ea44f?style=flat-square" alt="Real data validation">
   <img src="https://img.shields.io/badge/Rust%20tests-53%20passing-2ea44f?style=flat-square" alt="Rust tests">
   <img src="https://img.shields.io/badge/Rendered%20GT%20bench-12%2F12-2ea44f?style=flat-square" alt="Rendered benchmark">
@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 7 scientific domain modules plus mechanics, 172 Python tests, 53 Rust kernel tests, 12/12 rendered ground-truth checks, 9/9 real clip smoke checks, V3 versioned contracts">
+  <img src="docs/assets/stats-strip.svg" width="100%" alt="LensLab stats: 7 scientific domain modules plus mechanics, 178 Python tests, 53 Rust kernel tests, 12/12 rendered ground-truth checks, 9/9 real clip smoke checks, V3 versioned contracts">
 </p>
 
 <p align="center">
@@ -219,11 +219,18 @@ curl -s -X POST http://localhost:8000/v1/lab/analyze \
   -d "{\"video_id\":\"$VIDEO_ID\",\"bbox\":[616,285,76,72],\"mode\":\"motion\",\"mass_kg\":0.45}"
 ```
 
-Supported modes: `motion` (velocity, acceleration, momentum, bounces, fitted
-gravity), `growth` (segmented area, growth rate, doubling time), and `color`
-(RGB/HSV/Lab kinetics, colour change ΔE). Add `pixels_per_meter` (or a
-`calibration` object) to convert pixel-space quantities into SI units; without
-it every speed/acceleration/momentum unit explicitly remains in pixels.
+Supported modes: `motion` (velocity vectors, acceleration, momentum vectors,
+kinetic energy, impulse, bounces, fitted gravity, automatic oscillation period),
+`growth` (segmented area, growth rate, doubling time), `color` (RGB/HSV/Lab
+kinetics, colour change ΔE), `particles` (multi-particle/cell detection,
+Kalman+Hungarian tracking, MSD, diffusion coefficient, anomalous exponent), and
+`photometry` (background-subtracted aperture light curves + periodicity). Add
+`pixels_per_meter` (or a `calibration` object) to convert pixel-space
+quantities into SI units; without it every speed/acceleration/momentum unit
+explicitly remains in pixels. Mode-specific detector parameters can be passed
+under `parameters` (e.g. `frame_stride`, particle `threshold_sigma`, `polarity`).
+`GET /v1/ecosystem` reports runtime availability of the optional external
+vision/3D/storage ecosystem (see [`docs/ECOSYSTEM.md`](docs/ECOSYSTEM.md)).
 
 If the console shows "Could not reach LensLab at http://localhost:8000", the API
 is not running or the configured base URL is wrong; start it with `lenslab-api`
@@ -312,8 +319,9 @@ Observation/calibration/recompute corrections rerun the measurement kernel from 
 
 | Suite | Result | What it covers |
 | --- | --- | --- |
-| Python test suite | **172 passing** | API contract/security, domains, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, Video Lab growth/motion/colour, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
+| Python test suite | **178 passing** | API contract/security, domains, diffusion/particles/photometry, model comparison, experiment planning, uncertainty budgets, fusion, tracking, multi-object, Video Lab growth/motion/colour, world revisions/corrections/entities/hypotheses, audio, advice, benchmark harness, real-data regressions, Monte Carlo coverage, adversarial stress regressions |
 | Real-data validation | **33/33 checks across 9 domains** | Internet-sourced Raman spectra, Puromycin/DNase/ChickWeight, Indometh, NOAA tide, sunspot cycles, NOAA Mauna Loa CO₂, BlueBrain eFEL neuron traces, ABS/HIPS/PLA tensile tests, WAV fixtures, SAM 2 video clips |
+| Frontier real-video validation | **5/5 checks** | Real Wikimedia plant timelapse, chemical traffic light, blocked pendulum; real trackpy 1-µm latex-sphere microscopy; real MIT TESS light curve |
 | Reference console | **typecheck + build clean** | Next.js 16 App Router, 7 routes, runtime API base/key settings, shadcn/ui-style components |
 | Rust kernel tests | **53 passing** | OLS/Student-t CIs, bounce detection, reflection, calibration, validation, JSON codec, CLI round-trips |
 | Validation corpus | **8/8 checks across 13 cases** | Synthetic kinematics + rendered blur/camera-motion/occlusion perturbations + calibration-error budget Monte Carlo |
@@ -330,6 +338,7 @@ cargo test --workspace --all-targets
 python -m lenslab_eval --seeds 5
 lenslab-bench --rendered-benchmark
 lenslab-validate-real --output docs/real_data_validation_report.json
+lenslab-validate-frontier --output docs/frontier_validation_report.json
 lenslab-validate-corpus --output docs/validation_corpus_report.json
 lenslab-validate-fusion --output docs/cross_modal_fusion_report.json
 lenslab-validate-experiments --output docs/experiment_planning_report.json
@@ -337,9 +346,11 @@ lenslab-regression-check --baseline old.json --current new.json
 lenslab-bench --reference-manifest path/to/manifest.json
 ```
 
-See [`docs/REAL_DATA_VALIDATION.md`](docs/REAL_DATA_VALIDATION.md) for the
-internet-data validation report: datasets, exact accuracy numbers, defects
-discovered, fixes applied, and honest limitations.
+See [`docs/REAL_DATA_VALIDATION.md`](docs/REAL_DATA_VALIDATION.md) and
+[`docs/FRONTIER_VALIDATION.md`](docs/FRONTIER_VALIDATION.md) for the
+internet-data validation reports: datasets, exact accuracy numbers, defects
+discovered, fixes applied, and honest limitations. The 19-project open-source
+ecosystem assessment is in [`docs/ECOSYSTEM.md`](docs/ECOSYSTEM.md).
 
 **Honest limits are stated in every report:** synthetic/rendered clips are not real-world accuracy claims; reference benchmarks are only as trustworthy as supplied annotations; intervals cover model scatter under stated assumptions unless explicitly extended.
 

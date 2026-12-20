@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "report_kind": "frontier_validation",
+  "generated_at_utc": "2026-12-20T12:17:41Z",
+  "versions": {
+    "python": "3.15.2",
+    "platform": "Linux-7.3.8-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "numpy": "2.5.5",
+    "opencv": "4.14.0",
+    "lenslab": "0.3.0"
+  },
+  "cache_directory": "var/real-data",
+  "sources": {
+    "wikimedia": {
+      "url": "https://commons.wikimedia.org",
+      "note": "Videos fetched at runtime from Wikimedia Commons; licenses shown on each file page."
+    },
+    "trackpy-examples": {
+      "url": "https://github.com/soft-matter/trackpy-examples",
+      "note": "1 micron charge-stabilized latex spheres in water at 24 fps; 1 micron = 2.85 pixels; fetched at runtime, not vendored; repository license metadata NOASSERTION."
+    },
+    "tess_mit": {
+      "url": "https://tess.mit.edu/public/tesstransients/",
+      "note": "MIT TESS public transient light curve lc_2022sfe_cleaned (BTJD, cts/s); fetched at runtime."
+    }
+  },
+  "elapsed_s": 68.209,
+  "summary": {
+    "checks_passed": 5,
+    "checks_total": 5,
+    "failed_checks": [],
+    "passed": true
+  },
+  "domains": {
+    "plant": {
+      "tracked_frames": 280,
+      "area_first_px2": 248.0,
+      "area_last_px2": 21627.0,
+      "growth_rate_per_s": 0.07982218890813494,
+      "doubling_time_s": 8.683640351652953,
+      "r2": 0.5597800560332917
+    },
+    "chemistry": {
+      "peak_delta_e": 81.53373911836294,
+      "variability_percent": 30.047984865747274,
+      "period_s": 45.6903,
+      "periodicity_r2": 0.3812685277901283
+    },
+    "pendulum": {
+      "tracked_frames": 600,
+      "peak_speed_px_s": 309.0483946704859,
+      "oscillation_period_s": 6.185272097805845,
+      "ballistic_suppressed": true
+    },
+    "microscopy": {
+      "tracks": 356,
+      "diffusion_coefficient_um2_s": 0.4797472943348801,
+      "anomalous_exponent": 1.0239621580605447,
+      "msd_fit_r2": 0.9996899155028702
+    },
+    "astronomy": {
+      "rows": 3760,
+      "period_btjd": 13.5,
+      "amplitude": 121.21945614359832,
+      "r2": 0.09932749827138698
+    }
+  },
+  "checks": [
+    {
+      "name": "plant_timelapse_growth_segmentation",
+      "passed": true,
+      "source": "Wikimedia Commons Arabidopsis growth-chamber time-lapse",
+      "elapsed_s": 8.45,
+      "tracked_frames": 280,
+      "sampled_frames": 280,
+      "frame_stride": 5,
+      "area_first_px2": 248.0,
+      "area_last_px2": 21627.0,
+      "area_change_percent": 8620.564516129032,
+      "growth_rate_per_s": 0.07982218890813494,
+      "doubling_time_s": 8.683640351652953,
+      "log_linear_r2": 0.5597800560332917,
+      "warnings": [
+        "processed every 5th frame; timestamps remain source-clock seconds",
+        "log-linear growth fit R\u00b2 is low (0.560); exponential phase may be misspecified"
+      ],
+      "note": "timestamps are source playback seconds; exponential R\u00b2 is reported honestly even when growth changes regime"
+    },
+    {
+      "name": "chemistry_traffic_light_colour_and_lightcurve",
+      "passed": true,
+      "source": "Wikimedia Commons Chemical traffic light.webm",
+      "elapsed_s": 32.05,
+      "color_tracked_frames": 254,
+      "color_stride": 6,
+      "peak_delta_e_cie76": 81.53373911836294,
+      "brightness_change_percent": -8.152974543559797,
+      "lightcurve_variability_percent": 30.047984865747274,
+      "weak_period_estimate_s": 45.6903,
+      "periodicity_r2": 0.3812685277901283,
+      "photometry_warnings": [
+        "dominant frequency is near the search boundary; extend min_period/max_period to check"
+      ],
+      "note": "chemical traffic-light oscillations are not assumed sinusoidal; weak periodicity is reported with its low R\u00b2 rather than hidden"
+    },
+    {
+      "name": "pendulum_motion_and_oscillation",
+      "passed": true,
+      "source": "Wikimedia Commons Blocked-pendulum-slow-motion.webm",
+      "elapsed_s": 10.29,
+      "selection_bbox": [
+        1002,
+        450,
+        70,
+        64
+      ],
+      "tracked_frames": 600,
+      "peak_speed_px_s": 309.0483946704859,
+      "peak_acceleration_px_s2": 1241.627359414769,
+      "peak_momentum": 61.80967893409718,
+      "oscillation_period_s": 6.185272097805845,
+      "oscillation_period_half_width_s": 0.030262464592504267,
+      "ballistic_metrics_suppressed": true,
+      "warnings": [
+        "oscillatory motion detected; bounce/gravity metrics suppressed"
+      ],
+      "note": "period is in source slow-motion playback seconds; constrained pendulum motion must not be reported as free-fall gravity"
+    },
+    {
+      "name": "microscopy_latex_sphere_diffusion",
+      "passed": true,
+      "source": "soft-matter/trackpy-examples bulk_water (1 micron latex spheres, 24 fps, 1 micron = 2.85 px)",
+      "elapsed_s": 16.83,
+      "tracks": 356,
+      "diffusion_coefficient_um2_s": 0.4797472943348801,
+      "stokes_einstein_reference_um2_s": [
+        0.436,
+        0.491
+      ],
+      "acceptance_range_um2_s": [
+        0.35,
+        0.65
+      ],
+      "anomalous_exponent": 1.0239621580605447,
+      "msd_fit_r2": 0.9996899155028702,
+      "mean_speed_um_s": 4.836493314151676,
+      "warnings": [
+        "track-66 closed after 2 missing frames at frame 2",
+        "track-79 closed after 2 missing frames at frame 2",
+        "track-107 closed after 2 missing frames at frame 2",
+        "track-129 closed after 2 missing frames at frame 2",
+        "track-130 closed after 2 missing frames at frame 2"
+      ],
+      "note": "reference is approximate Stokes-Einstein for 1 um diameter spheres in water at 20-25 C; validation video is 60 frames (2.5 s)"
+    },
+    {
+      "name": "astronomy_tess_real_lightcurve",
+      "passed": true,
+      "source": "MIT TESS public transient light curve lc_2022sfe_cleaned",
+      "elapsed_s": 0.48,
+      "valid_rows": 3760,
+      "span_btjd": 27.159369999999853,
+      "flux_median": 116.2452,
+      "period_btjd": 13.5,
+      "amplitude_flux": 121.21945614359832,
+      "sinusoid_r2": 0.09932749827138698,
+      "warnings": [
+        "dominant frequency is near the search boundary; extend min_period/max_period to check",
+        "dominant sinusoid explains little variance (R\u00b2=0.099); periodicity may be weak or non-sinusoidal"
+      ],
+      "note": "real TESS light curve with negative background-subtracted fluxes and outliers; a finite single-sinusoid fit is checked but a weak R\u00b2 is not treated as a detection"
+    }
+  ],
+  "limitations": [
+    "real-video validation measures operational measurements on public clips, not annotated ground truth for every frame",
+    "microscopy diffusion is compared with an approximate Stokes-Einstein reference for 1 micron spheres in water at 20-25 C and a 2.5 s clip",
+    "plant timelapse timestamps are video playback seconds, not days; growth rate units follow the video clock",
+    "the TESS target is a real light curve, not guaranteed to be strongly periodic; a low-R2 period is reported as a weak fit",
+    "availability depends on upstream Wikimedia/GitHub/MIT TESS URLs"
+  ]
+}

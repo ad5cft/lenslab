@@ -214,3 +214,17 @@ file-backed job store instead of adding Redis/Celery/PostgreSQL so the
 deployment remains dependency-light; the job record and HTTP contracts are
 stable enough to swap in a durable queue later. See
 [PRODUCTION.md](PRODUCTION.md).
+
+## 19-repository generalization assessment (2026-12-20)
+
+The user-supplied open-source ecosystem (VGGT, COLMAP, CoTracker, SAM 2,
+Open3D, Warp, DUSt3R, Nerfstudio, TAPNet, napari, PhysicsNeMo, Newton,
+scikit-image, trackpy, FiftyOne, GTSAM, xarray, Zarr, CVAT) was inspected and
+mapped to LensLab capabilities. Full license/role/decision table is in
+[ECOSYSTEM.md](ECOSYSTEM.md); `GET /v1/ecosystem` reports runtime availability.
+Implemented now: multi-particle DoG tracking + MSD/diffusion (`particles`
+mode + `physics.diffusion`), aperture photometry/periodicity (`photometry`
+mode), pendulum oscillation detection with suppression of false ballistic
+metrics, growth/colour auto-striding for long videos, and the capability
+endpoint. Optional heavy neural/3D providers remain isolated because they need
+GPU/PyTorch/weights and/or license review.

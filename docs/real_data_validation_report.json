@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "report_kind": "real_data_validation",
-  "generated_at_utc": "2026-12-20T07:36:02.939821+00:00",
+  "generated_at_utc": "2026-12-20T12:17:34.934855+00:00",
   "versions": {
     "python": "3.15.2",
     "platform": "Linux-7.3.8-300.fc45.x86_64-x86_64-with-glibc2.44",
@@ -59,7 +59,7 @@
       "note": "Real-world video clips for decode/tracking robustness and juggle smoke benchmark."
     }
   },
-  "elapsed_s": 56.722,
+  "elapsed_s": 61.841,
   "summary": {
     "checks_passed": 33,
     "checks_total": 33,
@@ -356,7 +356,7 @@
       "spectra": 196,
       "processed": 196,
       "failures": 0,
-      "elapsed_s": 7.091
+      "elapsed_s": 6.826
     },
     {
       "name": "chemistry_real_peak_fit_consistency",

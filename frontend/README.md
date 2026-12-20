@@ -9,7 +9,7 @@ response payloads for engineers building on the API.
 
 | Route | Purpose |
 | --- | --- |
-| `/` and `/lab` | **Video Lab**: upload/drop a video, draw a selection box on the object, choose Motion / Growth / Color, inspect metrics, graphs, video overlay and raw result. |
+| `/` and `/lab` | **Video Lab**: upload/drop a video, draw a selection box (or analyze full frame for particles), choose Motion / Growth / Color / Particles / Light, inspect metrics, graphs (click graphs to seek the video), video overlay, CSV/JSON export and raw result. |
 | `/domains` | Sample-enabled lab for the seven scientific domain modules (chemistry, biology, physics, astronomy, materials, earth, neuroscience) with live measurements and charts. |
 | `/overview` | API status, probes, metrics, domains and endpoint index. |
 | `/analysis` | Sync analyses (`POST /v1/analyses`), async analysis jobs, video pipeline, pipeline jobs and artifacts. |
@@ -22,11 +22,13 @@ response payloads for engineers building on the API.
 1. Drop a video or choose a recent upload.
 2. Drag a box (or click) on the first frame over the ball, leaf or coloured region.
 3. Pick a mode:
-   - **Motion** — local-quadratic velocity/acceleration, momentum (mass input), bounces, fitted gravity and restitution.
+   - **Motion** — local-quadratic velocity/acceleration, momentum vector + magnitude (mass input), kinetic energy, impulse, bounces/gravity when ballistic, automatic oscillation period for pendulums/springs.
    - **Growth** — Lab-space foreground segmentation area over time, exponential growth rate and doubling time through the biology domain.
    - **Color** — RGB/HSV/Lab colour channels, ΔE colour change, hue/brightness kinetics.
+   - **Particles** — detects/tracks multiple cells, beads, droplets or moving spots across the full frame (or an optional ROI), reports speed distribution, MSD, diffusion coefficient and anomalous exponent.
+   - **Light** — background-subtracted aperture photometry light curve, variability and periodicity (e.g. variable star / blinking light).
 4. Optionally open **Scale & mass** to enter `px/m` and `kg`; without a scale, units stay explicitly in pixels.
-5. Press **Analyze selection**. The video overlay shows the trajectory/box; the readout, graphs and raw JSON update from `POST /v1/lab/analyze`.
+5. Press **Analyze**. The video overlay shows trajectories/boxes; the readout, graphs and raw JSON update from `POST /v1/lab/analyze`. Click a time-series graph to jump the video to that instant. Download JSON or measurement CSV from the readout.
 
 ## Configuration
 

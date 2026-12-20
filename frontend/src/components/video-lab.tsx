@@ -4,8 +4,10 @@ import * as React from "react";
 import {
   Activity,
   ChevronDown,
+  Download,
   Film,
   Loader2,
+  Microscope,
   Palette,
   Pause,
   Play,
@@ -13,6 +15,7 @@ import {
   Ruler,
   Sparkles,
   Sprout,
+  Sun,
   Upload,
   Weight,
 } from "lucide-react";
@@ -45,12 +48,16 @@ const MODES: Array<{
   { id: "motion", label: "Motion", icon: Activity },
   { id: "growth", label: "Growth", icon: Sprout },
   { id: "color", label: "Color", icon: Palette },
+  { id: "particles", label: "Particles", icon: Microscope },
+  { id: "photometry", label: "Light", icon: Sun },
 ];
 
 const PRIORITY: Record<LabMode, string[]> = {
-  motion: ["peak-speed", "peak-acceleration", "peak-momentum", "gravity", "bounce-count", "restitution", "median-speed"],
+  motion: ["peak-speed", "peak-acceleration", "peak-momentum", "oscillation-period", "gravity", "bounce-count", "peak-kinetic-energy", "impulse", "restitution", "median-speed"],
   growth: ["growth-rate", "doubling-time", "area-change", "growth-r2", "area-rate", "area-r2"],
   color: ["delta-e-max", "brightness-change", "hue-shift", "brightness-half-life"],
+  particles: ["particle-count", "diffusion-coefficient", "anomalous-exponent", "mean-speed", "mean-drift-speed", "msd-fit-r2", "mean-track-duration"],
+  photometry: ["period", "relative-variability", "mean-flux", "amplitude", "periodicity-r2"],
 };
 
 function clampRect(rect: Rect, width: number, height: number): Rect {
@@ -365,6 +372,42 @@ export function VideoLab() {
       ctx.restore();
     }
 
+    if (result && result.tracks && result.tracks.length > 0) {
+      result.tracks.forEach((track, trackIndex) => {
+        if (track.points.length < 2) return;
+        const color = seriesColor(trackIndex);
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.7;
+        ctx.lineWidth = unit * 1.1;
+        ctx.beginPath();
+        track.points.forEach((point, index) => {
+          if (index === 0) ctx.moveTo(point[1], point[2]);
+          else ctx.lineTo(point[1], point[2]);
+        });
+        ctx.stroke();
+        let nearest = track.points[0];
+        let bestDelta = Infinity;
+        for (const point of track.points) {
+          const delta = Math.abs(point[0] - currentTime);
+          if (delta < bestDelta) {
+            bestDelta = delta;
+            nearest = point;
+          }
+        }
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = color;
+        ctx.shadowColor = color;
+        ctx.shadowBlur = unit * 4;
+        ctx.beginPath();
+        ctx.arc(nearest[1], nearest[2], Math.max(3, unit * 2), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+
     if (result && result.boxes.length > 0) {
       let nearest = result.boxes[0];
       let bestDelta = Infinity;
@@ -390,8 +433,11 @@ export function VideoLab() {
     }
   }, [natural, selection, draft, result, currentTime]);
 
+  const requiresSelection = mode !== "particles";
+
   const analyze = async () => {
-    if (!selection || !natural || !videoSrc) return;
+    if (!natural || !videoSrc) return;
+    if (requiresSelection && !selection) return;
     const mass = massKg.trim() === "" ? 1 : Number(massKg);
     if (!Number.isFinite(mass) || mass <= 0) {
       setError("Mass must be a positive number.");
@@ -418,13 +464,13 @@ export function VideoLab() {
         setUploadedVideoId(videoId);
         setRecentVideos((current) => [uploaded, ...current.filter((item) => item.video_id !== videoId)].slice(0, 6));
       }
-      setBusyStage("Tracking selection…");
+      setBusyStage(mode === "particles" ? "Detecting particles…" : mode === "photometry" ? "Measuring light curve…" : "Tracking selection…");
       const body: Record<string, unknown> = {
         video_id: videoId,
-        bbox: [selection.x, selection.y, selection.w, selection.h],
         mode,
         mass_kg: mass,
       };
+      if (selection) body.bbox = [selection.x, selection.y, selection.w, selection.h];
       if (ppm !== null) body.pixels_per_meter = ppm;
       const response = await api<VideoLabResult>("/v1/lab/analyze", { method: "POST", body });
       setResult(response);
@@ -495,6 +541,44 @@ export function VideoLab() {
 
   const selectedMode = MODES.find((item) => item.id === mode) ?? MODES[0];
   const SelectedModeIcon = selectedMode.icon;
+
+  const downloadResult = (format: "json" | "csv", payload: VideoLabResult) => {
+    let content: string;
+    let mime: string;
+    let extension: string;
+    if (format === "json") {
+      content = JSON.stringify(payload, null, 2);
+      mime = "application/json";
+      extension = "json";
+    } else {
+      const rows = [
+        ["id", "label", "value", "unit", "uncertainty", "status", "method"],
+        ...payload.measurements.map((item) => [
+          item.id,
+          item.label,
+          item.value ?? "",
+          item.unit,
+          item.uncertainty ?? "",
+          item.status,
+          item.method,
+        ]),
+      ];
+      content = rows
+        .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+        .join("\n");
+      mime = "text/csv";
+      extension = "csv";
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${payload.analysis_id || "lenslab"}-${payload.mode}.${extension}`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <div className="mx-auto w-full max-w-6xl space-y-5">
@@ -616,7 +700,7 @@ export function VideoLab() {
                   onPointerUp={onPointerUp}
                   onPointerCancel={onPointerCancel}
                 />
-                {!selection && !draft ? (
+                {!selection && !draft && mode !== "particles" ? (
                   <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/65 px-3 py-1 text-[11px] text-white/85 backdrop-blur">
                     Drag over the object
                   </div>
@@ -662,7 +746,11 @@ export function VideoLab() {
               ) : null}
               {result ? (
                 <Badge variant={result.tracking.status === "ok" ? "success" : "warning"}>
-                  {result.tracking.tracked_frame_count}/{result.tracking.frame_count} frames
+                  {result.tracking.tracked_frame_count}/
+                  {result.tracking.sampled_frame_count ?? result.tracking.frame_count} frames
+                  {result.tracking.frame_stride && result.tracking.frame_stride > 1
+                    ? ` · 1/${result.tracking.frame_stride}`
+                    : ""}
                 </Badge>
               ) : null}
             </div>
@@ -738,7 +826,7 @@ export function VideoLab() {
                 className="mt-3 w-full shadow-[0_0_36px_-16px] shadow-primary/70"
                 size="lg"
                 onClick={() => void analyze()}
-                disabled={!selection || Boolean(busyStage)}
+                disabled={(!selection && requiresSelection) || Boolean(busyStage)}
               >
                 {busyStage ? (
                   <>
@@ -746,7 +834,14 @@ export function VideoLab() {
                   </>
                 ) : (
                   <>
-                    <Sparkles className="size-4" /> {selection ? "Analyze selection" : "Select an object"}
+                    <Sparkles className="size-4" />
+                    {mode === "particles"
+                      ? selection
+                        ? "Analyze region"
+                        : "Analyze full frame"
+                      : selection
+                        ? "Analyze selection"
+                        : "Select an object"}
                   </>
                 )}
               </Button>
@@ -758,7 +853,25 @@ export function VideoLab() {
                   <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
                     Readout
                   </div>
-                  <Badge variant="outline">{result.mode}</Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant="outline">{result.mode}</Badge>
+                    <button
+                      type="button"
+                      onClick={() => downloadResult("json", result)}
+                      className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground"
+                      title="Download JSON"
+                    >
+                      <Download className="size-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => downloadResult("csv", result)}
+                      className="rounded-md px-1 py-0.5 font-mono text-[9px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground"
+                      title="Download measurements CSV"
+                    >
+                      CSV
+                    </button>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   {orderedMeasurements.slice(0, 6).map((measurement) => (
@@ -808,7 +921,11 @@ export function VideoLab() {
               </div>
             ) : (
               <div className="rounded-2xl border border-dashed border-border/70 bg-background/20 px-4 py-6 text-center text-xs text-muted-foreground">
-                {selection ? "Ready." : "Draw a box on the video."}
+                {mode === "particles"
+                  ? "No box needed — analyses full frame."
+                  : selection
+                    ? "Ready."
+                    : "Draw a box on the video."}
               </div>
             )}
           </div>
@@ -846,6 +963,18 @@ export function VideoLab() {
               yLabel={chartDefinition.y_label}
               markers={chartMarkers}
               height={270}
+              onSeek={
+                chartDefinition.id !== "msd" &&
+                chartDefinition.id !== "speed-distribution" &&
+                chartDefinition.x_label.toLowerCase().includes("time")
+                  ? (x) => {
+                      const video = videoRef.current;
+                      const next = Math.max(0, Math.min(duration || x, x));
+                      if (video) video.currentTime = next;
+                      setCurrentTime(next);
+                    }
+                  : undefined
+              }
             />
           ) : null}
         </div>

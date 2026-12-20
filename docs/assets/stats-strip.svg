@@ -22,7 +22,7 @@
       <rect width="182" height="172" rx="14" fill="#f8fafc" stroke="#e2e8f0"/>
       <rect width="182" height="6" rx="3" fill="#ef4444"/>
       <circle cx="158" cy="26" r="4" fill="#ef4444"/>
-      <text x="20" y="76" font-size="38" font-weight="800" fill="#ef4444">172</text>
+      <text x="20" y="76" font-size="38" font-weight="800" fill="#ef4444">178</text>
       <text x="20" y="104" font-size="14" font-weight="700" fill="#0f172a">Python tests passing</text>
       <text x="20" y="124" font-size="11" fill="#64748b">API · pipeline · domains</text>
       <text x="20" y="140" font-size="11" fill="#64748b">fusion · budgets · planning</text>

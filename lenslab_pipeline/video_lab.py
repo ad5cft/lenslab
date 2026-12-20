@@ -23,9 +23,11 @@ import numpy as np
 
 from lenslab_domains import DomainError, analyze_domain
 from lenslab_domains.statistics import StatisticsError, ols_linear
-from lenslab_video.region_tracker import RegionTrackResult, VALID_MODES, track_selected_region
+from lenslab_video import extract_aperture_photometry, track_particles, track_selected_region
 
 from .pipeline import _analyze_track, _validate_calibration
+
+VALID_LAB_MODES = ("motion", "growth", "color", "particles", "photometry")
 
 COLORS = [
     "#38bdf8",
@@ -167,25 +169,506 @@ def _mean_measurements(measurements: list[dict[str, Any]]) -> list[dict[str, Any
     return [item for item in measurements if item.get("value") is not None]
 
 
+def _count_video_frames(path: Path) -> int:
+    import cv2
+
+    capture = cv2.VideoCapture(str(path))
+    if not capture.isOpened():
+        return 0
+    count = 0
+    while capture.grab():
+        count += 1
+    capture.release()
+    return count
+
+
+def _unit_context(calibration: dict[str, float] | None) -> tuple[float, str, str, str, str, str]:
+    if calibration is None:
+        return 1.0, "px", "px/s", "px/s²", "px²", "px²/s"
+    meters_per_pixel = float(calibration["reference_m"]) / float(calibration["reference_px"])
+    return meters_per_pixel, "m", "m/s", "m/s²", "m²", "m²/s"
+
+
+def _analyze_particles_lab(
+    path: Path,
+    *,
+    roi: tuple[int, int, int, int] | None,
+    analysis_id: str,
+    video_id: str | None,
+    calibration: dict[str, float] | None,
+    parameters: dict[str, Any] | None,
+) -> dict[str, Any]:
+    params = dict(parameters or {})
+    length_scale, length_unit, speed_unit, _, area_unit, diffusion_unit = _unit_context(calibration)
+    try:
+        max_distance = (
+            None if params.get("max_distance_px") is None
+            else float(params["max_distance_px"])
+        )
+        multi = track_particles(
+            path,
+            roi=roi,
+            polarity=str(params.get("polarity", "auto")),
+            min_area=int(params.get("min_area", 4)),
+            max_area=int(params.get("max_area", 0)),
+            threshold_sigma=float(params.get("threshold_sigma", 3.0)),
+            blur_sigma=float(params.get("blur_sigma", 1.2)),
+            background_sigma=float(params.get("background_sigma", 18.0)),
+            max_blobs=int(params.get("max_blobs", 80)),
+            max_distance_px=max_distance,
+            max_missing=int(params.get("max_missing", 4)),
+            min_points=int(params.get("min_points", 4)),
+        )
+    except ValueError as error:
+        raise ValueError(f"invalid particle tracking parameter: {error}") from error
+
+    tracks_payload: list[dict[str, Any]] = []
+    track_speeds: list[float] = []
+    track_drifts: list[float] = []
+    track_durations: list[float] = []
+    point_tracks: list[list[Any]] = []
+    unique_frames: set[int] = set()
+    max_frame_index = 0
+    min_time = math.inf
+    max_time = -math.inf
+    for index, track in enumerate(multi.tracks):
+        points = list(track.points)
+        if len(points) < 2:
+            continue
+        times = np.asarray([point.timestamp_s for point in points], dtype=np.float64)
+        xs = np.asarray([point.x_px for point in points], dtype=np.float64)
+        ys = np.asarray([point.y_px for point in points], dtype=np.float64)
+        deltas = np.diff(times)
+        steps = np.hypot(np.diff(xs), np.diff(ys)) * length_scale
+        valid = deltas > 0.0
+        if valid.any():
+            mean_speed = float(np.mean(steps[valid] / deltas[valid]))
+        else:
+            mean_speed = 0.0
+        duration = float(times[-1] - times[0])
+        net_distance = float(math.hypot(xs[-1] - xs[0], ys[-1] - ys[0]) * length_scale)
+        drift_speed = net_distance / duration if duration > 0.0 else 0.0
+        track_speeds.append(mean_speed)
+        track_drifts.append(drift_speed)
+        track_durations.append(duration)
+        for point in points:
+            unique_frames.add(int(point.frame_index))
+            max_frame_index = max(max_frame_index, int(point.frame_index))
+        min_time = min(min_time, float(times[0]))
+        max_time = max(max_time, float(times[-1]))
+        xy_points = [
+            [round(float(point.timestamp_s), 6), round(float(point.x_px), 4), round(float(point.y_px), 4)]
+            for point in points
+        ]
+        point_tracks.append(xy_points)
+        tracks_payload.append({
+            "id": f"track-{index + 1}",
+            "points": xy_points,
+            "mean_speed": round(mean_speed, 6),
+            "drift_speed": round(drift_speed, 6),
+            "duration_s": round(duration, 6),
+        })
+
+    frame_count = max(max_frame_index + 1, 1)
+    duration = max(0.0, max_time - min_time) if math.isfinite(min_time) else 0.0
+    warnings = list(multi.warnings)
+    limitations: list[str] = [
+        "particle detection uses grayscale difference-of-Gaussians thresholding; dim, overlapping, or out-of-focus objects may be missed or merged",
+        "identity linking uses a Kalman + Hungarian heuristic; trajectories can swap when particles cross with similar appearance",
+        "MSD diffusion estimates assume stationary motion over the observed window; finite track length biases D and alpha",
+        "intensity-based detection is not a calibrated concentration, viability, or species measurement",
+    ]
+    series: list[dict[str, Any]] = []
+    charts: list[dict[str, Any]] = []
+    measurements: list[dict[str, Any]] = []
+    domain_results: dict[str, Any] = {}
+
+    # Mean squared displacement across all tracks and lags.
+    max_len = max((len(track.get("points", [])) for track in tracks_payload), default=0)
+    max_lag = min(30, max(1, max_len // 3))
+    lag_times: list[float] = []
+    msd_values: list[float] = []
+    for lag in range(1, max_lag + 1):
+        dt_pairs: list[float] = []
+        msd_pairs: list[float] = []
+        for track in multi.tracks:
+            points = list(track.points)
+            for first in range(0, len(points) - lag):
+                second = first + lag
+                dt = points[second].timestamp_s - points[first].timestamp_s
+                if dt <= 0.0:
+                    continue
+                dx = (points[second].x_px - points[first].x_px) * length_scale
+                dy = (points[second].y_px - points[first].y_px) * length_scale
+                dt_pairs.append(float(dt))
+                msd_pairs.append(float(dx * dx + dy * dy))
+        if len(msd_pairs) >= 2:
+            lag_times.append(float(np.mean(dt_pairs)))
+            msd_values.append(float(np.mean(msd_pairs)))
+    msd_unit = "m²" if length_unit == "m" else "px²"
+    msd_y_label = "msd_m2" if length_unit == "m" else "msd_px2"
+    lag_array = np.asarray(lag_times, dtype=np.float64)
+    msd_array = np.asarray(msd_values, dtype=np.float64)
+    fit_values: np.ndarray | None = None
+    if len(lag_times) >= 2:
+        series.append(_series("msd", "Measured MSD", msd_unit, lag_array, msd_array))
+    if len(lag_times) >= 4:
+        try:
+            diffusion_result = analyze_domain(
+                "physics", "diffusion",
+                input_spec={"type": "series", "x": lag_times, "y": msd_values},
+                parameters={
+                    "x_label": "s",
+                    "y_label": msd_unit,
+                    "dimension": 2,
+                    "confidence_level": 0.95,
+                },
+                analysis_id=f"{analysis_id}-diffusion",
+            )
+            domain_results["physics_diffusion"] = diffusion_result
+            measured = {item["id"]: item for item in diffusion_result.get("measurements", [])}
+            coefficient = measured.get("diffusion-coefficient", {})
+            exponent = measured.get("anomalous-exponent", {})
+            r_squared = measured.get("msd-fit-r-squared", {})
+            if coefficient.get("value") is not None:
+                unc = coefficient.get("uncertainty")
+                measurements.append(_measurement(
+                    "diffusion-coefficient", "Diffusion coefficient", float(coefficient["value"][0]),
+                    str(coefficient.get("unit") or diffusion_unit),
+                    uncertainty=float(unc[0]) if unc else None,
+                    note="MSD = 4·D·τ^α (2D)",
+                    method="log_log_msd_power_law_fit",
+                    limitations=[
+                        "D assumes normal diffusive scaling at alpha=1; alpha is reported separately",
+                        "finite track length and localization error bias MSD",
+                    ],
+                ))
+            if exponent.get("value") is not None:
+                unc = exponent.get("uncertainty")
+                measurements.append(_measurement(
+                    "anomalous-exponent", "Anomalous exponent", float(exponent["value"][0]), "dimensionless",
+                    uncertainty=float(unc[0]) if unc else None,
+                    note="1 = Brownian; <1 subdiffusive; >1 superdiffusive",
+                    method="ordinary_least_squares_log_msd_vs_log_lag",
+                    limitations=["mixed or drifting populations can average to a misleading exponent"],
+                ))
+            if r_squared.get("value") is not None:
+                measurements.append(_measurement(
+                    "msd-fit-r2", "MSD fit R²", float(r_squared["value"][0]), "dimensionless",
+                    method="ordinary_least_squares_log_msd_vs_log_lag",
+                    limitations=["descriptive goodness of fit in log-log space"],
+                ))
+            model = (diffusion_result.get("models") or [{}])[0]
+            prefactor = model.get("prefactor_K")
+            alpha = model.get("anomalous_exponent")
+            if prefactor is not None and alpha is not None and len(lag_times) >= 2:
+                fit_values = np.asarray(prefactor, dtype=np.float64) * (lag_array ** float(alpha))
+                series.append(_series("msd_fit", "Power-law fit", msd_unit, lag_array, fit_values))
+            warnings.extend(str(item) for item in diffusion_result.get("warnings", []))
+        except DomainError as error:
+            warnings.append(f"MSD power-law fit skipped: {error}")
+
+    mean_speeds = float(np.mean(track_speeds)) if track_speeds else None
+    median_speeds = float(np.median(track_speeds)) if track_speeds else None
+    mean_drift = float(np.mean(track_drifts)) if track_drifts else None
+    mean_duration = float(np.mean(track_durations)) if track_durations else None
+    measurements[:0] = [
+        _measurement(
+            "particle-count", "Particles tracked", int(len(tracks_payload)), "tracks",
+            note="minimum track length enforced",
+            method="dog_blob_detection_kalman_hungarian_linking",
+            limitations=["count depends on threshold, min_area, and minimum track length"],
+        ),
+        _measurement(
+            "mean-speed", "Mean speed", mean_speeds, speed_unit,
+            note=f"median {median_speeds:.3g} {speed_unit}" if median_speeds is not None else None,
+            method="track_step_displacement_over_time",
+            limitations=["measures projected 2D motion only"],
+        ),
+        _measurement(
+            "mean-drift-speed", "Mean drift speed", mean_drift, speed_unit,
+            note="net displacement / track duration",
+            method="net_track_displacement_over_time",
+            limitations=["directed flow and confined diffusion are not separated"],
+        ),
+        _measurement(
+            "mean-track-duration", "Mean track duration", mean_duration, "s",
+            method="mean_track_time_span",
+            limitations=["short tracks truncate long-time MSD"],
+        ),
+    ]
+    if len(track_speeds) >= 1:
+        bin_count = min(8, max(1, len(track_speeds)))
+        counts, edges = np.histogram(np.asarray(track_speeds, dtype=np.float64), bins=bin_count)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        series.append(_series("speed_histogram", "Track speed distribution", "tracks", centers, counts.astype(float)))
+        charts.append({
+            "id": "speed-distribution",
+            "label": "Speed distribution",
+            "x_label": speed_unit,
+            "y_label": "tracks",
+            "series_ids": ["speed_histogram"],
+        })
+    if len(lag_times) >= 2:
+        charts.insert(0, {
+            "id": "msd",
+            "label": "MSD",
+            "x_label": "lag time (s)",
+            "y_label": msd_unit,
+            "series_ids": ["msd", "msd_fit"] if fit_values is not None else ["msd"],
+        })
+
+    unique_time_basis = multi.tracks[0].time_basis if multi.tracks else "unknown"
+    result = {
+        "schema_version": 1,
+        "result_kind": "video_lab",
+        "analysis_id": analysis_id,
+        "video_id": video_id,
+        "mode": "particles",
+        "source": {
+            "filename": path.name,
+            "width": multi.width,
+            "height": multi.height,
+            "fps": multi.fps,
+            "frame_count": frame_count,
+            "duration_s": duration,
+        },
+        "selection": {
+            "bbox": [int(v) for v in roi] if roi is not None else [0, 0, multi.width, multi.height],
+            "roi_selected": roi is not None,
+        },
+            "tracking": {
+            "provider": multi.provider,
+            "status": "ok" if len(unique_frames) >= 0.7 * frame_count else "degraded",
+            "time_basis": unique_time_basis,
+            "frame_count": frame_count,
+            "tracked_frame_count": len(unique_frames),
+            "sampled_frame_count": frame_count,
+            "frame_stride": 1,
+            "coverage": len(unique_frames) / frame_count if frame_count else 0.0,
+            "warnings": warnings,
+            "sources": [multi.provider],
+        },
+        "series": series,
+        "charts": charts,
+        "measurements": _mean_measurements(measurements),
+        "events": [],
+        "path": point_tracks[0] if len(point_tracks) == 1 else [],
+        "boxes": [],
+        "tracks": tracks_payload,
+        "domain_results": domain_results,
+        "warnings": warnings,
+        "limitations": limitations,
+        "provenance": {
+            "module": "lenslab_pipeline.video_lab",
+            "tracker": "lenslab_video.particle_tracker",
+            "detection_backend": "opencv_difference_of_gaussians_components",
+            "linking_backend": "lenslab_video.multi.kalman_hungarian",
+            "parameters": params,
+            "calibration": calibration,
+            "length_unit": length_unit,
+            "note": "inspired by scikit-image blob detection and trackpy MSD workflows; implemented with numpy/opencv for CPU portability",
+        },
+    }
+    return _finite(result)
+
+
+def _analyze_photometry_lab(
+    path: Path,
+    *,
+    bbox: tuple[int, int, int, int],
+    analysis_id: str,
+    video_id: str | None,
+    calibration: dict[str, float] | None,
+    parameters: dict[str, Any] | None,
+) -> dict[str, Any]:
+    params = dict(parameters or {})
+    ring_raw = params.get("ring_margin")
+    ring_margin = None if ring_raw is None else int(ring_raw)
+    photometry = extract_aperture_photometry(path, tuple(int(v) for v in bbox), ring_margin=ring_margin)
+    samples = list(photometry.samples)
+    times = np.asarray([sample.timestamp_s for sample in samples], dtype=np.float64)
+    flux = np.asarray([sample.flux for sample in samples], dtype=np.float64)
+    raw = np.asarray([sample.raw_mean for sample in samples], dtype=np.float64)
+    background = np.asarray([sample.background_mean for sample in samples], dtype=np.float64)
+    duration = float(times[-1] - times[0])
+    warnings = list(photometry.warnings)
+    limitations = [
+        "video luminance is not calibrated magnitude or radiometric flux; camera gain, gamma, exposure and white balance affect the signal",
+        "background subtraction assumes the surrounding annulus represents the local sky/background",
+        "periodic analysis fits one sinusoid; non-sinusoidal transients, eclipses, or multiple modes need model comparison",
+    ]
+    mean_flux = float(np.mean(flux)) if flux.size else None
+    std_flux = float(np.std(flux)) if flux.size else None
+    relative_variability = (
+        100.0 * std_flux / abs(mean_flux)
+        if mean_flux is not None and std_flux is not None and abs(mean_flux) > 1e-9
+        else None
+    )
+    series = [
+        _series("flux", "Background-subtracted flux", "brightness (0–255)", times, flux),
+        _series("raw_mean", "Raw aperture mean", "brightness (0–255)", times, raw),
+        _series("background", "Background mean", "brightness (0–255)", times, background),
+    ]
+    charts: list[dict[str, Any]] = [{
+        "id": "lightcurve",
+        "label": "Light curve",
+        "x_label": "time (s)",
+        "y_label": "flux",
+        "series_ids": ["flux"],
+    }]
+    measurements: list[dict[str, Any]] = [
+        _measurement(
+            "mean-flux", "Mean flux", mean_flux, "brightness (0–255)",
+            method="mean_luminance_aperture_minus_background_annulus",
+            limitations=["arbitrary camera brightness units, not calibrated flux"],
+        ),
+        _measurement(
+            "relative-variability", "Variability", relative_variability, "%",
+            note=f"std {std_flux:.3g} brightness units" if std_flux is not None else None,
+            method="std_over_abs_mean_background_subtracted_flux",
+            limitations=["relative variability depends on aperture and exposure stability"],
+        ),
+    ]
+    domain_results: dict[str, Any] = {}
+    if len(times) >= 8 and np.std(flux) > 0.0:
+        try:
+            periodicity = analyze_domain(
+                "astronomy", "periodicity",
+                input_spec={"type": "series", "x": times.tolist(), "y": flux.tolist()},
+                parameters={
+                    "x_label": "time_s",
+                    "y_label": "flux",
+                    "confidence_level": 0.95,
+                    "bootstrap_samples": int(params.get("bootstrap_samples", 48)),
+                    "seed": int(params.get("seed", 0)),
+                },
+                analysis_id=f"{analysis_id}-periodicity",
+            )
+            domain_results["astronomy_periodicity"] = periodicity
+            measured = {item["id"]: item for item in periodicity.get("measurements", [])}
+            period = measured.get("periodicity-period", {})
+            amplitude = measured.get("periodicity-amplitude", {})
+            r2 = measured.get("periodicity-r-squared", {})
+            if period.get("value") is not None:
+                period_unc = period.get("uncertainty")
+                measurements.append(_measurement(
+                    "period", "Dominant period", float(period["value"][0]), "s",
+                    uncertainty=float(period_unc[0]) if period_unc else None,
+                    method="residual_bootstrap_sinusoid_periodogram",
+                    limitations=["single-sinusoid model; weak modulation can still produce a period estimate"],
+                ))
+            if amplitude.get("value") is not None:
+                measurements.append(_measurement(
+                    "amplitude", "Sinusoid amplitude", float(amplitude["value"][0]), "flux",
+                    method="least_squares_sinusoid_fit",
+                    limitations=["amplitude is half peak-to-peak of a single sinusoid"],
+                ))
+            if r2.get("value") is not None:
+                measurements.append(_measurement(
+                    "periodicity-r2", "Periodic fit R²", float(r2["value"][0]), "dimensionless",
+                    method="least_squares_sinusoid_fit",
+                    limitations=["R² does not establish a physical period or rule out red noise"],
+                ))
+            warnings.extend(str(item) for item in periodicity.get("warnings", []))
+            model = (periodicity.get("models") or [{}])[0]
+            if model.get("period") is not None and model.get("amplitude") is not None:
+                fit_flux = (
+                    float(np.mean(flux))
+                    + float(model["amplitude"])
+                    * np.cos(2.0 * np.pi * times / float(model["period"]) + float(model.get("phase_at_mean_time_rad", 0.0)))
+                )
+                series.append(_series("flux_fit", "Sinusoid fit", "brightness (0–255)", times, fit_flux))
+                charts[0]["series_ids"] = ["flux", "flux_fit"]
+        except DomainError as error:
+            warnings.append(f"periodicity fit skipped: {error}")
+    center_x = bbox[0] + bbox[2] / 2.0
+    center_y = bbox[1] + bbox[3] / 2.0
+    path_payload = [
+        [round(float(t), 6), round(float(center_x), 4), round(float(center_y), 4)]
+        for t in times
+    ]
+    boxes_payload = [
+        [
+            round(float(t), 6),
+            round(float(center_x), 4),
+            round(float(center_y), 4),
+            round(float(bbox[2]), 4),
+            round(float(bbox[3]), 4),
+        ]
+        for t in times
+    ]
+    frame_count = max(photometry.frame_count, len(samples))
+    result = {
+        "schema_version": 1,
+        "result_kind": "video_lab",
+        "analysis_id": analysis_id,
+        "video_id": video_id,
+        "mode": "photometry",
+        "source": {
+            "filename": path.name,
+            "width": photometry.width,
+            "height": photometry.height,
+            "fps": photometry.fps,
+            "frame_count": frame_count,
+            "duration_s": duration,
+        },
+        "selection": {"bbox": [int(v) for v in bbox], "roi_selected": True},
+        "tracking": {
+            "provider": "lenslab_aperture_photometry",
+            "status": "ok" if len(samples) >= 0.7 * frame_count else "degraded",
+            "time_basis": photometry.time_basis,
+            "frame_count": frame_count,
+            "tracked_frame_count": len(samples),
+            "sampled_frame_count": frame_count,
+            "frame_stride": 1,
+            "coverage": len(samples) / frame_count if frame_count else 0.0,
+            "warnings": warnings,
+            "sources": ["lenslab_aperture_photometry"],
+        },
+        "series": series,
+        "charts": charts,
+        "measurements": _mean_measurements(measurements),
+        "events": [],
+        "path": path_payload,
+        "boxes": boxes_payload,
+        "tracks": [],
+        "domain_results": domain_results,
+        "warnings": warnings,
+        "limitations": limitations,
+        "provenance": {
+            "module": "lenslab_pipeline.video_lab",
+            "photometry": "lenslab_video.photometry.aperture",
+            "parameters": params,
+            "calibration": calibration,
+            "aperture_background": "surrounding annulus",
+        },
+    }
+    return _finite(result)
+
+
 def analyze_video_lab(
     video_path: str | Path,
-    bbox: tuple[int, int, int, int],
+    bbox: tuple[int, int, int, int] | None = None,
     *,
     mode: str = "motion",
     analysis_id: str | None = None,
     video_id: str | None = None,
     calibration: dict[str, float] | None = None,
     mass_kg: float | None = None,
+    parameters: dict[str, Any] | None = None,
     use_rust: bool = True,
 ) -> dict[str, Any]:
     """Track a selected region and compute mode-specific science.
 
     Parameters are intentionally small: ``bbox`` is ``[x, y, width, height]``
-    in video pixels, ``mass_kg`` enables momentum, and ``calibration`` is the
-    existing LensLab ``{reference_px, reference_m, origin_x, origin_y}`` map.
+    in video pixels (optional for the ``particles`` mode, where it restricts
+    detection to a region of interest), ``mass_kg`` enables momentum, and
+    ``calibration`` is the existing LensLab ``{reference_px, reference_m,
+    origin_x, origin_y}`` map.
     """
-    if mode not in VALID_MODES:
-        raise ValueError(f"mode must be one of {', '.join(VALID_MODES)}")
+    if mode not in VALID_LAB_MODES:
+        raise ValueError(f"mode must be one of {', '.join(VALID_LAB_MODES)}")
     calibration = _validate_calibration(calibration)
     if mass_kg is None:
         mass = 1.0
@@ -197,7 +680,45 @@ def analyze_video_lab(
         mass_assumed = False
     path = Path(video_path)
     analysis_id = analysis_id or f"lab-{path.stem}"
-    track = track_selected_region(path, tuple(int(v) for v in bbox), mode=mode)
+    roi: tuple[int, int, int, int] | None = None
+    if bbox is not None:
+        roi = tuple(int(v) for v in bbox)
+    if mode == "particles":
+        return _analyze_particles_lab(
+            path, roi=roi, analysis_id=analysis_id, video_id=video_id,
+            calibration=calibration, parameters=parameters,
+        )
+    if roi is None:
+        raise ValueError(f"bbox is required for mode {mode!r}")
+    if mode == "photometry":
+        return _analyze_photometry_lab(
+            path, bbox=roi, analysis_id=analysis_id, video_id=video_id,
+            calibration=calibration, parameters=parameters,
+        )
+    bbox = roi
+    params = dict(parameters or {})
+    stride_raw = params.get("frame_stride")
+    if stride_raw is None and mode in ("growth", "color"):
+        total_frames = _count_video_frames(path)
+        max_frames_raw = params.get("max_frames", 300)
+        try:
+            max_frames = int(max_frames_raw)
+        except (TypeError, ValueError) as error:
+            raise ValueError("max_frames must be an integer") from error
+        if max_frames < 20:
+            raise ValueError("max_frames must be at least 20")
+        stride = max(1, math.ceil(max(total_frames, 1) / max_frames)) if total_frames > 0 else 1
+    elif stride_raw is None:
+        stride = 1
+    else:
+        try:
+            stride = int(stride_raw)
+        except (TypeError, ValueError) as error:
+            raise ValueError("frame_stride must be an integer") from error
+        if stride < 1:
+            raise ValueError("frame_stride must be a positive integer")
+    track = track_selected_region(path, tuple(int(v) for v in bbox), mode=mode, frame_stride=stride)
+    params["frame_stride"] = stride
     samples = list(track.samples)
     times, xs, ys = _trim_points(samples)
     if len(times) < 2:
@@ -248,6 +769,11 @@ def analyze_video_lab(
         speed_display = speed * length_scale
         acceleration_display = acceleration * length_scale
         momentum = mass * speed_display
+        momentum_x = mass * vx * length_scale
+        momentum_y = mass * vy * length_scale
+        kinetic_energy = 0.5 * mass * speed_display ** 2
+        energy_unit = "J" if meters_per_pixel is not None else f"kg·{length_unit}²/s²"
+        momentum_unit = f"kg·{speed_unit}"
         base_series()
         series.extend([
             _series("speed", "Speed", speed_unit, times, speed_display),
@@ -256,7 +782,10 @@ def analyze_video_lab(
             _series("acceleration", "Acceleration magnitude", acceleration_unit, times, acceleration_display),
             _series("acceleration_x", "Horizontal acceleration", acceleration_unit, times, ax * length_scale),
             _series("acceleration_y", "Vertical acceleration", acceleration_unit, times, ay * length_scale),
-            _series("momentum", "Momentum magnitude", f"kg·{speed_unit}", times, momentum),
+            _series("momentum", "Momentum magnitude", momentum_unit, times, momentum),
+            _series("momentum_x", "Horizontal momentum", momentum_unit, times, momentum_x),
+            _series("momentum_y", "Vertical momentum", momentum_unit, times, momentum_y),
+            _series("kinetic_energy", "Kinetic energy", energy_unit, times, kinetic_energy),
         ])
         # Run the existing mechanics kernel for bounce hypotheses, gravity,
         # restitution and an evidence-linked envelope.
@@ -281,6 +810,7 @@ def analyze_video_lab(
         peak_speed = float(np.max(speed_display)) if speed_display.size else None
         peak_acceleration = float(np.max(acceleration_display)) if acceleration_display.size else None
         peak_momentum = float(np.max(momentum)) if momentum.size else None
+        peak_energy = float(np.max(kinetic_energy)) if kinetic_energy.size else None
         median_speed = float(np.median(speed_display)) if speed_display.size else None
         measurements.extend([
             _measurement(
@@ -295,10 +825,16 @@ def analyze_video_lab(
                 limitations=["impact/bounce frames can dominate the peak", "pixel-space unless calibrated"],
             ),
             _measurement(
-                "peak-momentum", "Peak momentum", peak_momentum, f"kg·{speed_unit}",
-                note=f"mass = {mass:g} kg" + (" (assumed; set mass to change)" if mass_assumed else ""),
-                method="mass_times_local_quadratic_speed",
-                limitations=["momentum assumes the object mass is constant and known", "directions are kept in the velocity series"],
+                "peak-momentum", "Peak |momentum|", peak_momentum, momentum_unit,
+                note=f"mass = {mass:g} kg" + (" (assumed; set mass to change)" if mass_assumed else "") + "; vector series p_x,p_y included",
+                method="mass_times_local_quadratic_velocity",
+                limitations=["momentum assumes the object mass is constant and known", "direction is preserved in momentum_x/momentum_y series"],
+            ),
+            _measurement(
+                "peak-kinetic-energy", "Peak kinetic energy", peak_energy, energy_unit,
+                note=f"translational only, mass = {mass:g} kg; rotation not observed",
+                method="half_mass_speed_squared",
+                limitations=["rotational energy is not included", "requires mass and scale for SI joules"],
             ),
         ])
         confirmed = int(derived.get("confirmed_bounce_count") or 0)
@@ -327,15 +863,75 @@ def analyze_video_lab(
                 method="local_pre_post_impact_vertical_speed_ratio",
                 limitations=["derived from bounces in the clip; noisy with few bounces"],
             ))
+        vertical_change = derived.get("vertical_velocity_change_px_s_median")
+        if vertical_change is not None and confirmed + provisional > 0:
+            impulse = mass * abs(float(vertical_change)) * length_scale
+            measurements.append(_measurement(
+                "impulse", "Median |impulse|", impulse, momentum_unit,
+                note="m × |Δv_y| at detected bounces",
+                method="mass_times_vertical_velocity_change",
+                limitations=["average over detected event window; peak contact force is not resolved at normal frame rates"],
+            ))
         measurements.append(_measurement(
             "median-speed", "Median speed", median_speed, speed_unit,
             method="local_quadratic_derivative_of_tracked_centre",
             limitations=["descriptive summary over the observed clip"],
         ))
+        # Optional oscillatory-mode check (useful for pendulums/springs instead
+        # of projectiles). Only report when a single sinusoid explains enough
+        # variance on at least one axis.
+        strong_oscillation = False
+        try:
+            best_oscillation = None
+            best_r2 = -1.0
+            best_axis = None
+            for axis_name, coordinate in (("x", xs * length_scale), ("y", ys * length_scale)):
+                if len(times) < 8:
+                    continue
+                oscillation = analyze_domain(
+                    "physics", "oscillation",
+                    input_spec={"type": "series", "x": times.tolist(), "y": coordinate.tolist()},
+                    parameters={"x_label": "s", "y_label": length_unit, "confidence_level": 0.95},
+                    analysis_id=f"{analysis_id}-osc-{axis_name}",
+                )
+                model = (oscillation.get("models") or [{}])[0]
+                r2 = model.get("r_squared")
+                if r2 is not None and float(r2) > best_r2:
+                    best_r2 = float(r2)
+                    best_oscillation = oscillation
+                    best_axis = axis_name
+            if best_oscillation is not None and best_r2 >= 0.6:
+                strong_oscillation = True
+                domain_results["physics_oscillation"] = best_oscillation
+                osc_measured = {item["id"]: item for item in best_oscillation.get("measurements", [])}
+                period = osc_measured.get("oscillation-period", {})
+                if period.get("value") is not None:
+                    period_unc = period.get("uncertainty")
+                    measurements.append(_measurement(
+                        "oscillation-period", "Oscillation period", float(period["value"][0]), "s",
+                        uncertainty=float(period_unc[0]) if period_unc else None,
+                        note=f"{best_axis}-axis sinusoid fit R² {best_r2:.2f}",
+                        method="golden_section_sinusoid_periodogram",
+                        limitations=["single dominant sinusoid model", "not reported when R² < 0.6"],
+                    ))
+        except DomainError as error:
+            warnings.append(f"oscillation check skipped: {error}")
+        if strong_oscillation:
+            # A pendulum/oscillator also produces velocity reversals; do not
+            # present its constrained path as free-fall gravity or bounces.
+            drop_ids = {"gravity", "bounce-count", "restitution", "impulse"}
+            measurements = [item for item in measurements if item["id"] not in drop_ids]
+            events = [item for item in events if item.get("type") != "bounce"]
+            limitations.append(
+                "periodic oscillatory motion was detected; ballistic bounce/gravity interpretations were suppressed to avoid reporting constraints as impacts"
+            )
+            warnings.append("oscillatory motion detected; bounce/gravity metrics suppressed")
+        chart_bounce_times = [] if strong_oscillation else bounce_times
         charts.extend([
-            _chart("speed", "Speed", speed_unit, ["speed"], markers=bounce_times),
-            _chart("acceleration", "Acceleration", acceleration_unit, ["acceleration"], markers=bounce_times),
-            _chart("momentum", "Momentum", f"kg·{speed_unit}", ["momentum"]),
+            _chart("speed", "Speed", speed_unit, ["speed"], markers=chart_bounce_times),
+            _chart("acceleration", "Acceleration", acceleration_unit, ["acceleration"], markers=chart_bounce_times),
+            _chart("momentum", "Momentum", momentum_unit, ["momentum", "momentum_x", "momentum_y"]),
+            _chart("energy", "Kinetic energy", energy_unit, ["kinetic_energy"]),
             _chart("velocity", "Velocity components", speed_unit, ["velocity_x", "velocity_y"]),
             _chart("position", "Position", length_unit, ["position_x", "position_y"]),
         ])
@@ -561,6 +1157,8 @@ def analyze_video_lab(
             "time_basis": track.time_basis,
             "frame_count": track.frame_count,
             "tracked_frame_count": len(samples),
+            "sampled_frame_count": track.sampled_frame_count,
+            "frame_stride": track.frame_stride,
             "coverage": track.coverage,
             "warnings": warnings,
             "sources": sorted({sample.source for sample in samples}),

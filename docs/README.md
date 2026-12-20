@@ -16,5 +16,7 @@
 - [Research](RESEARCH.md) — external video-tracking options, licenses, integration rationale, and real-footage findings.
 - [Roadmap](../ROADMAP.md) — staged path from repository foundation to broader research program.
 - [Reference console](../frontend/README.md) — minimal Next.js + TypeScript + Tailwind + shadcn/ui API console.
+- [Ecosystem assessment](ECOSYSTEM.md) — 19 external science/vision repositories, licenses, roles, optional integration paths.
+- [Frontier validation](FRONTIER_VALIDATION.md) — real internet videos/data stress tests across growth, colour, oscillation, particle diffusion and astronomy.
 
 These documents describe intended direction. They do not imply that components have already been implemented.

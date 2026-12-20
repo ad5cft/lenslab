@@ -317,7 +317,7 @@ def track_template(
         frame_index += 1
 
     capture.release()
-    frame_count = max(frame_index, reported_frames if reported_frames > 0 else frame_index)
+    frame_count = max(frame_index, 1)
     return _finalize(
         source_id=Path(video_path).name,
         points=points,
@@ -464,7 +464,7 @@ def track_optical_flow(
         frame_index += 1
 
     capture.release()
-    frame_count = max(frame_index, reported_frames if reported_frames > 0 else frame_index)
+    frame_count = max(frame_index, 1)
     return _finalize(
         source_id=Path(video_path).name,
         points=points,

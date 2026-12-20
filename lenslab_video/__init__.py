@@ -16,6 +16,8 @@ from .opencv_tracker import (
     track_mil,
     track_opencv_tracker,
 )
+from .particle_tracker import ParticleDetectionConfig, make_particle_detector, track_particles
+from .photometry import PhotometryResult, PhotometrySample, extract_aperture_photometry
 from .sam2_adapter import mask_logits_to_point, track_sam2
 from .timing import TimingReport, analyze_timestamps, source_timing_from_points, timestamp_basis_is_valid
 from .tracking import (
@@ -38,8 +40,14 @@ __all__ = [
     "mask_logits_to_point",
     "probe_wav",
     "wav_envelope",
+    "ParticleDetectionConfig",
+    "PhotometryResult",
+    "PhotometrySample",
     "RegionSample",
     "RegionTrackResult",
+    "extract_aperture_photometry",
+    "make_particle_detector",
+    "track_particles",
     "track_selected_region",
     "opencv_tracker_available",
     "source_timing_from_points",

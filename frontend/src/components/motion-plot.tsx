@@ -31,6 +31,7 @@ export function MotionPlot({
   height = 250,
   markers,
   emptyText = "No data yet.",
+  onSeek,
 }: {
   series: MotionSeries[];
   xLabel: string;
@@ -38,6 +39,7 @@ export function MotionPlot({
   height?: number;
   markers?: PlotMarker[];
   emptyText?: string;
+  onSeek?: (x: number) => void;
 }) {
   const usable = series.filter((entry) => entry.points.length >= 2);
   const all = usable.flatMap((entry) => entry.points);
@@ -88,9 +90,18 @@ export function MotionPlot({
     <div className="rounded-xl border bg-background/40 p-3">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="h-auto w-full"
+        className={onSeek ? "h-auto w-full cursor-crosshair" : "h-auto w-full"}
         role="img"
         aria-label={`${yLabel} against ${xLabel}`}
+        onClick={(event) => {
+          if (!onSeek) return;
+          const bounds = event.currentTarget.getBoundingClientRect();
+          if (bounds.width <= 0) return;
+          const localX = ((event.clientX - bounds.left) / bounds.width) * width;
+          const fraction = (localX - pad.left) / (width - pad.left - pad.right);
+          if (fraction < 0 || fraction > 1) return;
+          onSeek(xMin + fraction * (xMax - xMin));
+        }}
       >
         {activeMarkers.map((marker, index) => (
           <g key={`marker-${index}`}>

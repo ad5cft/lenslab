@@ -2056,34 +2056,53 @@ def create_app(
         if source.get("path"):
             video_spec["path"] = source.get("path")
         video_path = resolve_video_path_for_request(video_spec)
-        bbox_raw = source.get("bbox", payload.get("bbox"))
-        if not isinstance(bbox_raw, (list, tuple)) or len(bbox_raw) != 4:
-            raise HTTPException(
-                status_code=422,
-                detail={"error": {"code": "invalid_request", "message": "bbox must be [x, y, width, height]"}},
-            )
-        try:
-            bbox = tuple(int(round(float(value))) for value in bbox_raw)
-        except (TypeError, ValueError) as error:
-            raise HTTPException(
-                status_code=422,
-                detail={"error": {"code": "invalid_request", "message": "bbox values must be numeric"}},
-            ) from error
-        if any(value < 0 for value in bbox[:2]) or bbox[2] < 3 or bbox[3] < 3:
+        mode = str(source.get("mode", payload.get("mode", "motion"))).strip().lower()
+        if mode not in ("motion", "growth", "color", "particles", "photometry"):
             raise HTTPException(
                 status_code=422,
                 detail={
                     "error": {
                         "code": "invalid_request",
-                        "message": "bbox requires non-negative x/y and width/height of at least 3 px",
+                        "message": "mode must be motion, growth, color, particles, or photometry",
                     }
                 },
             )
-        mode = str(source.get("mode", payload.get("mode", "motion"))).strip().lower()
-        if mode not in ("motion", "growth", "color"):
+        bbox_raw = source.get("bbox", payload.get("bbox"))
+        bbox: tuple[int, int, int, int] | None = None
+        if bbox_raw is None:
+            if mode != "particles":
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox is required for this mode"}},
+                )
+        else:
+            if not isinstance(bbox_raw, (list, tuple)) or len(bbox_raw) != 4:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox must be [x, y, width, height]"}},
+                )
+            try:
+                bbox = tuple(int(round(float(value))) for value in bbox_raw)
+            except (TypeError, ValueError) as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error": {"code": "invalid_request", "message": "bbox values must be numeric"}},
+                ) from error
+            if any(value < 0 for value in bbox[:2]) or bbox[2] < 3 or bbox[3] < 3:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "bbox requires non-negative x/y and width/height of at least 3 px",
+                        }
+                    },
+                )
+        parameters_raw = source.get("parameters", payload.get("parameters"))
+        if parameters_raw is not None and not isinstance(parameters_raw, dict):
             raise HTTPException(
                 status_code=422,
-                detail={"error": {"code": "invalid_request", "message": "mode must be motion, growth, or color"}},
+                detail={"error": {"code": "invalid_request", "message": "parameters must be an object"}},
             )
         mass_raw = source.get("mass_kg", payload.get("mass_kg"))
         mass_kg: float | None = None
@@ -2133,12 +2152,13 @@ def create_app(
         try:
             result = analyze_video_lab(
                 video_path,
-                bbox,  # type: ignore[arg-type]
+                bbox,
                 mode=mode,
                 analysis_id=analysis_id,
                 video_id=str(video_id),
                 calibration=calibration,
                 mass_kg=mass_kg,
+                parameters=parameters_raw,  # type: ignore[arg-type]
             )
         except (TrackingError, VideoProbeError, KernelError, DomainError, ValueError, OSError) as error:
             raise HTTPException(
@@ -2147,6 +2167,12 @@ def create_app(
             ) from error
         increment_metric("video_lab_analyses_total")
         return result
+
+    @app.get("/v1/ecosystem")
+    def ecosystem_endpoint() -> dict[str, Any]:
+        from .ecosystem import ecosystem_status
+
+        return ecosystem_status()
 
     # ------------------------------------------------------------------
     # Scientific domain modules (chemistry, biology, physics, astronomy,

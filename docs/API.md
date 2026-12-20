@@ -235,8 +235,9 @@ Request body:
 | Field | Required | Description |
 | --- | --- | --- |
 | `video_id` | yes | Uploaded video id (a confined `path` is also accepted inside `input`). |
-| `bbox` | yes | `[x, y, width, height]` in video pixels (origin top-left, width/height ≥ 3). |
-| `mode` | no | `motion` (default), `growth`, or `color`. |
+| `bbox` | required except `particles` | `[x, y, width, height]` in video pixels (origin top-left, width/height ≥ 3). For `particles` it is an optional detection ROI; omit to analyze the full frame. |
+| `mode` | no | `motion` (default), `growth`, `color`, `particles`, or `photometry`. |
+| `parameters` | no | Optional detector/analysis parameters, e.g. `frame_stride`, `max_frames` (growth/color), `polarity`, `min_area`, `max_area`, `threshold_sigma`, `blur_sigma`, `background_sigma`, `max_blobs`, `min_points`, `max_missing`, `max_distance_px` (particles), `ring_margin` (photometry). |
 | `mass_kg` | no | Positive object mass used for momentum; defaults to `1.0` and is recorded as assumed. |
 | `pixels_per_meter` | no | Positive scale factor; converts speeds to m/s, accelerations to m/s², areas to m². |
 | `calibration` | no | Alternative existing `{reference_px, reference_m, origin_x, origin_y}` scale map. |
@@ -284,9 +285,39 @@ Mode behaviour:
   brightness change and hue shift; if brightness decays exponentially with
   R² ≥ 0.85 it also reports a single-exponential brightness half-life. RGB video
   is not a calibrated spectrum and cannot identify a chemical species by itself.
+- `particles` detects and links many small objects/cells/beads/star-like spots
+  across the full frame (or optional ROI) using an OpenCV difference-of-Gaussians
+  detector with intensity-weighted centroids and the existing Kalman + Hungarian
+  multi-object tracker. Returns `tracks[]` with per-track polylines, speed
+  distribution, MSD curve/fit, `particle-count`, `mean-speed`,
+  `mean-drift-speed`, `diffusion-coefficient`, `anomalous-exponent`, and
+  `msd-fit-r2`; `domain_results.physics_diffusion` holds the full domain result.
+- `photometry` performs background-subtracted aperture photometry on the
+  selected box (luminance minus surrounding annulus), returns the light curve
+  series, variability, and — when ≥8 frames and variance allow — a single
+  sinusoid periodicity result (`period`, `amplitude`, `periodicity-r2`,
+  `domain_results.astronomy_periodicity`). Weak fits keep their low R² and
+  warnings.
+- `motion` also returns momentum vector series (`momentum_x`,`momentum_y`),
+  translational `kinetic_energy`, `impulse` when bounces exist, and an automatic
+  `oscillation-period` for pendulums/springs; when a strong sinusoid is found,
+  ballistic bounce/gravity metrics are suppressed so constrained motion is not
+  mislabeled as free fall.
+- Sampling: long `growth`/`color` videos auto-stride to ≤300 processed frames
+  by default (`frame_stride`, `max_frames` configurable); `tracking` reports
+  `frame_count`, `sampled_frame_count`, `frame_stride`, and coverage. Timestamps
+  remain source-clock seconds.
 
 Errors: `422 video_lab_error` (tracking rejected the selection, invalid box or
 parameters), `404 video_not_found`, `422 invalid_request`.
+
+### `GET /v1/ecosystem`
+
+Returns runtime availability/status for the 19 evaluated external repositories
+(VGGT, COLMAP, CoTracker, SAM 2, Open3D, Warp, DUSt3R, Nerfstudio, TAPNet,
+napari, PhysicsNeMo, Newton, scikit-image, trackpy, FiftyOne, GTSAM, xarray,
+Zarr, CVAT), including license notes, roles and optional integration paths. See
+[ECOSYSTEM.md](ECOSYSTEM.md).
 
 ### `POST /v1/pipeline`
 

@@ -80,15 +80,20 @@ class RegionTrackResult:
     time_basis: str
     bbox: tuple[int, int, int, int]
     frame_count: int = 0
+    sampled_frame_count: int = 0
+    frame_stride: int = 1
     warnings: tuple[str, ...] = ()
     failure_status: str = "ok"
     provider: str = PROVIDER
 
     @property
     def coverage(self) -> float:
-        if not self.samples or self.frame_count <= 0:
+        if not self.samples:
             return 0.0
-        return min(1.0, len(self.samples) / float(self.frame_count))
+        denominator = self.sampled_frame_count or self.frame_count
+        if denominator <= 0:
+            return 0.0
+        return min(1.0, len(self.samples) / float(denominator))
 
     def to_tracking_result(self) -> TrackingResult:
         points = tuple(
@@ -124,6 +129,8 @@ class RegionTrackResult:
             "time_basis": self.time_basis,
             "frame_count": self.frame_count,
             "tracked_frame_count": len(self.samples),
+            "sampled_frame_count": self.sampled_frame_count,
+            "frame_stride": self.frame_stride,
             "coverage": self.coverage,
             "failure_status": self.failure_status,
             "warnings": list(self.warnings),
@@ -287,10 +294,13 @@ def track_selected_region(
     bbox: tuple[int, int, int, int],
     *,
     mode: str = "motion",
+    frame_stride: int = 1,
 ) -> RegionTrackResult:
-    """Follow a user-drawn box and segment the selected object every frame."""
+    """Follow a user-drawn box and segment the selected object every sampled frame."""
     if mode not in VALID_MODES:
         raise TrackingError(f"mode must be one of {', '.join(VALID_MODES)}")
+    if isinstance(frame_stride, bool) or not isinstance(frame_stride, int) or frame_stride < 1:
+        raise TrackingError("frame_stride must be a positive integer")
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise TrackingError(f"could not open video: {video_path}")
@@ -319,6 +329,8 @@ def track_selected_region(
     warnings: list[str] = []
     if not contrast_ok:
         warnings.append("selected region has little colour contrast against its surround; segmentation may be unreliable")
+    if frame_stride > 1:
+        warnings.append(f"processed every {frame_stride}th frame; timestamps remain source-clock seconds")
 
     def frame_colors(frame_bgr: np.ndarray, frame_hsv: np.ndarray, frame_lab: np.ndarray, box: tuple[int, int, int, int], mask_info: dict[str, Any] | None, offset: tuple[int, int]):
         if mask_info is not None:
@@ -388,6 +400,7 @@ def track_selected_region(
     initial_object_area = max(float(initial_area), 8.0)
     missed_frames = 0
     frame_index = 1
+    processed_frames = 1
     minimum_area = max(8.0, initial_object_area * 0.08)
     max_frame_area = float(width * height)
 
@@ -400,44 +413,55 @@ def track_selected_region(
             decoder_time_valid = False
         else:
             last_decoder_time = timestamp_s
+        if frame_stride > 1 and frame_index % frame_stride != 0:
+            frame_index += 1
+            continue
+        processed_frames += 1
 
         frame_hsv: np.ndarray | None = None
         frame_lab: np.ndarray | None = None
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        # --- local template match around the previous box ------------------
         template_score = -1.0
         template_bbox: tuple[int, int, int, int] | None = None
-        radius = max(32, int(max(previous_bbox[2], previous_bbox[3]) * 2.0)) * (2 ** min(missed_frames, 2))
-        radius = min(radius, max(width, height))
-        left = max(0, previous_bbox[0] - radius)
-        top = max(0, previous_bbox[1] - radius)
-        right = min(width, previous_bbox[0] + previous_bbox[2] + radius)
-        bottom = min(height, previous_bbox[1] + previous_bbox[3] + radius)
-        region = gray[top:bottom, left:right]
-        if region.shape[0] >= box_height and region.shape[1] >= box_width:
-            scores = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
-            _, max_score, _, max_location = cv2.minMaxLoc(scores)
-            if math.isfinite(max_score):
-                template_score = float(max_score)
-                if template_score >= 0.28:
-                    template_bbox = (
-                        left + int(max_location[0]),
-                        top + int(max_location[1]),
-                        box_width,
-                        box_height,
-                    )
-
-        # --- colour-distribution segmentation around the previous box ------
-        # Motion mode with a confident template match does not need a colour
-        # pass; skipping it keeps rigid-object tracking fast on long clips.
         color_component: dict[str, Any] | None = None
         color_mask: np.ndarray | None = None
         color_valid = False
-        template_valid = template_bbox is not None
         search_left = max(0, int(previous_center[0] - previous_bbox[2] / 2.0 - 18))
         search_top = max(0, int(previous_center[1] - previous_bbox[3] / 2.0 - 18))
-        if not (mode == "motion" and template_valid and template_score >= 0.55):
+
+        def match_template_once() -> tuple[float, tuple[int, int, int, int] | None]:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            radius = max(32, int(max(previous_bbox[2], previous_bbox[3]) * 2.0)) * (2 ** min(missed_frames, 2))
+            radius = min(radius, max(width, height))
+            left = max(0, previous_bbox[0] - radius)
+            top = max(0, previous_bbox[1] - radius)
+            right = min(width, previous_bbox[0] + previous_bbox[2] + radius)
+            bottom = min(height, previous_bbox[1] + previous_bbox[3] + radius)
+            region = gray[top:bottom, left:right]
+            if region.shape[0] < box_height or region.shape[1] < box_width:
+                return -1.0, None
+            scores = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+            _, max_score, _, max_location = cv2.minMaxLoc(scores)
+            if not math.isfinite(max_score):
+                return -1.0, None
+            score = float(max_score)
+            if score >= 0.28:
+                return score, (
+                    left + int(max_location[0]),
+                    top + int(max_location[1]),
+                    box_width,
+                    box_height,
+                )
+            return score, None
+
+        need_color_pass = mode in ("growth", "color")
+        if mode == "motion":
+            template_score, template_bbox = match_template_once()
+            template_valid = template_bbox is not None
+            need_color_pass = not (template_valid and template_score >= 0.55)
+        else:
+            template_valid = False
+
+        if need_color_pass:
             frame_hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
             frame_lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).astype(np.float32)
             margin = int(max(previous_bbox[2], previous_bbox[3]) * (1.0 + 0.5 * min(missed_frames, 3))) + 18
@@ -463,6 +487,10 @@ def track_selected_region(
                 if color_component is not None and color_component["area"] > max_frame_area * 0.65:
                     color_component = None
             color_valid = color_component is not None
+
+        if mode in ("growth", "color") and not color_valid:
+            template_score, template_bbox = match_template_once()
+            template_valid = template_bbox is not None
 
         chosen_bbox: tuple[int, int, int, int] | None = None
         chosen_center: tuple[float, float] | None = None
@@ -548,7 +576,8 @@ def track_selected_region(
         frame_index += 1
 
     capture.release()
-    frame_count = max(frame_index, reported_frames if reported_frames > 0 else frame_index)
+    frame_count = max(frame_index, 1)
+    sampled_frames = max(processed_frames, 1)
     if len(samples) < 2:
         raise TrackingError("fewer than two frames produced a region track; adjust the selection box")
     if not decoder_time_valid:
@@ -567,12 +596,12 @@ def track_selected_region(
     timestamps = [sample.timestamp_s for sample in samples]
     if any(second <= first for first, second in zip(timestamps, timestamps[1:])):
         raise TrackingError("timestamps are not strictly increasing after region tracking")
-    coverage = len(samples) / float(frame_count) if frame_count else 0.0
+    coverage = len(samples) / float(sampled_frames) if sampled_frames else 0.0
     if coverage < 0.5:
         raise TrackingError(
-            f"region tracker lost the selection ({len(samples)}/{frame_count} frames tracked); redraw the box"
+            f"region tracker lost the selection ({len(samples)}/{sampled_frames} sampled frames tracked); redraw the box"
         )
-    failure_status = "ok" if len(samples) >= frame_count else "degraded"
+    failure_status = "ok" if len(samples) >= sampled_frames else "degraded"
     return RegionTrackResult(
         source_id=Path(video_path).name,
         samples=tuple(samples),
@@ -582,6 +611,8 @@ def track_selected_region(
         time_basis="decoder_presentation_timestamp" if decoder_time_valid else "frame_index_over_reported_fps",
         bbox=bbox,
         frame_count=frame_count,
+        sampled_frame_count=sampled_frames,
+        frame_stride=frame_stride,
         warnings=tuple(warnings),
         failure_status=failure_status,
     )

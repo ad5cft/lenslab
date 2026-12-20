@@ -646,4 +646,151 @@ def analyze_oscillation(
     )
 
 
-__all__ = ["analyze_decay", "analyze_oscillation"]
+def analyze_diffusion(
+    input_spec: Any,
+    *,
+    analysis_id: str,
+    parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fit MSD(lag) = K * lag^alpha and report D = K/dimension.
+
+    For normal 2D Brownian motion MSD = 4 D tau (alpha = 1). The fit is a
+    log-log OLS regression; alpha < 1 indicates subdiffusion, alpha > 1
+    superdiffusion/ballistic transport. The caller supplies dimension (1, 2,
+    or 3) and the axis labels/units of the MSD curve.
+    """
+    parameters = parameters or {}
+    notes: list[str] = []
+    xs, ys, x_label, y_label = resolve_xy(
+        input_spec, parameters, x_aliases=TIME_ALIASES, y_aliases=["msd", "msd_px2", "msd_m2", "value", "y"], notes=notes
+    )
+    if len(xs) < 4:
+        raise DomainError("diffusion analysis requires at least four MSD lag points")
+    confidence_level = param_float(parameters, "confidence_level", 0.95)
+    if not 0.0 < confidence_level < 1.0:
+        raise DomainError("confidence_level must be strictly between 0 and 1")
+    dimension = param_int(parameters, "dimension", 2)
+    if dimension not in (1, 2, 3):
+        raise DomainError("dimension must be 1, 2, or 3")
+    order = sorted(range(len(xs)), key=lambda index: xs[index])
+    xs = [xs[index] for index in order]
+    ys = [ys[index] for index in order]
+    if any(not value > 0.0 for value in xs):
+        raise DomainError("diffusion lag times must be strictly positive")
+    if any(not value > 0.0 for value in ys):
+        raise DomainError("mean squared displacement values must be strictly positive for log-log fitting")
+    if any(second <= first for first, second in zip(xs, xs[1:])):
+        raise DomainError("diffusion lag times must be unique")
+    log_x = [math.log(value) for value in xs]
+    log_y = [math.log(value) for value in ys]
+    try:
+        fit = ols_linear(log_x, log_y, confidence_level=confidence_level)
+    except StatisticsError as error:
+        raise DomainError(str(error)) from error
+    alpha = float(fit["slope"])
+    alpha_width = fit["slope_half_width"]
+    intercept = float(fit["intercept"])
+    intercept_width = fit["intercept_half_width"]
+    if not all(math.isfinite(item) for item in (alpha, intercept)):
+        raise DomainError("diffusion log-log fit is not finite")
+    prefactor = math.exp(intercept)
+    diffusion = prefactor / (2.0 * float(dimension))
+    diffusion_width = (
+        diffusion * float(intercept_width)
+        if intercept_width is not None else None
+    )
+    assumptions = [
+        "mean squared displacement follows a power law in lag time",
+        "particle motion is stationary and ensembles/segments are statistically comparable",
+        "Theil-Sen/OLS linearity holds in log-log space with independent residuals",
+    ]
+    measurements = [
+        make_measurement(
+            "diffusion-coefficient",
+            "physics.diffusion_coefficient",
+            [float(diffusion)],
+            uncertainty=[float(diffusion_width)] if diffusion_width is not None else None,
+            uncertainty_status=(
+                quantified("delta_method_from_log_log_msd_fit", confidence_level, assumptions)
+                if diffusion_width is not None else
+                not_quantified("too few lag points for an interval")
+            ),
+            unit=f"{y_label}/{x_label}",
+            method="log_log_msd_power_law_fit",
+            evidence_ids=[f"obs-{index}" for index in range(len(xs))],
+            limitations=[
+                "D assumes MSD = 2*dimension*D*t^alpha (= 4 D t in 2D) for alpha=1; the fitted alpha is reported separately",
+                "finite track length and localization error bias the MSD curve",
+                "batch/ensemble averaging hides heterogeneous populations",
+            ],
+        ),
+        make_measurement(
+            "anomalous-exponent",
+            "physics.anomalous_diffusion_exponent",
+            [alpha],
+            uncertainty=[float(alpha_width)] if alpha_width is not None else None,
+            uncertainty_status=(
+                quantified("ordinary_least_squares_log_log_slope", confidence_level, assumptions)
+                if alpha_width is not None else
+                not_quantified("too few lag points for an interval")
+            ),
+            unit="dimensionless",
+            method="ordinary_least_squares_log_msd_vs_log_lag",
+            evidence_ids=[f"obs-{index}" for index in range(len(xs))],
+            limitations=[
+                "alpha near 1 is consistent with Brownian diffusion; values away from 1 can reflect drift, confinement, active transport, or artifacts",
+                "log-log regression weights short and long lags unevenly",
+            ],
+        ),
+        make_measurement(
+            "msd-fit-r-squared",
+            "physics.msd_power_law_r_squared",
+            [float(fit["r_squared"])],
+            uncertainty_status=not_quantified("R² is descriptive and has no confidence interval here"),
+            unit="dimensionless",
+            method="ordinary_least_squares_log_msd_vs_log_lag",
+            evidence_ids=[f"obs-{index}" for index in range(len(xs))],
+            limitations=["high R² does not prove Brownian diffusion; inspect residuals and lag range"],
+        ),
+    ]
+    warnings: list[str] = list(notes)
+    if alpha < 0.85:
+        warnings.append(f"anomalous exponent {alpha:.3f} < 0.85: subdiffusive or confined motion")
+    elif alpha > 1.15:
+        warnings.append(f"anomalous exponent {alpha:.3f} > 1.15: superdiffusive/ballistic motion or drift")
+    if fit["r_squared"] < 0.9:
+        warnings.append(f"MSD power-law fit R² is low ({fit['r_squared']:.3f}); transport regime may be mixed")
+    return build_domain_result(
+        analysis_id=analysis_id,
+        domain="physics",
+        operation="diffusion",
+        x=xs,
+        y=ys,
+        x_label=x_label,
+        y_label=y_label,
+        parameters={**parameters, "dimension": dimension, "confidence_level": confidence_level},
+        measurements=measurements,
+        models=[{
+            "model": "anomalous_diffusion_msd_power_law",
+            "equation": f"{y_label} = K * {x_label}^alpha, K = {2 * dimension} * D",
+            "dimension": dimension,
+            "prefactor_K": prefactor,
+            "diffusion_coefficient": diffusion,
+            "anomalous_exponent": alpha,
+            "r_squared": fit["r_squared"],
+            "residual_rms_log": fit["residual_rms"],
+            "observation_count": len(xs),
+            "confidence_level": confidence_level,
+        }],
+        events=[],
+        warnings=warnings,
+        limitations=[
+            "MSD power-law fitting is descriptive; multiple physical mechanisms can produce the same exponent",
+            "single-particle or short-track MSD estimates are biased downward by finite track length",
+            "lag-time points are correlated, so the reported interval underestimates full uncertainty",
+        ],
+        provenance={"estimator": "log_log_msd_power_law_fit", "dimension": dimension},
+    )
+
+
+__all__ = ["analyze_decay", "analyze_diffusion", "analyze_oscillation"]

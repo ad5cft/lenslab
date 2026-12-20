@@ -159,7 +159,7 @@ export interface AnalysisResponse {
   progress: Record<string, unknown>;
 }
 
-export type LabMode = "motion" | "growth" | "color";
+export type LabMode = "motion" | "growth" | "color" | "particles" | "photometry";
 
 export interface LabSeries {
   id: string;
@@ -210,6 +210,8 @@ export interface VideoLabResult {
     time_basis: string;
     frame_count: number;
     tracked_frame_count: number;
+    sampled_frame_count?: number;
+    frame_stride?: number;
     coverage: number;
     warnings: string[];
     sources: string[];
@@ -220,6 +222,13 @@ export interface VideoLabResult {
   events: Array<{ id: string; type: string; time_s: number; status: string }>;
   path: Array<[number, number, number]>;
   boxes: Array<[number, number, number, number, number]>;
+  tracks?: Array<{
+    id: string;
+    points: Array<[number, number, number]>;
+    mean_speed: number;
+    drift_speed: number;
+    duration_s: number;
+  }>;
   domain_results: Record<string, unknown>;
   warnings: string[];
   limitations: string[];

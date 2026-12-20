@@ -44,6 +44,11 @@ OPERATIONS: dict[str, dict[str, dict[str, Any]]] = {
             "description": "Oscillation period/frequency via golden-section-refined sinusoid periodogram with curvature intervals plus log-decrement damping and peak events.",
             "input_columns": "time_s/displacement (or x/y); parameters: smooth_window, min_peak_fraction, min_period, max_period, frequency_grid, confidence_level",
         },
+        "diffusion": {
+            "function": physics.analyze_diffusion,
+            "description": "MSD power-law fit (MSD = K * lag^alpha) for diffusion coefficient and anomalous exponent with intervals.",
+            "input_columns": "lag_time_s/msd (or x/y); parameters: dimension, confidence_level",
+        },
     },
     "astronomy": {
         "periodicity": {

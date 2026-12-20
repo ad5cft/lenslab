@@ -386,7 +386,7 @@ def track_blobs(
             f"{dropped_detections} detection(s) were not tracked because max_objects={max_objects}"
         )
 
-    total_frames = max(frame_count, reported_frames if reported_frames > 0 else frame_count)
+    total_frames = max(frame_count, 1)
     tracks: list[TrackingResult] = []
     for state in sorted(states, key=lambda item: (item.points[0].frame_index if item.points else 0, item.track_id)):
         if len(state.points) < min_points:
