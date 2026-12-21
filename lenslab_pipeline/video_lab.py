@@ -1022,6 +1022,35 @@ def analyze_video_lab(
     if len(times) < 2:
         raise ValueError("at least two tracked frames are required")
     duration = float(times[-1] - times[0])
+    outlier_info: dict[str, Any] = {}
+    truncation_warning: str | None = None
+    if mode == "motion":
+        cleaned_x, cleaned_y, outlier_info = clean_track_outliers(times, xs, ys)
+        if outlier_info.get("repaired_count", 0) > 0:
+            repaired_indices = set(outlier_info.get("repaired_indices", []))
+            xs, ys = cleaned_x, cleaned_y
+            samples = [
+                replace(sample, x_px=float(xs[index]), y_px=float(ys[index]))
+                if index in repaired_indices else sample
+                for index, sample in enumerate(samples)
+            ]
+        truncated_index = outlier_info.get("truncated_at_index")
+        if isinstance(truncated_index, int) and 4 <= truncated_index < len(samples):
+            dropped = len(samples) - truncated_index
+            samples = samples[:truncated_index]
+            times = times[:truncated_index]
+            xs = xs[:truncated_index]
+            ys = ys[:truncated_index]
+            outlier_info["truncated_count"] = int(truncated_index)
+            outlier_info["dropped_samples"] = int(dropped)
+            outlier_info["truncated_time_s"] = round(float(times[-1]), 6)
+            truncation_warning = (
+                f"tracking jumped at {float(times[-1]):.2f}s (reacquisition or scene cut); "
+                f"kinematic analysis uses the continuous {len(samples)}-sample segment before the jump"
+            )
+        # Keep the tracking object consistent with the cleaned/truncated samples
+        # so the mechanics kernel sees exactly the same trajectory.
+        track = replace(track, samples=tuple(samples))
     meters_per_pixel = (
         float(calibration["reference_m"]) / float(calibration["reference_px"])
         if calibration is not None else None
@@ -1056,18 +1085,12 @@ def analyze_video_lab(
         ])
 
     if mode == "motion":
-        cleaned_x, cleaned_y, outlier_info = clean_track_outliers(times, xs, ys)
         if outlier_info.get("repaired_count", 0) > 0:
-            repaired_indices = set(outlier_info.get("repaired_indices", []))
-            xs, ys = cleaned_x, cleaned_y
-            samples = [
-                replace(sample, x_px=float(xs[index]), y_px=float(ys[index]))
-                if index in repaired_indices else sample
-                for index, sample in enumerate(samples)
-            ]
             warnings.append(
                 f"repaired {outlier_info['repaired_count']} isolated tracker spike(s) before kinematic fitting"
             )
+        if truncation_warning:
+            warnings.append(truncation_warning)
         # Run the mechanics kernel first for arc/bounce hypotheses and the
         # evidence-linked envelope.
         tracking_result = track.to_tracking_result()
@@ -1256,14 +1279,25 @@ def analyze_video_lab(
         gravity_fit = physics_model.get("gravity_fit")
         gravity_px = derived.get("gravity_px_s2_median")
         if gravity_fit is not None and gravity_fit.get("value") is not None:
+            pooled_fit = gravity_fit.get("method") == "pooled_shared_acceleration_ballistic_fit"
+            gravity_method = (
+                "pooled_shared_acceleration_ballistic_fit_across_free_flight_arcs"
+                if pooled_fit
+                else "per_arc_ballistic_quadratic_fit_weighted_median"
+            )
+            gravity_note = (
+                f"{gravity_fit['arc_count']} free-flight arc(s) fitted jointly with one shared acceleration; "
+                f"median per-arc R² {gravity_fit['r_squared_median']:.3f}; "
+                "image y is downward (magnitude reported)"
+                if pooled_fit
+                else f"{gravity_fit['arc_count']} free-flight arc(s); duration-weighted median; "
+                f"median quadratic R² {gravity_fit['r_squared_median']:.3f}; "
+                "image y is downward (magnitude reported)"
+            )
             measurements.append(_measurement(
                 "gravity", "Gravity (free-flight fit)", float(gravity_fit["value"]), acceleration_unit,
-                note=(
-                    f"{gravity_fit['arc_count']} free-flight arc(s); duration-weighted median; "
-                    f"median quadratic R² {gravity_fit['r_squared_median']:.3f}; "
-                    "image y is downward (magnitude reported)"
-                ),
-                method="per_arc_ballistic_quadratic_fit_weighted_median",
+                note=gravity_note,
+                method=gravity_method,
                 limitations=[
                     "requires visible free-flight arcs unaffected by hands/occlusion",
                     "not a calibrated physical constant unless spatial scale is entered",
@@ -1291,9 +1325,17 @@ def analyze_video_lab(
         restitution_fit = physics_model.get("restitution_fit")
         restitution_kernel = derived.get("coefficient_of_restitution_median")
         if restitution_fit is not None and restitution_fit.get("value") is not None:
+            restitution_value = float(restitution_fit["value"])
+            restitution_note = f"post/pre-impact fitted vertical speed ratio over {restitution_fit['count']} impact(s)"
+            if restitution_value > 1.02:
+                warnings.append(
+                    f"fitted restitution {restitution_value:.3f} exceeds 1.0, which is energetically implausible "
+                    "for a passive bounce; treat it as a fitting artefact rather than a material property"
+                )
+                restitution_note += " — exceeds 1.0 (check arc fits / impact timing)"
             measurements.append(_measurement(
-                "restitution", "Restitution (fit)", float(restitution_fit["value"]), "ratio",
-                note=f"post/pre-impact fitted vertical speed ratio over {restitution_fit['count']} impact(s)",
+                "restitution", "Restitution (fit)", restitution_value, "ratio",
+                note=restitution_note,
                 method="fitted_pre_post_impact_vertical_speed_ratio",
                 limitations=["derived from fitted arcs in the clip; sensitive to impact timing and few bounces"],
             ))

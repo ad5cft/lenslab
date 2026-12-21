@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
 import {
   Activity,
   Box,
@@ -161,6 +162,8 @@ function estimateValue(estimate: LabContextEstimate): string {
 }
 
 export function VideoLab() {
+  const searchParams = useSearchParams();
+  const searchKey = searchParams?.toString() ?? "";
   const videoRef = React.useRef<HTMLVideoElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -377,6 +380,7 @@ export function VideoLab() {
     setJobId(null);
     setActiveChart("");
     setActiveGraphRecipe("");
+    setActiveTab("summary");
     setAutoAppliedNote(null);
     autoAppliedRef.current = null;
     userAdjustedRef.current = false;
@@ -411,6 +415,7 @@ export function VideoLab() {
     setJobId(null);
     setActiveChart("");
     setActiveGraphRecipe("");
+    setActiveTab("summary");
     setAutoAppliedNote(null);
     autoAppliedRef.current = null;
     userAdjustedRef.current = false;
@@ -473,6 +478,7 @@ export function VideoLab() {
     setPlaying(false);
     setCurrentTime(Number(record.path?.[0]?.[0] ?? record.tracking?.start_time_s ?? 0) || 0);
     setDuration(Number(record.source?.duration_s ?? 0) || 0);
+    deepLinkHandledRef.current = `a:${record.analysis_id}`;
     if (typeof window !== "undefined") {
       window.history.replaceState(null, "", `/lab?analysis_id=${encodeURIComponent(record.analysis_id)}`);
     }
@@ -481,8 +487,7 @@ export function VideoLab() {
   // Deep-links: /lab?analysis_id=... reopens a saved result without rerunning
   // anything; /lab?video_id=... resumes the latest saved analysis for a video.
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(searchKey);
     const requestedAnalysis = params.get("analysis_id");
     const requestedVideo = params.get("video_id");
     const key = requestedAnalysis ? `a:${requestedAnalysis}` : requestedVideo ? `v:${requestedVideo}` : null;
@@ -525,7 +530,7 @@ export function VideoLab() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [recentVideos, uploadedVideoId]);
+  }, [searchKey, recentVideos, uploadedVideoId]);
 
   const naturalPoint = (event: React.PointerEvent<HTMLCanvasElement>): Point | null => {
     const canvas = canvasRef.current;
@@ -889,6 +894,7 @@ export function VideoLab() {
       setResult(response);
       setSavedResult(true);
       setActiveTab("summary");
+      deepLinkHandledRef.current = `a:${response.analysis_id}`;
       if (typeof window !== "undefined") {
         window.history.replaceState(null, "", `/lab?analysis_id=${encodeURIComponent(response.analysis_id)}`);
         window.dispatchEvent(new Event("lenslab:analyses-updated"));
@@ -1172,7 +1178,16 @@ export function VideoLab() {
                     if (target.videoWidth > 0 && target.videoHeight > 0) {
                       setNatural({ width: target.videoWidth, height: target.videoHeight });
                     }
-                    setDuration(Number.isFinite(target.duration) ? target.duration : 0);
+                    const total = Number.isFinite(target.duration) ? target.duration : 0;
+                    setDuration(total);
+                    if (currentTime > 0.01) {
+                      const clamped = total > 0 ? Math.min(currentTime, total) : currentTime;
+                      try {
+                        target.currentTime = clamped;
+                      } catch {
+                        // seeking before the media is seekable is safely ignored
+                      }
+                    }
                   }}
                   onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
                   onPlay={() => setPlaying(true)}
@@ -1382,7 +1397,7 @@ export function VideoLab() {
                         ))}
                       </div>
                     ) : null}
-                    <p className="text-[9px] text-white/25">AI only suggests modes and graph recipes; every plotted value is computed on CPU.</p>
+                    <p className="text-[9px] text-white/25">Scene context only suggests modes and graph recipes; every plotted value is computed on CPU.</p>
                   </div>
                 </details>
               ) : contextLoading ? (
@@ -1475,7 +1490,7 @@ export function VideoLab() {
                         <div className="mt-4 rounded-xl border border-dashed border-white/[0.09] px-3 py-2.5 text-[11px] text-white/35">
                           {mode === "particles"
                             ? "No box needed for Particles — press Analyze when ready."
-                            : "Nothing selected yet. A confident AI suggestion is applied automatically, or you can drag a box on the video."}
+                            : "Nothing selected yet. A confident scene suggestion is applied automatically, or drag a box on the video."}
                         </div>
                       )}
                       {context ? (
@@ -1610,7 +1625,7 @@ export function VideoLab() {
                     </button>
                     {savedResult ? (
                       <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/20 bg-emerald-400/[0.06] px-2.5 py-1 text-[10px] text-emerald-300/85">
-                        <Check className="size-3" /> Saved — reopening from History will not re-run AI
+                        <Check className="size-3" /> Saved — reopening from History skips re-analysis
                       </span>
                     ) : null}
                   </div>

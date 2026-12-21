@@ -457,6 +457,34 @@ class KinematicsAccuracyTests(unittest.TestCase):
         peak_index = int(np.argmin(ys))  # smooth real turning point
         self.assertFalse(info["repaired_indices"] and peak_index in info["repaired_indices"])
 
+    def test_outlier_cleaner_truncates_persistent_reacquisition_jump(self):
+        from lenslab_kinematics import clean_track_outliers
+
+        times = np.arange(0.0, 4.0, 1.0 / 30.0)
+        xs = 100.0 + 60.0 * times
+        ys = 100.0 + 300.0 * np.sin(3.0 * times)
+        jump_at = 60
+        xs_bad = xs.copy()
+        ys_bad = ys.copy()
+        # Tracker loses the object and locks onto a static background patch.
+        xs_bad[jump_at:] = 620.0
+        ys_bad[jump_at:] = 40.0
+        cleaned_x, cleaned_y, info = clean_track_outliers(times, xs_bad, ys_bad)
+        self.assertEqual(info["truncated_at_index"], jump_at)
+        self.assertAlmostEqual(info["truncated_at_time_s"], float(times[jump_at - 1]), places=4)
+        self.assertIn("jump", info["truncation_reason"])
+        # The valid segment before the jump is untouched.
+        self.assertLess(float(np.max(np.abs(cleaned_x[:jump_at] - xs[:jump_at]))), 1e-9)
+
+    def test_outlier_cleaner_does_not_truncate_continuous_fast_motion(self):
+        from lenslab_kinematics import clean_track_outliers
+
+        times = np.arange(0.0, 2.0, 1.0 / 60.0)
+        xs = 60.0 * times
+        ys = 200.0 - 600.0 * times + 0.5 * 980.0 * times ** 2
+        _, _, info = clean_track_outliers(times, xs, ys)
+        self.assertIsNone(info["truncated_at_index"])
+
 
 class DemoAccuracyTests(unittest.TestCase):
     def test_logistic_growth_curve_is_preferred_when_it_explains_saturation(self):

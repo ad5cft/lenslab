@@ -58,7 +58,7 @@ export default function AnalysisPage() {
 
   return (
     <div className="relative min-h-[calc(100vh-96px)] pb-2">
-      <PageOcean opacity={0.24} />
+      <PageOcean opacity={0.34} />
       <div className="relative z-10 mx-auto w-full max-w-6xl">
         <div className="mb-5 flex flex-wrap items-end justify-between gap-3 animate-fade-up">
           <div>

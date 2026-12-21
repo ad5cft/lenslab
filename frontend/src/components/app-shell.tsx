@@ -137,9 +137,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <div className={cn("flex items-center py-4", collapsed ? "justify-center px-2" : "justify-between px-4")}>
           <Link href="/" className="flex items-center gap-2.5" onClick={() => setMobileOpen(false)}>
-            <div className="flex size-8 items-center justify-center rounded-[10px] bg-gradient-to-br from-white to-white/75 text-[15px] font-bold tracking-tight text-[#0b0b0d] shadow-[0_0_24px_-8px_rgba(255,255,255,0.55)]">
-              L
-            </div>
+            <span className="flex size-8 shrink-0 overflow-hidden rounded-[10px] shadow-[0_0_24px_-10px_rgba(167,139,250,0.9)] ring-1 ring-white/10">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/logo.png" alt="LensLab" width={32} height={32} className="size-full object-cover" draggable={false} />
+            </span>
             {!collapsed ? (
               <div className="leading-none">
                 <div className="text-[15px] font-semibold tracking-tight text-white">LensLab</div>
@@ -261,7 +262,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         <Link
                           href="/history"
                           onClick={() => setMobileOpen(false)}
-                          className="block px-2 py-1.5 text-[10px] font-medium text-white/70/75 transition-colors hover:text-white/70"
+                          className="block px-2 py-1.5 text-[10px] font-medium text-white/55 transition-colors hover:text-white/90"
                         >
                           View all history →
                         </Link>

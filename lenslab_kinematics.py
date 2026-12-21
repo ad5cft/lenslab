@@ -205,11 +205,49 @@ def clean_track_outliers(
     cleaned_x, replaced_x = clean_axis(xs, x_extent)
     cleaned_y, replaced_y = clean_axis(ys, y_extent)
     repaired = sorted(set(replaced_x) | set(replaced_y))
+
+    # Persistent discontinuity guard: a tracker that loses the object and
+    # reacquires something else jumps far away in one frame and then stays
+    # there (scene cut, locked onto background, etc.). Left in place it would
+    # create huge fake velocities/accelerations. Isolated spikes were already
+    # interpolated above; a jump that persists marks the end of the valid
+    # continuous segment, so report where kinematics should be truncated.
+    truncated_index: int | None = None
+    truncated_time_s: float | None = None
+    if count >= 12:
+        steps = np.hypot(np.diff(cleaned_x), np.diff(cleaned_y))
+        extent = max(x_extent, y_extent, 1.0)
+        moving = steps[steps > 1e-9]
+        typical_step = float(np.median(moving)) if moving.size else 0.0
+        jump_threshold = max(20.0, 0.05 * extent, 8.0 * typical_step)
+        for raw_index in np.where(steps > jump_threshold)[0]:
+            index = int(raw_index)
+            post_end = min(count, index + 11)
+            if post_end - (index + 1) < 3:
+                continue
+            pre_x = float(cleaned_x[index])
+            pre_y = float(cleaned_y[index])
+            remaining = np.hypot(
+                cleaned_x[index + 1:post_end] - pre_x,
+                cleaned_y[index + 1:post_end] - pre_y,
+            )
+            if float(np.median(remaining)) > 0.5 * jump_threshold:
+                keep = index + 1
+                if keep >= 6:
+                    truncated_index = keep
+                    truncated_time_s = round(float(times[keep - 1]), 6)
+                    break
+
     return cleaned_x, cleaned_y, {
         "method": "hampel_rolling_median_track_cleaner",
         "repaired_count": len(repaired),
         "repaired_indices": repaired[:100],
         "repaired_times_s": [round(float(times[index]), 6) for index in repaired[:100]],
+        "truncated_at_index": truncated_index,
+        "truncated_at_time_s": truncated_time_s,
+        "truncation_reason": (
+            "persistent position jump (tracker reacquisition or scene cut)" if truncated_index else None
+        ),
         "note": "isolated tracker spikes were interpolated; valid samples are unchanged",
     }
 
@@ -362,6 +400,7 @@ def compute_arc_fits(
     })
     cuts = [0, *[index for index in bounce_indices if 0 < index < count - 1], count - 1]
     arc_fits: list[dict[str, Any]] = []
+    arc_spans: dict[int, tuple[int, int]] = {}
     for arc_index, (start, end) in enumerate(zip(cuts, cuts[1:]), start=1):
         if end - start + 1 < 5:
             continue
@@ -415,6 +454,7 @@ def compute_arc_fits(
         terminal_bounce_time = None
         if arc_index <= len(bounce_indices) and end == bounce_indices[arc_index - 1]:
             terminal_bounce_time = round(float(times[end]), 6)
+        arc_spans[arc_index] = (start, end)
         arc_fits.append({
             "arc_index": arc_index,
             "start_time_s": round(float(t_seg[0]), 6),
@@ -467,7 +507,71 @@ def compute_arc_fits(
         credible = consensus
         credible_indices = {arc["arc_index"] for arc in credible}
     gravity_fit: dict[str, Any] | None = None
-    if credible:
+    # Preferred estimator: fit all credible free-flight arcs jointly with one
+    # shared vertical acceleration (each arc keeps its own y0 and vy0). This is
+    # the physically correct model for a single gravitational field and is far
+    # more stable than averaging noisy per-arc quadratics over short arcs.
+    pooled: dict[str, Any] | None = None
+    if len(credible) >= 2:
+        arc_slices: list[tuple[dict[str, Any], np.ndarray, np.ndarray]] = []
+        for arc in credible:
+            span = arc_spans.get(int(arc["arc_index"]))
+            if span is None:
+                continue
+            start, end = span
+            t_seg = times[start:end + 1]
+            y_seg = ys[start:end + 1]
+            if len(t_seg) < 3:
+                continue
+            tau = t_seg - float(np.mean(t_seg))
+            arc_slices.append((arc, tau, y_seg))
+        n_arc = len(arc_slices)
+        total_points = sum(len(tau) for _arc, tau, _y in arc_slices)
+        if n_arc >= 2 and total_points >= 2 * n_arc + 3:
+            design = np.zeros((total_points, 2 * n_arc + 1), dtype=np.float64)
+            target = np.empty(total_points, dtype=np.float64)
+            row = 0
+            for k, (_arc, tau, y_seg) in enumerate(arc_slices):
+                seg_count = len(tau)
+                design[row:row + seg_count, k] = 1.0
+                design[row:row + seg_count, n_arc + k] = tau
+                design[row:row + seg_count, -1] = 0.5 * tau * tau
+                target[row:row + seg_count] = y_seg
+                row += seg_count
+            try:
+                coefficients, *_ = np.linalg.lstsq(design, target, rcond=None)
+            except np.linalg.LinAlgError:
+                coefficients = None
+            if coefficients is not None and np.isfinite(coefficients).all():
+                g_raw = float(coefficients[-1])
+                if g_raw > 0.0:
+                    predicted = design @ coefficients
+                    r2_per_arc: list[float] = []
+                    row = 0
+                    for _arc, tau, y_seg in arc_slices:
+                        seg_count = len(tau)
+                        fitted = predicted[row:row + seg_count]
+                        sst = float(np.sum((y_seg - float(np.mean(y_seg))) ** 2))
+                        r2_per_arc.append(
+                            1.0 - float(np.sum((y_seg - fitted) ** 2)) / sst if sst > 1e-12 else 1.0
+                        )
+                        row += seg_count
+                    residual_rms = float(np.sqrt(np.mean((target - predicted) ** 2))) * length_scale
+                    pooled = {
+                        "value": round(g_raw * length_scale, 6),
+                        "unit": acceleration_unit,
+                        "arc_count": n_arc,
+                        "arc_values": [round(float(arc["gravity_magnitude"]), 6) for arc, _t, _y in arc_slices],
+                        "r_squared_median": round(float(np.median(r2_per_arc)), 6),
+                        "r_squared_per_arc": [round(float(value), 6) for value in r2_per_arc],
+                        "residual_rms": round(residual_rms, 6),
+                        "method": "pooled_shared_acceleration_ballistic_fit",
+                        "direction_note": "image y increases downward; acceleration_y is positive downward and magnitude is reported",
+                        "algorithm_version": KINEMATICS_ALGORITHM_VERSION,
+                    }
+    if pooled is not None:
+        gravity_fit = pooled
+    elif credible:
         values = np.asarray([arc["gravity_magnitude"] for arc in credible], dtype=np.float64)
         weights = np.asarray(
             [

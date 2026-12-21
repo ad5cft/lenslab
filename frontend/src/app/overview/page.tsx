@@ -42,7 +42,7 @@ export default function StatusPage() {
 
   return (
     <div className="relative min-h-[calc(100vh-96px)] pb-2">
-      <PageOcean opacity={0.3} />
+      <PageOcean opacity={0.42} />
       <div className="relative z-10 mx-auto w-full max-w-5xl">
         <div className="mb-6 flex flex-wrap items-end justify-between gap-3 animate-fade-up">
           <div>

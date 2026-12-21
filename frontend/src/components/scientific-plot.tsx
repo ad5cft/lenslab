@@ -295,7 +295,7 @@ export function ScientificPlot({
             <h3 className="text-sm font-semibold tracking-tight text-white/90">{graph.title}</h3>
             {graph.recommended ? (
               <span className="rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-white/80">
-                AI-selected recipe
+                Auto-selected recipe
               </span>
             ) : null}
             {xLog || yLog ? (
@@ -308,7 +308,11 @@ export function ScientificPlot({
             <span>
               x: {labelWithUnit(graph.x_label, graph.x_unit)} · y: {labelWithUnit(graph.y_label, graph.y_unit)}
             </span>
-            <span>selected by {graph.selected_by}</span>
+            <span>
+              {graph.selected_by && /openrouter|pplx|gemma|nemotron|model/i.test(graph.selected_by)
+                ? "chosen from scene context"
+                : `selected by ${graph.selected_by?.replace(/_/g, " ") ?? "local heuristics"}`}
+            </span>
           </div>
         </div>
         <div className="flex items-center gap-1.5">

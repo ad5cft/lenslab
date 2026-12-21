@@ -124,14 +124,14 @@ function Strip({ ariaHidden }: { ariaHidden?: boolean }) {
 export function ScienceStack({ className }: { className?: string }) {
   return (
     <div className={className}>
-      <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-[10px] uppercase tracking-[0.16em] text-white/25">
-        <span className="inline-flex items-center gap-1.5">
-          <ShieldCheck className="size-3 text-white/40" />
+      <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-[10px] uppercase tracking-[0.16em] text-white/40">
+        <span className="inline-flex items-center gap-1.5 text-white/75">
+          <ShieldCheck className="size-3.5 text-emerald-400" />
           Grounded in open science
         </span>
-        <span className="hidden h-3 w-px bg-white/10 sm:block" />
-        <span className="normal-case tracking-normal text-white/30">
-          Every number is computed locally — never invented by a model
+        <span className="hidden h-3 w-px bg-white/15 sm:block" />
+        <span className="normal-case tracking-normal text-white/45">
+          Every number is computed locally from the footage
         </span>
       </div>
 

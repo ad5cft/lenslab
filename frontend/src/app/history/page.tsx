@@ -95,7 +95,7 @@ export default function HistoryPage() {
 
   return (
     <div className="relative -mx-4 -my-5 min-h-[calc(100vh-56px)] px-4 py-7 sm:-mx-6 sm:px-6 lg:-mx-8 lg:min-h-screen lg:px-10 lg:py-10">
-      <PageOcean opacity={0.34} />
+      <PageOcean opacity={0.46} />
       <div className="relative z-10 mx-auto w-full max-w-6xl">
         <div className="flex flex-wrap items-end justify-between gap-4 animate-fade-up">
           <div>
@@ -112,7 +112,23 @@ export default function HistoryPage() {
           </div>
         ) : null}
 
-        {loading ? (
+        {!loading && error && items.length === 0 ? (
+          <div className="mt-10 flex flex-col items-center justify-center rounded-[24px] border border-rose-400/20 bg-rose-400/[0.06] px-6 py-14 text-center">
+            <h2 className="text-lg font-medium text-white">Could not load history</h2>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-rose-200/80">{error}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setLoading(true);
+                void load();
+              }}
+              className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-medium text-[#111214] transition-transform hover:scale-[1.02]"
+            >
+              Try again
+            </button>
+          </div>
+        ) : loading ? (
           <div className="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {Array.from({ length: 6 }).map((_, index) => (
               <div key={index} className="rounded-[22px] border border-white/[0.06] bg-[#18181b]/80 p-3">
@@ -231,7 +247,7 @@ export default function HistoryPage() {
                   <button
                     type="button"
                     onClick={() => void remove(item.analysis_id)}
-                    className="absolute right-4 top-4 z-10 rounded-lg border border-white/10 bg-black/45 p-1.5 text-white/45 opacity-0 backdrop-blur transition-all hover:border-rose-400/30 hover:bg-rose-500/20 hover:text-rose-200 group-hover:opacity-100"
+                    className="absolute right-4 top-4 z-10 rounded-lg border border-white/10 bg-black/45 p-1.5 text-white/45 opacity-70 backdrop-blur transition-all hover:border-rose-400/30 hover:bg-rose-500/20 hover:text-rose-200 focus:opacity-100 group-hover:opacity-100 md:opacity-0"
                     aria-label="Delete analysis"
                     title="Delete"
                   >
