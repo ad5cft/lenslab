@@ -656,13 +656,14 @@ class World3DTests(unittest.TestCase):
             video = Path(directory) / "pan.avi"
             if not _moving_camera_video(video):
                 self.skipTest("MJPG encoder unavailable")
-            payload = reconstruct_video_world3d(
-                video,
-                observations=[
-                    {"timestamp_s": 0.5, "u": 0.5, "v": 0.5, "normalized": True},
-                    {"timestamp_s": 1.2, "u": 0.6, "v": 0.55, "normalized": True},
-                ],
-            )
+            with mock.patch.dict(os.environ, {"LENSLAB_3D_BACKEND": "opencv_sfm"}, clear=False):
+                payload = reconstruct_video_world3d(
+                    video,
+                    observations=[
+                        {"timestamp_s": 0.5, "u": 0.5, "v": 0.5, "normalized": True},
+                        {"timestamp_s": 1.2, "u": 0.6, "v": 0.55, "normalized": True},
+                    ],
+                )
         self.assertEqual(payload["provider"], "opencv_sfm")
         self.assertEqual(payload["status"], "reconstructed")
         self.assertGreaterEqual(len(payload["camera"]["poses"]), 2)

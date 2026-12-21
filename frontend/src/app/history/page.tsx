@@ -10,7 +10,6 @@ import {
   Loader2,
   Microscope,
   Palette,
-  Plus,
   Sprout,
   Sun,
   Trash2,
@@ -96,7 +95,7 @@ export default function HistoryPage() {
 
   return (
     <div className="relative -mx-4 -my-5 min-h-[calc(100vh-56px)] px-4 py-7 sm:-mx-6 sm:px-6 lg:-mx-8 lg:min-h-screen lg:px-10 lg:py-10">
-      <PageOcean opacity={0.24} />
+      <PageOcean opacity={0.34} />
       <div className="relative z-10 mx-auto w-full max-w-6xl">
         <div className="flex flex-wrap items-end justify-between gap-4 animate-fade-up">
           <div>
@@ -105,12 +104,6 @@ export default function HistoryPage() {
               Your saved analyses. Open any card to see its graphs and measurements instantly.
             </p>
           </div>
-          <Link
-            href="/lab"
-            className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-[13px] font-medium text-[#111214] shadow-[0_14px_36px_-18px_rgba(255,255,255,0.6)] transition-transform hover:scale-[1.02] active:scale-[0.99]"
-          >
-            New analysis <ChevronPlus />
-          </Link>
         </div>
 
         {error ? (
@@ -256,8 +249,4 @@ export default function HistoryPage() {
       </div>
     </div>
   );
-}
-
-function ChevronPlus() {
-  return <Plus className="size-3.5" />;
 }

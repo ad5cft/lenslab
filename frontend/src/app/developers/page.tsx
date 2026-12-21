@@ -35,7 +35,7 @@ const CARDS = [
 export default function DevelopersPage() {
   return (
     <div className="relative -mx-4 -my-5 min-h-[calc(100vh-56px)] px-4 py-8 sm:-mx-6 sm:px-6 lg:-mx-8 lg:min-h-screen lg:px-10 lg:py-12">
-      <PageOcean opacity={0.24} />
+      <PageOcean opacity={0.34} />
       <div className="relative z-10 mx-auto w-full max-w-5xl">
         <div className="animate-fade-up">
           <div className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.035] px-3 py-1 text-[10px] uppercase tracking-[0.14em] text-white/45">

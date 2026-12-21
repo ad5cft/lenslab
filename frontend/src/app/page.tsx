@@ -52,10 +52,10 @@ export default function HomePage() {
   return (
     <>
       <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
-        <div className="absolute inset-0 opacity-[0.42]">
+        <div className="absolute inset-0 opacity-[0.54]">
           <SharkOcean className="h-full w-full" />
         </div>
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_74%_60%_at_50%_34%,rgba(11,11,13,0.82)_0%,rgba(11,11,13,0.5)_55%,rgba(11,11,13,0.9)_100%)]" />
+        <div className="absolute inset-0 bg-[radial-gradient(ellipse_74%_60%_at_50%_34%,rgba(11,11,13,0.76)_0%,rgba(11,11,13,0.42)_55%,rgba(11,11,13,0.86)_100%)]" />
         <div className="absolute inset-x-0 bottom-0 h-48 bg-gradient-to-t from-[#0b0b0d] via-[#0b0b0d]/65 to-transparent" />
       </div>
 

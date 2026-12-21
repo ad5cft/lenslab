@@ -466,6 +466,19 @@ def _depth_scene_reconstruction(
     global_scale = 3.0 / max(median_value, 1e-6)
     median_depth = median_depth * global_scale
     aligned_depth = [item * global_scale for item in aligned_depth]
+
+    # Monocular depth priors often span >10x between foreground and background,
+    # which unprojects into an unreadable fan. Apply a monotonic power compress
+    # around the median (relative ordering is preserved; scale is arbitrary
+    # anyway) and clamp extremes so the relief stays legible in 3D.
+    def _compress_depth(values: np.ndarray) -> np.ndarray:
+        safe = np.maximum(values, 1e-4)
+        compressed = 3.0 * np.power(safe / 3.0, 0.55)
+        compressed = np.clip(compressed, 3.0 * 0.5, 3.0 * 2.1)
+        return np.where(values > 1e-6, compressed, values).astype(np.float32)
+
+    median_depth = _compress_depth(median_depth)
+    aligned_depth = [_compress_depth(item) for item in aligned_depth]
     depth_ceiling = float(np.percentile(median_depth, 99.5)) if median_depth.size else 10.0
     depth_ceiling = max(depth_ceiling, 0.5)
     intrinsics = _make_intrinsics(target_w, target_h)
@@ -1496,6 +1509,11 @@ def _requested_backend() -> str:
             return "lingbot-map"
         if os.environ.get("LENSLAB_3D_COMMAND", "").strip():
             return "external"
+        # Auto prefers the textured monocular-depth scene when the ONNX model
+        # is present; it is labelled as a depth prior and is far more legible
+        # than a sparse ORB triangulation for typical handheld clips.
+        if depth_model_available() and _env_flag("LENSLAB_3D_AUTO_DEPTH", True):
+            return "midas_depth"
         return "opencv_sfm"
     return _EXTERNAL_BACKENDS.get(raw, raw)
 

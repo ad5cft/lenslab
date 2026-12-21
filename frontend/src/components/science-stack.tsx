@@ -3,32 +3,119 @@
 import * as React from "react";
 import { ShieldCheck } from "lucide-react";
 
-/**
- * Monochrome wordmark strip for the scientific Python ecosystem LensLab is
- * built on. Text-only on purpose: real third-party logos would clash with the
- * app's neutral palette and read as decoration rather than provenance.
- */
-const GROUPS: Array<{ label: string; items: string[] }> = [
-  { label: "Chemistry", items: ["SpectroChemPy", "RamPy", "spectrapepper", "pybaselines", "nmrglue", "Radis", "RDKit", "Open Babel", "ChemPy", "Cantera"] },
-  { label: "Life science", items: ["Biopython", "SciPy", "statsmodels", "PyMC"] },
-  { label: "Space & beam", items: ["Astropy", "SunPy", "ObsPy", "scikit-beam", "Pint"] },
-  { label: "Materials", items: ["pymatgen", "ASE", "pyiron"] },
-  { label: "Data & pipelines", items: ["yadg", "obsarray", "CoMet Toolkit", "punpy", "datalab", "Sensor Management System", "time.IO", "Snakemake", "Dask", "Prefect"] },
-  { label: "Tracking", items: ["SAM 2", "Norfair", "ByteTrack", "OC-SORT", "Roboflow Trackers", "OpenCV"] },
+type Entry = {
+  name: string;
+  /** Logo file in /public/logos, or a short monogram when no clean mark exists. */
+  logo?: string;
+  mark?: string;
+};
+
+const GROUPS: Array<{ label: string; items: Entry[] }> = [
+  {
+    label: "Chemistry",
+    items: [
+      { name: "SpectroChemPy", logo: "/logos/spectrochempy.png" },
+      { name: "RamPy", mark: "RP" },
+      { name: "spectrapepper", mark: "SP" },
+      { name: "pybaselines", mark: "PB" },
+      { name: "nmrglue", mark: "NG" },
+      { name: "Radis", logo: "/logos/radis.png" },
+      { name: "RDKit", logo: "/logos/rdkit.png" },
+      { name: "Open Babel", logo: "/logos/openbabel.png" },
+      { name: "ChemPy", mark: "CP" },
+      { name: "Cantera", logo: "/logos/Cantera.png" },
+    ],
+  },
+  {
+    label: "Life science",
+    items: [
+      { name: "Biopython", logo: "/logos/biopython.png" },
+      { name: "SciPy", logo: "/logos/scipy.png" },
+      { name: "statsmodels", logo: "/logos/statsmodels.png" },
+      { name: "PyMC", logo: "/logos/pymc-devs.png" },
+    ],
+  },
+  {
+    label: "Space & beam",
+    items: [
+      { name: "Astropy", logo: "/logos/astropy.png" },
+      { name: "SunPy", logo: "/logos/sunpy.png" },
+      { name: "ObsPy", logo: "/logos/obspy.png" },
+      { name: "scikit-beam", logo: "/logos/scikit-beam.png" },
+      { name: "Pint", mark: "PT" },
+    ],
+  },
+  {
+    label: "Materials",
+    items: [
+      { name: "pymatgen", logo: "/logos/materialsproject.png" },
+      { name: "ASE", logo: "/logos/ase.png" },
+      { name: "pyiron", logo: "/logos/pyiron.png" },
+    ],
+  },
+  {
+    label: "Data & pipelines",
+    items: [
+      { name: "yadg", mark: "YD" },
+      { name: "obsarray", mark: "OA" },
+      { name: "CoMet Toolkit", mark: "CT" },
+      { name: "punpy", mark: "PP" },
+      { name: "datalab", logo: "/logos/datalab.png" },
+      { name: "Sensor Management System", mark: "SM" },
+      { name: "time.IO", mark: "TI" },
+      { name: "Snakemake", logo: "/logos/snakemake.png" },
+      { name: "Dask", logo: "/logos/dask.png" },
+      { name: "Prefect", logo: "/logos/PrefectHQ.png" },
+    ],
+  },
+  {
+    label: "Tracking",
+    items: [
+      { name: "SAM 2", mark: "S2" },
+      { name: "Norfair", logo: "/logos/tryolabs.png" },
+      { name: "ByteTrack", mark: "BT" },
+      { name: "OC-SORT", mark: "OC" },
+      { name: "Roboflow Trackers", logo: "/logos/roboflow.png" },
+      { name: "OpenCV", logo: "/logos/opencv.png" },
+    ],
+  },
 ];
 
 const ALL = GROUPS.flatMap((group) => group.items);
 
+function Chip({ entry }: { entry: Entry }) {
+  return (
+    <span className="group inline-flex shrink-0 items-center gap-2 px-3 py-1.5">
+      <span className="relative flex size-[24px] shrink-0 items-center justify-center overflow-hidden rounded-[7px] ring-1 ring-white/[0.1] transition-all duration-300 group-hover:ring-white/25">
+        {entry.logo ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            src={entry.logo}
+            alt=""
+            width={24}
+            height={24}
+            loading="lazy"
+            draggable={false}
+            className="size-full object-cover opacity-85 saturate-[0.85] transition-all duration-300 group-hover:opacity-100 group-hover:saturate-100"
+          />
+        ) : (
+          <span className="flex size-full items-center justify-center bg-gradient-to-br from-white/[0.14] to-white/[0.04] text-[9px] font-semibold leading-none tracking-tight text-white/70 transition-colors duration-300 group-hover:text-white">
+            {entry.mark}
+          </span>
+        )}
+      </span>
+      <span className="whitespace-nowrap text-[11.5px] font-medium tracking-[-0.01em] text-white/50 transition-colors duration-300 group-hover:text-white/90">
+        {entry.name}
+      </span>
+    </span>
+  );
+}
+
 function Strip({ ariaHidden }: { ariaHidden?: boolean }) {
   return (
     <div className="flex shrink-0 items-center" aria-hidden={ariaHidden}>
-      {ALL.map((name) => (
-        <span key={name} className="flex shrink-0 items-center">
-          <span className="whitespace-nowrap px-3 text-[11.5px] font-medium tracking-[-0.01em] text-white/40 transition-colors duration-300 hover:text-white/80">
-            {name}
-          </span>
-          <span className="size-[3px] shrink-0 rounded-full bg-white/12" />
-        </span>
+      {ALL.map((entry) => (
+        <Chip key={entry.name} entry={entry} />
       ))}
     </div>
   );

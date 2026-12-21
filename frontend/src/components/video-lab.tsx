@@ -457,7 +457,13 @@ export function VideoLab() {
     setAutoAppliedNote(null);
     setResult(record);
     setSavedResult(true);
-    setActiveTab("summary");
+    const requestedTab =
+      typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("tab") : null;
+    setActiveTab(
+      requestedTab === "graphs" || requestedTab === "physics" || requestedTab === "world" || requestedTab === "details"
+        ? requestedTab
+        : "summary",
+    );
     setActiveChart(record.charts?.[0]?.id ?? "");
     const nextGraphs = record.graphs ?? [];
     const focusGraph = nextGraphs.find(
@@ -1799,7 +1805,7 @@ export function VideoLab() {
                   ) : null}
                 </div>
               ) : currentTab === "world" && result.world3d ? (
-                <World3DViewer payload={result.world3d} height={520} />
+                <World3DViewer payload={result.world3d} height={430} />
               ) : (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
